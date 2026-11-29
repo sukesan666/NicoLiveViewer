@@ -1,0 +1,98 @@
+name: Build and Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v1.0.0-beta.17)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install dependencies
+        run: python -m pip install --upgrade pip && pip install -r requirements.txt
+      - name: Run unit tests
+        env:
+          PYTHONPATH: src;tests
+        run: python -m unittest discover -s tests
+      - name: Build Windows package
+        run: powershell -ExecutionPolicy Bypass -File .\build-public.ps1 -Python python
+      - name: Archive Windows package
+        run: Compress-Archive -Path dist\NicoLiveViewer -DestinationPath NicoLiveViewer-windows-x64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NicoLiveViewer-windows-x64
+          path: NicoLiveViewer-windows-x64.zip
+
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y python3-tk xvfb
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install dependencies
+        run: python -m pip install --upgrade pip && pip install -r requirements.txt
+      - name: Build Linux package
+        run: xvfb-run -a bash ./build-linux.sh "$(which python)" dist
+      - name: Archive Linux package
+        run: tar -czf NicoLiveViewer-linux-x64.tar.gz -C dist NicoLiveViewer
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NicoLiveViewer-linux-x64
+          path: NicoLiveViewer-linux-x64.tar.gz
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install dependencies
+        run: python -m pip install --upgrade pip && pip install -r requirements.txt
+      - name: Build macOS package
+        run: bash ./build-macos.sh "$(which python)" dist
+      - name: Archive macOS app bundle
+        run: ditto -c -k --sequesterRsrc --keepParent dist/NicoLiveViewer.app NicoLiveViewer-macos.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NicoLiveViewer-macos
+          path: NicoLiveViewer-macos.zip
+
+  release:
+    needs: [build-windows, build-linux, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" artifacts/* --clobber
+          else
+            gh release create "$TAG_NAME" artifacts/* \
+              --title "NicoLive Studio $TAG_NAME" \
+              --notes-file RELEASE_NOTES.md
+          fi

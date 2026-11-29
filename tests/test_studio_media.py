@@ -186,3 +186,51 @@ class TransportTests(unittest.TestCase):
             self.assertNotIn('SECRET',r.metadata_path.read_text(encoding='utf-8'))
             self.assertEqual(r.path.parent.parent.name,'host')
             self.assertTrue(r.path.parent.name.startswith('令和'))
+
+    def test_parse_ts_info_and_gap_fill_args(self):
+        from nicoview.recording import parse_ts_info, build_gap_fill_args
+        sample='''
+  Duration: 00:01:30.50, start: 1.400000, bitrate: 2000 kb/s
+  Stream #0:0[0x100]: Video: h264 (High), yuv420p(progressive), 1920x1080, 60 fps, 60 tbr
+  Stream #0:1[0x101]: Audio: aac (LC), 44100 Hz, mono, fltp
+'''
+        info=parse_ts_info(sample)
+        self.assertEqual((info['width'],info['height']),(1920,1080))
+        self.assertEqual(info['fps'],60.0)
+        self.assertTrue(info['has_audio'])
+        self.assertEqual(info['sample_rate'],44100)
+        self.assertEqual(info['channels'],'mono')
+        self.assertAlmostEqual(info['ts_offset'],91.9)
+        args=build_gap_fill_args('ffmpeg.exe',4.5,info,'reconnecting.png')
+        self.assertIn('scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2:color=#14161c',args)
+        self.assertIn('anullsrc=r=44100:cl=mono',args)
+        self.assertIn('-output_ts_offset',args)
+        self.assertEqual(args[-2:],['-f','mpegts','pipe:1'][-2:])
+
+    def test_recording_reconnect_fills_gap_into_same_file(self):
+        import io
+        from pathlib import Path
+        from nicoview.worker import Worker
+        events=[]; worker=Worker(events.append)
+        stream1=MagicMock(); stream1.open.return_value=io.BytesIO(b'part1')
+        stream2=MagicMock(); stream2.open.return_value=io.BytesIO(b'part2')
+        plugin1=MagicMock(); plugin1.program={'providerType':'user','status':'ON_AIR'}
+        plugin1.streams.return_value={'best':stream1}
+        plugin1.is_timeshift=False; plugin1.title='t'; plugin1.author='a'; plugin1.id='lv1'
+        with tempfile.TemporaryDirectory() as d, \
+             patch('nicoview.worker.stream_plugin',return_value=plugin1), \
+             patch.object(worker,'is_program_ended',side_effect=[False,True]), \
+             patch.object(worker,'_reopen_live_stream',return_value=stream2), \
+             patch('nicoview.worker.probe_ts_info',return_value={}), \
+             patch('nicoview.worker.generate_reconnecting_ts',return_value=b'SLATE'), \
+             patch.object(worker.stop,'wait',return_value=False):
+            ffmpeg=Path(d)/'ffmpeg.exe'; ffmpeg.write_bytes(b'')
+            worker.handle({'type':'start','request_id':'rec','mode':'record',
+                           'url':'https://live.nicovideo.jp/watch/lv1','credentials':None,
+                           'player_path':'','ffmpeg_path':str(ffmpeg),
+                           'settings':{'recording_dir':d,'reconnect':True}})
+            worker.thread.join(10)
+            completed=[e for e in events if e['type']=='completed']
+            self.assertTrue(completed and completed[0]['ok'])
+            self.assertEqual(Path(completed[0]['path']).read_bytes(),b'part1SLATEpart2')
+        worker.close()

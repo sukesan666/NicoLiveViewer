@@ -20,7 +20,7 @@ from .settings import clean_settings
 from .url import normalize_url
 from . import svp
 from .posting import CommentPoster
-from .recording import Recording
+from .recording import Recording, probe_ts_info, generate_reconnecting_ts
 from .timeline import Timeline, allowed_comment
 from .media_proxy import MediaProxy
 
@@ -219,6 +219,17 @@ class Worker:
         receiver=CommentReceiver(report);self.receiver=receiver
         receiver.start(info,self.auth.session,deliver)
 
+    def _reopen_live_stream(self,url,quality):
+        try:
+            ident=self.current
+            plugin=stream_plugin(self.auth.session,url,lambda info:self._on_comments(info,ident))
+            streams=plugin.streams()
+            if not streams:return None
+            self.plugin=plugin
+            return streams.get(quality) or streams.get('best') or next(iter(streams.values()))
+        except Exception:
+            return None
+
     def _watch_player(self):
         player=self.player;stop=self.stop;ipc=self.ipc
         last_pos=None;last_progress=time.monotonic()
@@ -378,20 +389,55 @@ class Worker:
             self.emit({'type':'post_ready','request_id':self.current,'enabled':self.can_post,'url':url})
             self.event('status','録画中' if self.mode=='record' else ('再生・録画中' if self.mode=='both' else '再生中'))
             if self.recording:
-                self.source=stream.open()
+                reconnect_attempts=0
                 while not self.stop.is_set():
-                    chunk=self.source.read(65536)
-                    if not chunk:
-                        ended=self.seekable or (self.recording.bytes>0 and self.is_program_ended(refresh=True))
-                        completed=ended
-                        if not completed:
-                            self.event('error','録画接続が終了しました。再接続を確認しています。')
-                        else:
-                            self.event('status','番組の放送が終了しました。')
+                    self.source=stream.open()
+                    disconnected_at=None
+                    while not self.stop.is_set():
+                        chunk=self.source.read(65536)
+                        if not chunk:
+                            ended=self.seekable or (self.recording.bytes>0 and self.is_program_ended(refresh=True))
+                            if ended:
+                                completed=True
+                                self.event('status','番組の放送が終了しました。')
+                            else:
+                                disconnected_at=time.monotonic()
+                            break
+                        self.recording.write(chunk)
+                        if not self.ready_sent:
+                            self.ready_sent=True;self.event('job_ready',mode=self.mode)
+                    if completed or self.stop.is_set():break
+                    can_reconnect=(not self.seekable and self.recording.bytes>0 and self.settings.get('reconnect',True) and reconnect_attempts<3)
+                    if not can_reconnect:
+                        self.event('error','録画接続が終了しました。再接続を確認しています。')
                         break
-                    self.recording.write(chunk)
-                    if not self.ready_sent:
-                        self.ready_sent=True;self.event('job_ready',mode=self.mode)
+                    try:self.source.close()
+                    except Exception:pass
+                    self.source=None
+                    if self.plugin and hasattr(self.plugin,'wsclient'):
+                        try:self.plugin.wsclient.close()
+                        except Exception:pass
+                    self.recording.flush()
+                    info=probe_ts_info(ffmpeg,self.recording.path) if ffmpeg else {}
+                    self.event('status','再接続中…')
+                    reopened=None
+                    while reconnect_attempts<3 and not self.stop.is_set():
+                        reconnect_attempts+=1
+                        if self.stop.wait(3*reconnect_attempts):break
+                        reopened=self._reopen_live_stream(url,quality)
+                        if reopened is not None:break
+                    if self.stop.is_set():break
+                    if reopened is None:
+                        self.event('error','録画接続が終了しました。再接続を確認しています。')
+                        break
+                    stream=reopened
+                    gap_sec=time.monotonic()-(disconnected_at or time.monotonic())
+                    if gap_sec>=0.5 and ffmpeg and Path(ffmpeg).is_file():
+                        slate=generate_reconnecting_ts(ffmpeg,gap_sec,info,asset_path('reconnecting.png'),self.stop)
+                        if slate and not self.stop.is_set():
+                            self.recording.write(slate)
+                    reconnect_attempts=0
+                    self.event('status','再生・録画中' if self.mode=='both' else '録画中')
                 if completed and self.seekable and self.receiver and self.receiver.thread:
                     self.event('status','過去コメントの保存を完了しています…')
                     completed=self.receiver.wait_complete(self.stop)

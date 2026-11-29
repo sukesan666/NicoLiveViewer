@@ -3,6 +3,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import threading
 import time
 import uuid
@@ -43,6 +44,11 @@ class Recording:
         tmp=self.metadata_path.with_suffix('.tmp')
         tmp.write_text(json.dumps(self.metadata,ensure_ascii=False,indent=2),encoding='utf-8');tmp.replace(self.metadata_path)
 
+    def flush(self):
+        with self.lock:
+            if self.closed:return
+            self.video.flush()
+
     def write(self,data):
         with self.lock:
             if self.closed:return
@@ -74,3 +80,85 @@ class Recording:
             else:self.metadata.update(state='interrupted',path=str(self.path))
             self.metadata.update(bytes=self.bytes,elapsed=round(time.monotonic()-self.started,3))
             self._metadata()
+
+
+def parse_ts_info(stderr_text):
+    """Extract stream geometry, audio params, and end timestamp from ffmpeg -i output."""
+    info={'width':1280,'height':720,'fps':30.0,'has_audio':True,'sample_rate':48000,'channels':'stereo','ts_offset':0.0}
+    if not isinstance(stderr_text,str):return info
+    vm=re.search(r'Stream\s+#\d+:\d+.*?Video:.*?,\s*(\d{2,5})x(\d{2,5})\b',stderr_text)
+    if vm:
+        w,h=int(vm.group(1)),int(vm.group(2))
+        if 64<=w<=7680 and 64<=h<=4320:
+            info['width']=w if w%2==0 else w-1
+            info['height']=h if h%2==0 else h-1
+    fm=re.search(r'Stream\s+#\d+:\d+.*?Video:.*?,\s*(\d+(?:\.\d+)?)\s*fps\b',stderr_text)
+    if fm:
+        fps=float(fm.group(1))
+        if 1<=fps<=120:info['fps']=fps
+    am=re.search(r'Stream\s+#\d+:\d+.*?Audio:.*?,\s*(\d+)\s*Hz,\s*([^,\r\n]+)',stderr_text)
+    if am:
+        sr=int(am.group(1))
+        if 8000<=sr<=192000:info['sample_rate']=sr
+        info['channels']='mono' if 'mono' in am.group(2).lower() else 'stereo'
+    elif 'Video:' in stderr_text:
+        info['has_audio']=False
+    dm=re.search(r'Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?).*?start:\s*(-?\d+(?:\.\d+)?)',stderr_text)
+    if dm:
+        dur=int(dm.group(1))*3600+int(dm.group(2))*60+float(dm.group(3))
+        start=float(dm.group(4))
+        info['ts_offset']=max(0.0,start+dur)
+    return info
+
+
+def probe_ts_info(ffmpeg_path,video_path):
+    if not ffmpeg_path or not Path(ffmpeg_path).is_file() or not Path(video_path).is_file():
+        return parse_ts_info('')
+    try:
+        proc=subprocess.run(
+            [str(ffmpeg_path),'-nostdin','-hide_banner','-protocol_whitelist','file','-i',str(video_path)],
+            capture_output=True,text=True,encoding='utf-8',errors='replace',timeout=10,
+            creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+        return parse_ts_info(proc.stderr or '')
+    except (OSError,subprocess.SubprocessError):
+        return parse_ts_info('')
+
+
+def build_gap_fill_args(ffmpeg_path,duration,info,image_path):
+    dur=max(0.5,min(120.0,float(duration)))
+    w=int(info.get('width',1280)); h=int(info.get('height',720))
+    fps=float(info.get('fps',30.0)); gop=max(1,round(fps))
+    args=[str(ffmpeg_path),'-nostdin','-hide_banner','-loglevel','error',
+          '-loop','1','-framerate',f'{fps:g}','-i',str(image_path)]
+    has_audio=bool(info.get('has_audio',True))
+    if has_audio:
+        sr=int(info.get('sample_rate',48000))
+        ch='mono' if info.get('channels')=='mono' else 'stereo'
+        args+=['-f','lavfi','-i',f'anullsrc=r={sr}:cl={ch}']
+    args+=['-t',f'{dur:.3f}',
+           '-vf',f'scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=#14161c',
+           '-c:v','libx264','-preset','ultrafast','-pix_fmt','yuv420p','-g',str(gop)]
+    if has_audio:
+        args+=['-c:a','aac','-ar',str(int(info.get('sample_rate',48000))),'-ac','1' if info.get('channels')=='mono' else '2']
+    offset=float(info.get('ts_offset',0.0))
+    if offset>0:
+        args+=['-output_ts_offset',f'{offset:.3f}']
+    args+=['-f','mpegts','pipe:1']
+    return args
+
+
+def generate_reconnecting_ts(ffmpeg_path,duration,info,image_path,stop=None):
+    if not ffmpeg_path or not Path(ffmpeg_path).is_file() or not Path(image_path).is_file():
+        return b''
+    if stop and stop.is_set():return b''
+    args=build_gap_fill_args(ffmpeg_path,duration,info,image_path)
+    try:
+        proc=subprocess.Popen(args,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+                              creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+        out,_=proc.communicate(timeout=30)
+        if proc.returncode==0 and out:return out
+    except subprocess.TimeoutExpired:
+        proc.kill(); proc.wait(timeout=2)
+    except (OSError,subprocess.SubprocessError):
+        pass
+    return b''

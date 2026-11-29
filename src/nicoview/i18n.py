@@ -229,6 +229,7 @@ ENGLISH = {
     '保存して終了しています…': 'Saving and exiting…',
     '通知領域に常駐できませんでした。画面を開いたままにします。終了する場合はファイルメニューを使ってください。': 'Unable to minimize to tray. The window will stay open. Use File to exit.',
     '接続中': 'Connecting',
+    '再接続中…': 'Reconnecting…',
     '実行中': 'Running',
     '再接続待ち': 'Waiting to reconnect',
     '接続に失敗しました。再試行を待っています。': 'Connection failed. Waiting to retry.',
