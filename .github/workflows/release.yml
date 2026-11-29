@@ -29,7 +29,7 @@ jobs:
           PYTHONPATH: src;tests
         run: python -m unittest tests.test_auth tests.test_catalog tests.test_comments tests.test_core tests.test_credentials tests.test_desktop_settings tests.test_i18n tests.test_library tests.test_playback tests.test_player_ipc_windows tests.test_posting tests.test_scheduler tests.test_settings tests.test_studio_media tests.test_svp tests.test_thumbnail_cache tests.test_webpush tests.test_worker
       - name: Build Windows package
-        run: powershell -ExecutionPolicy Bypass -File .\build-public.ps1 -Python python
+        run: powershell -ExecutionPolicy Bypass -File .\build-public.ps1 -Python (Get-Command python).Source
       - name: Archive Windows package
         run: Compress-Archive -Path dist\NicoLiveViewer -DestinationPath NicoLiveViewer-windows-x64.zip
       - uses: actions/upload-artifact@v4
