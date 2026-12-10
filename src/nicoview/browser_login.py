@@ -91,19 +91,27 @@ class BrowserLogin:
 
     def cookies(self):
         response=self.http.get(self.base+'/json/list',timeout=2);response.raise_for_status()
-        for tab in response.json():
-            if tab.get('type')!='page':continue
+        tabs=response.json()
+        if not isinstance(tabs,list):raise ValueError('Unexpected DevTools response')
+        for tab in tabs:
+            if not isinstance(tab,dict) or tab.get('type')!='page':continue
             address=tab.get('webSocketDebuggerUrl','')
-            parsed=urlsplit(address)
-            if parsed.scheme!='ws' or parsed.hostname not in ('127.0.0.1','localhost') or parsed.port!=urlsplit(self.base).port:continue
-            ws=websocket.create_connection(address,timeout=2,suppress_origin=True,http_no_proxy=['127.0.0.1','localhost'])
+            if not isinstance(address,str):continue
             try:
-                ws.send(json.dumps({'id':1,'method':'Network.getCookies','params':{
-                    'urls':['https://live.nicovideo.jp/','https://www.nicovideo.jp/']}}))
-                for _ in range(32):
-                    packet=json.loads(ws.recv())
-                    if packet.get('id')==1:return clean_cookies(packet.get('result',{}).get('cookies',[]))
-            finally:ws.close()
+                parsed=urlsplit(address)
+                if parsed.scheme!='ws' or parsed.hostname not in ('127.0.0.1','localhost') or parsed.port!=urlsplit(self.base).port:continue
+                ws=websocket.create_connection(address,timeout=2,suppress_origin=True,http_no_proxy=['127.0.0.1','localhost'])
+                try:
+                    ws.send(json.dumps({'id':1,'method':'Network.getCookies','params':{
+                        'urls':['https://live.nicovideo.jp/','https://www.nicovideo.jp/']}}))
+                    for _ in range(32):
+                        packet=json.loads(ws.recv())
+                        if isinstance(packet,dict) and packet.get('id')==1:return clean_cookies(packet.get('result',{}).get('cookies',[]))
+                finally:ws.close()
+            except (websocket.WebSocketException,OSError,ValueError,AttributeError,TypeError):
+                # One bad tab (or a transient DevTools hiccup) must not abort
+                # the harvest; run() keeps retrying within its window anyway.
+                continue
         return []
 
     def run(self):

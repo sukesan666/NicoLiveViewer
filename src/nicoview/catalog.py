@@ -89,7 +89,8 @@ class Catalog:
                 for chunk in r.iter_content(65536):
                     data.extend(chunk)
                     if len(data)>8*1024*1024: raise CatalogError('番組情報が大きすぎるため読み込みを中止しました。')
-                return bytes(data).decode('utf-8')
+                try:return bytes(data).decode('utf-8')
+                except UnicodeDecodeError:raise CatalogError('番組情報を読み込めません。しばらくして再試行してください。') from None
         except requests.RequestException:
             raise CatalogError('ニコニコに接続できません。通信状態を確認して再試行してください。') from None
 
@@ -98,7 +99,7 @@ class Catalog:
 
     @staticmethod
     def _logged(data):
-        if not data.get('user',{}).get('isLoggedIn'):
+        if not (data.get('user') or {}).get('isLoggedIn'):
             raise CatalogError('ログインが必要です。ブラウザでログインし直してください。')
 
     def program(self, url):
@@ -183,7 +184,7 @@ class Catalog:
 
     def followed_users(self):
         if not self.cookies:raise CatalogError('フォロー中のユーザーにはログインが必要です。')
-        result=[]; cursor=None
+        result=[]; cursor=None; seen=set()
         for page in range(1,51):
             params={'pageSize':100,'page':page,'_frontendId':6,'_frontendVersion':'0'}
             if cursor:params['cursor']=cursor
@@ -194,7 +195,8 @@ class Catalog:
             for item in data.get('items',[]):
                 user=item.get('user',item)
                 ident=str(user.get('id',''))
-                if not ident.isdigit():continue
+                if not ident.isdigit() or ident in seen:continue
+                seen.add(ident)
                 name=str(user.get('nickname',user.get('name',ident)))[:500]
                 result.append(dict(id='',url='',title=name,author=name,thumbnail=(user.get('icons') or {}).get('large',''),start=0,status='USER_RULE',provider='user',user_id=ident))
             summary=data.get('summary',{})
@@ -265,6 +267,8 @@ class Catalog:
                     ))
                 if not found_new:
                     break
+            except CatalogError:
+                raise
             except Exception:
                 break
         return channels

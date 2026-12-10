@@ -219,15 +219,29 @@ class Worker:
         receiver=CommentReceiver(report);self.receiver=receiver
         receiver.start(info,self.auth.session,deliver)
 
+    @staticmethod
+    def _close_plugin(plugin):
+        # stream_plugin() starts the comment websocket inside _get_streams(),
+        # so a candidate that fails to yield streams must be closed explicitly
+        # or its socket and thread leak.
+        ws=getattr(plugin,'wsclient',None)
+        if ws is not None:
+            try:ws.close()
+            except Exception:pass
+
     def _reopen_live_stream(self,url,quality):
+        plugin=None
         try:
             ident=self.current
             plugin=stream_plugin(self.auth.session,url,lambda info:self._on_comments(info,ident))
             streams=plugin.streams()
-            if not streams:return None
+            if not streams:
+                self._close_plugin(plugin)
+                return None
             self.plugin=plugin
             return streams.get(quality) or streams.get('best') or next(iter(streams.values()))
         except Exception:
+            if plugin is not None:self._close_plugin(plugin)
             return None
 
     def _watch_player(self):
@@ -391,21 +405,39 @@ class Worker:
             if self.recording:
                 reconnect_attempts=0
                 while not self.stop.is_set():
-                    self.source=stream.open()
                     disconnected_at=None
-                    while not self.stop.is_set():
-                        chunk=self.source.read(65536)
-                        if not chunk:
-                            ended=self.seekable or (self.recording.bytes>0 and self.is_program_ended(refresh=True))
-                            if ended:
-                                completed=True
-                                self.event('status','番組の放送が終了しました。')
-                            else:
-                                disconnected_at=time.monotonic()
-                            break
-                        self.recording.write(chunk)
-                        if not self.ready_sent:
-                            self.ready_sent=True;self.event('job_ready',mode=self.mode)
+                    try:
+                        self.source=stream.open()
+                    except Exception:
+                        # A failed (re)open is a disconnect too: fall through
+                        # to the reconnect logic below instead of aborting.
+                        self.source=None
+                        disconnected_at=time.monotonic()
+                    if self.source is not None:
+                        session_started=time.monotonic()
+                        while not self.stop.is_set():
+                            try:
+                                chunk=self.source.read(65536)
+                            except Exception:
+                                # A network drop raises here instead of
+                                # returning b''; treat it exactly like a clean
+                                # EOF so reconnect + gap fill can run.
+                                chunk=b''
+                            if not chunk:
+                                ended=self.seekable or (self.recording.bytes>0 and self.is_program_ended(refresh=True))
+                                if ended:
+                                    completed=True
+                                    self.event('status','番組の放送が終了しました。')
+                                else:
+                                    disconnected_at=time.monotonic()
+                                break
+                            self.recording.write(chunk)
+                            if not self.ready_sent:
+                                self.ready_sent=True;self.event('job_ready',mode=self.mode)
+                            if reconnect_attempts and time.monotonic()-session_started>=10:
+                                # Only a stream that stays up earns a reset;
+                                # a flapping stream keeps counting towards the cap.
+                                reconnect_attempts=0
                     if completed or self.stop.is_set():break
                     can_reconnect=(not self.seekable and self.recording.bytes>0 and self.settings.get('reconnect',True) and reconnect_attempts<3)
                     if not can_reconnect:
@@ -436,7 +468,6 @@ class Worker:
                         slate=generate_reconnecting_ts(ffmpeg,gap_sec,info,asset_path('reconnecting.png'),self.stop)
                         if slate and not self.stop.is_set():
                             self.recording.write(slate)
-                    reconnect_attempts=0
                     self.event('status','再生・録画中' if self.mode=='both' else '録画中')
                 if completed and self.seekable and self.receiver and self.receiver.thread:
                     self.event('status','過去コメントの保存を完了しています…')

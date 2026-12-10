@@ -115,3 +115,9 @@ class PlayerIPC:
         if self._sock:
             try: self._sock.close()
             except OSError: pass
+        if self.reader is not None and self.reader is not self.file:
+            # The POSIX fallback reader owns a dup'd fd; closing it is what
+            # unblocks the drain thread. (On Windows reader IS file, and on
+            # the socket path closing the makefile is harmless.)
+            try: self.reader.close()
+            except (OSError,ValueError): pass

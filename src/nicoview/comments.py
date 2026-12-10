@@ -58,10 +58,14 @@ def fields(data):
 
 def decode_entry(data):
     f=fields(data)
-    if 1 in f: return 'segment', fields(f[1]).get(3,b'').decode('utf-8')
-    if 2 in f: return 'backward',fields(fields(f[2]).get(2,b'')).get(1,b'').decode('utf-8')
-    if 3 in f: return 'previous',fields(f[3]).get(3,b'').decode('utf-8')
-    if 4 in f: return 'next', str(fields(f[4]).get(1,0))
+    def sub(value): return fields(value) if isinstance(value,bytes) else {}
+    def text(message,number):
+        value=message.get(number,b'')
+        return value.decode('utf-8') if isinstance(value,bytes) else ''
+    if 1 in f: return 'segment', text(sub(f[1]),3)
+    if 2 in f: return 'backward',text(sub(sub(f[2]).get(2,b'')),1)
+    if 3 in f: return 'previous',text(sub(f[3]),3)
+    if 4 in f: return 'next', str(sub(f[4]).get(1,0))
     return None
 
 
@@ -99,6 +103,7 @@ def decode_color(modifier):
 def decode_comment(data):
     f=fields(data)
     if 2 not in f: return None
+    if not isinstance(f[2],bytes): return None
     message=fields(f[2]); chat=message.get(1, message.get(20))
     if not isinstance(chat,bytes): return None
     chat_fields=fields(chat)
@@ -106,8 +111,10 @@ def decode_comment(data):
     if not isinstance(content,bytes): return None
     text=content.decode('utf-8',errors='replace')[:1000]
     if not text: return None
-    meta=fields(f.get(1,b''))
-    ident=meta.get(1,b'').decode('utf-8',errors='replace') or hashlib.sha256(data).hexdigest()
+    raw_meta=f.get(1,b'')
+    meta=fields(raw_meta) if isinstance(raw_meta,bytes) else {}
+    raw_ident=meta.get(1,b'')
+    ident=(raw_ident.decode('utf-8',errors='replace') if isinstance(raw_ident,bytes) else '') or hashlib.sha256(data).hexdigest()
     user=chat_fields.get(6,b'')
     user=user.decode('utf-8',errors='replace') if isinstance(user,bytes) else ''
     if not user and isinstance(chat_fields.get(5),int):user=str(chat_fields[5])
@@ -116,8 +123,10 @@ def decode_comment(data):
         if position & (1<<31):position-=1<<32
         position=position/100
     else:position=None
-    stamp=fields(meta.get(2,b''))
-    timestamp=stamp.get(1,0)+stamp.get(2,0)/1e9 if stamp else None
+    raw_stamp=meta.get(2,b'')
+    stamp=fields(raw_stamp) if isinstance(raw_stamp,bytes) else {}
+    sec,nsec=stamp.get(1,0),stamp.get(2,0)
+    timestamp=sec+nsec/1e9 if stamp and isinstance(sec,int) and isinstance(nsec,int) else None
     return Comment(ident,text,time.monotonic(),decode_color(chat_fields.get(7,b'')),user,position,timestamp)
 
 
@@ -189,9 +198,10 @@ class CommentReceiver:
             with self.lock: self.active.discard(uri)
 
     def _views(self):
-        at=getattr(self,'archive_at','now'); delay=1
+        at=getattr(self,'archive_at','now'); delay=1; quick=0
         while not self.stop_event.is_set():
             try:
+                started=time.monotonic()
                 for frame in self._fetch(self.uri, {'at':at}):
                     item=decode_entry(frame)
                     if not item: continue
@@ -205,7 +215,13 @@ class CommentReceiver:
                     self.report('過去コメントを読み込みました');return
                 self.report('コメント受信中')
                 delay=1
-                self.stop_event.wait(.3)
+                if time.monotonic()-started<2:
+                    # Accepted then closed at once (e.g. broadcast over):
+                    # back off instead of spinning at ~3 requests/second.
+                    quick+=1; wait=min(2**quick,30)
+                else:
+                    quick=0; wait=.3
+                if self.stop_event.wait(wait): return
             except Exception:
                 self.report('コメント接続を再試行しています（映像は継続）')
                 if self.stop_event.wait(delay): return
@@ -271,8 +287,10 @@ class CommentReceiver:
 def decode_packed(data):
     messages=[];next_uri='';offset=0
     while offset<len(data):
-        tag,offset=varint(data,offset);kind=tag&7;number=tag>>3
-        if kind==0:_,offset=varint(data,offset);continue
+        try:
+            tag,offset=varint(data,offset);kind=tag&7;number=tag>>3
+            if kind==0:_,offset=varint(data,offset);continue
+        except EOFError as exc: raise ValueError('Truncated packed segment') from exc
         if kind not in (1,2,5):raise ValueError('Invalid packed wire type')
         if kind==2:size,offset=varint(data,offset)
         else:size=8 if kind==1 else 4
@@ -281,5 +299,7 @@ def decode_packed(data):
         if number==1 and kind==2:
             comment=decode_comment(value)
             if comment:messages.append(comment)
-        elif number==2 and kind==2:next_uri=fields(value).get(1,b'').decode('utf-8')
+        elif number==2 and kind==2:
+            raw_uri=fields(value).get(1,b'')
+            next_uri=raw_uri.decode('utf-8') if isinstance(raw_uri,bytes) else ''
     return messages,next_uri

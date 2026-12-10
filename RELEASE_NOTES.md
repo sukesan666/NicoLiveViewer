@@ -1,7 +1,10 @@
 # NicoLive Studio — 現在のソースの変更点
 
-既存の `v1.0.0-beta.16` から作業中の変更を含みます。配布済みバイナリの収録内容は、その配布物で確認してください。
+`v1.0.0-beta.17` からの変更点です。
 
+- 録画・再接続まわりの不具合を修正（再接続時の隙間埋め、WebSocket接続のリークなど）。
+- WebPush通知の復号（複数レコード対応）と、ログインセッション情報の暗号化保存を修正。
+- GUIの配色を刷新（スレート系テーマ、Noto Sans JPを優先表示）。
 - 日本語／English UIの切替を追加。
 - Windowsに加え、Linux・macOS（Universal 2ビルドスクリプト含む）での実行・ビルドに対応（UnixドメインソケットIPC、AES-256-GCMによるログイン状態暗号化、Chrome/Chromium/Edge自動検出、各OS標準の保存先・通知音・自動起動連携）。
 - mpv起動時の映像設定にデバンド（`--deband=yes`）と高品質スケーラ（`ewa_lanczossharp` / `mitchell`）を追加。

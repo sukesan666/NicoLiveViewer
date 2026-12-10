@@ -262,8 +262,12 @@ class Scheduler:
                         mode='both' if len(missing)==2 else next(iter(missing))
                         try:self.add(dict(program,source=rule['title']),mode)
                         except ValueError:
-                            full=True;break
-                        added+=1
+                            if len(self.records)>=500:
+                                full=True;break
+                            # Already reserved under another key: not a cap
+                            # problem. The seen-mark below stops the rule
+                            # from retrying (and misreporting) it daily.
+                        else:added+=1
                     rule['seen']=(rule['seen']+[url])[-2000:]
                 rule['search_next_at']=next_official_search(now)
                 rule['message']='予約が上限です。不要な予約を削除してください。' if full else f'定期検索完了・今回{added}件を追加'

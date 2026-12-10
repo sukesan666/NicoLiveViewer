@@ -1,4 +1,5 @@
 import json
+import os
 import threading
 import time
 import unittest
@@ -132,6 +133,7 @@ class MediaRegressions(unittest.TestCase):
         worker.close()
 
 
+    @unittest.skipUnless(os.name=='nt','send-side draining is the Windows pipe path; POSIX drains on the reader thread')
     def test_ipc_send_drains_pending_replies_and_overlay_bounds_burst(self):
         import io
         from nicoview.comments import Comment
@@ -149,6 +151,7 @@ class MediaRegressions(unittest.TestCase):
         self.assertEqual(comment_calls[-1].args[0][2],'c199')
         worker.ipc=None;worker.close()
 
+    @unittest.skipUnless(os.name=='nt','send-side draining is the Windows pipe path; POSIX drains on the reader thread')
     def test_ipc_reader_and_snapshot_remain_usable_during_blocked_write(self):
         writing=threading.Event();release_writer=threading.Event();drained=threading.Event()
         snapshot_done=threading.Event()

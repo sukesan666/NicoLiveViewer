@@ -24,6 +24,11 @@ def app_dir():
     return Path(sys.executable).parent if getattr(sys,'frozen',False) else Path(__file__).resolve().parents[2]
 
 
+def ui_font_family(root):
+    try:return 'Noto Sans JP' if 'Noto Sans JP' in tkfont.families(root) else 'Yu Gothic UI'
+    except Exception:return 'Yu Gothic UI'
+
+
 def find_player():
     exe='mpv.exe' if os.name=='nt' else 'mpv'
     candidates=[app_dir()/'player'/exe,Path(__file__).resolve().parents[3]/'player'/exe]
@@ -48,15 +53,15 @@ class App:
         self.pending_credentials=None;self.pending_request=None;self.pending_login_email=''
         self.authenticated=False;self.auth_email=''
         root.title(tr('ニコ生ビューア'));root.geometry('790x735');root.minsize(700,690)
-        root.configure(bg='#f3f5f8')
+        root.configure(bg='#eef0f4')
         style=ttk.Style(root);style.theme_use('clam')
-        style.configure('.',font=('Yu Gothic UI',10),background='#f3f5f8')
-        style.configure('TLabel',foreground='#25334b')
+        style.configure('.',font=(ui_font_family(root),10),background='#eef0f4')
+        style.configure('TLabel',foreground='#243149')
         style.configure('TButton',padding=(12,7))
-        style.configure('Accent.TButton',background='#315cdd',foreground='white',padding=(18,9))
-        style.map('Accent.TButton',background=[('active','#254ab7'),('disabled','#a9b4d0')])
+        style.configure('Accent.TButton',background='#2f6bd8',foreground='white',padding=(18,9))
+        style.map('Accent.TButton',background=[('active','#2656ad'),('disabled','#a9b4d0')])
         style.configure('TLabelframe',padding=12)
-        style.configure('TLabelframe.Label',font=('Yu Gothic UI',10,'bold'))
+        style.configure('TLabelframe.Label',font=(ui_font_family(root),10,'bold'))
         self.fonts=sorted({f for f in tkfont.families(root) if not f.startswith('@')})
         self.settings=clean_settings(load_settings(self.settings_path),self.fonts)
         if not Path(self.settings['player_path']).is_file():self.settings['player_path']=find_player()
@@ -92,7 +97,7 @@ class App:
                 self.auth_status.set(tr('前回のログイン状態を復元しました。再生時に有効性を確認します。'))
         except (OSError,ValueError):
             self.auth_status.set(tr('保存セッションを読み込めません。ブラウザでログインし直してください。'))
-        canvas=tk.Canvas(root,bg='#f3f5f8',highlightthickness=0)
+        canvas=tk.Canvas(root,bg='#eef0f4',highlightthickness=0)
         root.columnconfigure(0,weight=1);root.rowconfigure(0,weight=1)
         scroll=AutoScrollbar(root,orient='vertical',command=canvas.yview)
         scroll.grid(row=0,column=1,sticky='ns');canvas.grid(row=0,column=0,sticky='nsew')
@@ -103,10 +108,10 @@ class App:
         canvas.bind('<Configure>',lambda e:canvas.itemconfigure(window,width=e.width))
         canvas.bind_all('<MouseWheel>',lambda e:canvas.yview_scroll(-int(e.delta/120),'units')
                         if e.widget.winfo_class() not in ('TCombobox','TSpinbox') else None)
-        ttk.Label(outer,text=tr('ニコ生ビューア'),font=('Yu Gothic UI',23,'bold')).pack(anchor='w')
+        ttk.Label(outer,text=tr('ニコ生ビューア'),font=(ui_font_family(root),23,'bold')).pack(anchor='w')
         ttk.Label(outer,text=tr('URLから再生。コメントも、自分の読みやすい文字で。'),foreground='#64728a').pack(anchor='w',pady=(2,18))
         ttk.Label(outer,text=tr('番組URL')).pack(anchor='w')
-        self.url_entry=ttk.Entry(outer,textvariable=self.url,font=('Yu Gothic UI',12))
+        self.url_entry=ttk.Entry(outer,textvariable=self.url,font=(ui_font_family(root),12))
         self.url_entry.pack(fill='x',pady=(5,10));self.url_entry.bind('<Return>',lambda e:self.start())
         self.url_menu=tk.Menu(root,tearoff=False)
         for label,action in [(tr('切り取り'),'cut'),(tr('コピー'),'copy'),(tr('貼り付け'),'paste'),(tr('削除'),'delete')]:
@@ -162,7 +167,7 @@ class App:
         links=ttk.Frame(paths);links.grid(row=3,column=0,columnspan=3,sticky='w')
         ttk.Button(links,text=tr('mpvの入手先'),command=lambda:webbrowser.open('https://mpv.io/installation/')).pack(side='left')
         ttk.Button(links,text=tr('FFmpegの入手先'),command=lambda:webbrowser.open('https://ffmpeg.org/download.html')).pack(side='left',padx=8)
-        ttk.Label(outer,textvariable=self.status,wraplength=720,font=('Yu Gothic UI',10,'bold')).pack(anchor='w',pady=(4,5))
+        ttk.Label(outer,textvariable=self.status,wraplength=720,font=(ui_font_family(root),10,'bold')).pack(anchor='w',pady=(4,5))
         ttk.Label(outer,textvariable=self.comment_status,wraplength=720,foreground='#64728a').pack(anchor='w')
         root.protocol('WM_DELETE_WINDOW',self.close);root.after(100,self.poll)
         self.url_entry.focus_set()
@@ -305,8 +310,12 @@ class App:
         except OSError:session_deleted=False
         self.controller.logout();self.password.set('');self.email.set('');self.login.set(False)
         self.authenticated=False;self.auth_email='';self.pending_credentials=None;self.remember.set(False)
-        self.toggle_remember();self.status.set(tr('ログアウトして停止しました。'));self.set_busy(False);self.close_otp()
+        credential_deleted=True
+        try:self.credential_store.delete()
+        except OSError:credential_deleted=False
+        self.status.set(tr('ログアウトして停止しました。'));self.set_busy(False);self.close_otp()
         if not session_deleted:self.auth_status.set(tr('保存セッションを削除できませんでした。フォルダの書き込み権限を確認してください。'))
+        elif not credential_deleted:self.auth_status.set(tr('保存情報を削除できませんでした。フォルダの書き込み権限を確認してください。'))
 
     def browser_login(self):
         if self.controller.busy:
@@ -352,7 +361,7 @@ class App:
         dialog.title(tr('メール認証'));dialog.transient(self.root);dialog.resizable(False,False)
         frame=ttk.Frame(dialog,padding=22);frame.pack()
         ttk.Label(frame,text=tr('メールで届いた6桁の認証コードを入力してください。\n入力待ちは3分で終了します。')).pack()
-        code=tk.StringVar();entry=ttk.Entry(frame,textvariable=code,font=('Yu Gothic UI',18),width=12);entry.pack(pady=14);entry.focus_set()
+        code=tk.StringVar();entry=ttk.Entry(frame,textvariable=code,font=(ui_font_family(frame),18),width=12);entry.pack(pady=14);entry.focus_set()
         def send():
             value=code.get().strip()
             if len(value)!=6 or not value.isascii() or not value.isdigit():return

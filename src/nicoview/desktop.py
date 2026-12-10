@@ -31,17 +31,27 @@ def scaled_wav(path,volume):
     if path.stat().st_size>10*1024*1024: raise ValueError('WAVは10MB以内にしてください')
     with wave.open(str(path),'rb') as source:
         params=source.getparams()
-        if params.sampwidth not in (1,2,3,4) or params.nframes/params.framerate>60: raise ValueError('60秒以内のPCM WAVを指定してください')
+        if params.sampwidth not in (1,2,3,4) or params.framerate<=0 or params.nframes/params.framerate>60: raise ValueError('60秒以内のPCM WAVを指定してください')
         frames=source.readframes(params.nframes)
     gain=max(0,min(100,int(volume)))/100
     width=params.sampwidth
-    data=bytearray(len(frames))
-    for pos in range(0,len(frames),width):
-        n=int.from_bytes(frames[pos:pos+width],'little',signed=width>1)
-        if width==1: n-=128
-        n=round(n*gain)
-        if width==1: n+=128
-        data[pos:pos+width]=n.to_bytes(width,'little',signed=width>1)
+    if gain==1.0:
+        data=frames
+    elif width==2:
+        import array
+        samples=array.array('h'); samples.frombytes(frames[:len(frames)//2*2])
+        if sys.byteorder!='little': samples.byteswap()
+        scaled=array.array('h',[round(v*gain) for v in samples])
+        if sys.byteorder!='little': scaled.byteswap()
+        data=scaled.tobytes()
+    elif width==1:
+        data=bytes(max(0,min(255,round((v-128)*gain)+128)) for v in frames)
+    else:
+        data=bytearray(len(frames))
+        for pos in range(0,len(frames),width):
+            n=int.from_bytes(frames[pos:pos+width],'little',signed=True)
+            n=round(n*gain)
+            data[pos:pos+width]=n.to_bytes(width,'little',signed=True)
     output=io.BytesIO()
     with wave.open(output,'wb') as dest:
         dest.setparams(params); dest.writeframes(data)
@@ -53,14 +63,19 @@ class NotificationSound:
         if kind not in ('play','record','both') or in_quiet_hours(settings,now): return False
         path=settings.get('sound_record' if kind in ('record','both') else 'sound_play','')
         if not path or not Path(path).is_file() or settings.get('sound_volume',80)<=0: return False
+        if sys.platform!='win32' and not sys.platform.startswith('linux') and sys.platform!='darwin': return False
+        try:
+            with wave.open(path,'rb') as probe: params=probe.getparams()
+        except (OSError,ValueError,wave.Error,EOFError): return False
+        if params.sampwidth not in (1,2,3,4) or params.framerate<=0 or params.nframes/params.framerate>60: return False
         with self._lock:
             current=time.monotonic()
             if self.last_event is not None and current-self.last_event<float(settings.get('notification_group_seconds',5)): return False
-            try: data=scaled_wav(path,settings.get('sound_volume',80))
-            except (OSError,ValueError,wave.Error,EOFError): return False
-            if sys.platform!='win32' and not sys.platform.startswith('linux') and sys.platform!='darwin': return False
             self.last_event=current
+        volume=settings.get('sound_volume',80)
         def play():
+            try: data=scaled_wav(path,volume)
+            except (OSError,ValueError,wave.Error,EOFError): return
             if sys.platform=='win32':
                 import winsound
                 try: winsound.PlaySound(data,winsound.SND_MEMORY|winsound.SND_NODEFAULT)

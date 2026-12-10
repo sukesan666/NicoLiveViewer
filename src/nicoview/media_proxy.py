@@ -2,12 +2,15 @@
 import re
 import threading
 import uuid
+from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from urllib.parse import urljoin,urlsplit
 
 class MediaProxy:
+    MAX_ROUTES=50000
     def __init__(self,session,stream,wsclient=None):
-        self.session=session;self.wsclient=wsclient;self.routes={};self.lock=threading.Lock();self.closed=False
+        self.session=session;self.wsclient=wsclient;self.routes=OrderedDict();self._by_url={}
+        self._pinned=set();self.lock=threading.Lock();self.closed=False
         streams=list(getattr(stream,'substreams',[]) or [stream])
         self.origins={urlsplit(s.url).hostname for s in streams}
         for s in streams:self._validate(s.url)
@@ -18,10 +21,12 @@ class MediaProxy:
         self.server=ThreadingHTTPServer(('127.0.0.1',0),Handler);self.server.daemon_threads=True
         self.base=f'http://127.0.0.1:{self.server.server_port}/'
         video=self.register(streams[0].url)
+        self._pinned.add('/'+video[len(self.base):])
         if len(streams)>1:
             audio=self.register(streams[1].url)
+            self._pinned.add('/'+audio[len(self.base):])
             body=f'#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="audio",DEFAULT=YES,AUTOSELECT=YES,URI="{audio}"\n#EXT-X-STREAM-INF:BANDWIDTH=12000000,AUDIO="audio"\n{video}\n'
-            key=uuid.uuid4().hex+'.m3u8';self.routes['/'+key]=body.encode();self.url=self.base+key
+            key=uuid.uuid4().hex+'.m3u8';self.routes['/'+key]=body.encode();self._pinned.add('/'+key);self.url=self.base+key
         else:self.url=video
         threading.Thread(target=self.server.serve_forever,daemon=True).start()
         if wsclient is not None:wsclient.opened.set()
@@ -36,11 +41,19 @@ class MediaProxy:
         self._validate(url)
         with self.lock:
             # Reuse routes so a long broadcast cannot grow this registry per reload.
-            for key,value in self.routes.items():
-                if value==url:return self.base+key[1:]
-            if len(self.routes)>200000:raise ValueError('Media playlist too large')
+            key=self._by_url.get(url)
+            if key is not None:
+                self.routes.move_to_end(key)
+                return self.base+key[1:]
             key='/'+uuid.uuid4().hex+('.m3u8' if '.m3u8' in urlsplit(url).path else '')
             self.routes[key]=url
+            self._by_url[url]=key
+            # Bound the registry: evict the oldest segment routes first. The
+            # initial stream routes and the master playlist are pinned.
+            while len(self.routes)>self.MAX_ROUTES:
+                old_key,old_value=next((k,v) for k,v in self.routes.items() if k not in self._pinned)
+                del self.routes[old_key]
+                if isinstance(old_value,str):self._by_url.pop(old_value,None)
             return self.base+key[1:]
 
     def rewrite(self,text,url):
@@ -96,4 +109,4 @@ class MediaProxy:
             if response is not None:response.close()
 
     def close(self):
-        self.closed=True;self.server.shutdown();self.server.server_close();self.routes.clear()
+        self.closed=True;self.server.shutdown();self.server.server_close();self.routes.clear();self._by_url.clear()

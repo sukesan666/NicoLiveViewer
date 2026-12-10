@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 import tkinter as tk
-from tkinter import ttk, filedialog, messagebox, simpledialog
+from tkinter import ttk, filedialog, messagebox, simpledialog, font as tkfont
 import uuid
 import webbrowser
 
@@ -34,6 +34,15 @@ from .push_registration import FollowSubscriptions, session_fingerprint
 
 MODE={'play':'再生','record':'録画','both':'再生＋録画'}
 STATE={'waiting':'待機','queued':'起動待ち','started':'実行済み','ended':'終了','disabled':'無効'}
+
+_FONT_FAMILY=None
+def ui_font_family(root):
+    """UI font: prefer Noto Sans JP when installed, else Yu Gothic UI."""
+    global _FONT_FAMILY
+    if _FONT_FAMILY is None:
+        try:_FONT_FAMILY='Noto Sans JP' if 'Noto Sans JP' in tkfont.families(root) else 'Yu Gothic UI'
+        except Exception:_FONT_FAMILY='Yu Gothic UI'
+    return _FONT_FAMILY
 
 def clock_text(seconds):
     seconds=max(0,int(seconds or 0));h,rem=divmod(seconds,3600);m,s=divmod(rem,60)
@@ -165,7 +174,7 @@ class StudioApp:
         content=zoom_container(self.root)
         body=ttk.Frame(content,padding=24);body.pack(fill='both',expand=True)
         row=ttk.Frame(body);row.pack(fill='x')
-        self.url_entry=ttk.Entry(row,textvariable=self.url,font=('Yu Gothic UI',12))
+        self.url_entry=ttk.Entry(row,textvariable=self.url,font=(ui_font_family(self.root),12))
         self.url_entry.pack(side='left',fill='x',expand=True,padx=(0,10));self.url_entry.bind('<Return>',lambda e:self.launch_url())
         self.url_entry.bind('<Button-3>',self.url_context);self.url_entry.bind('<Shift-F10>',self.url_context)
         ttk.Button(row,text=tr('▶ 再生'),style='Accent.TButton',command=self.launch_url).pack(side='left')
@@ -173,7 +182,7 @@ class StudioApp:
         for label,command in [(tr('番組を探す'),self.open_discovery),(tr('予約'),self.open_schedule_picker),(tr('予約と履歴'),self.open_reservations),(tr('録画一覧'),self.open_library)]:
             ttk.Button(nav,text=label,command=command).pack(side='left',padx=(0,8))
         ttk.Button(nav,text=tr('ログイン'),command=self.show_account).pack(side='right')
-        ttk.Label(body,text=tr('再生・録画中'),font=('Yu Gothic UI',13,'bold')).pack(anchor='w',pady=(0,8))
+        ttk.Label(body,text=tr('再生・録画中'),font=(ui_font_family(self.root),13,'bold')).pack(anchor='w',pady=(0,8))
         footer=ttk.Frame(body);footer.pack(side='bottom',fill='x')
         frame=ScrollableTree(body,columns=('mode','title','state'),show='headings',selectmode='browse',height=4)
         frame.pack(fill='x')
@@ -986,9 +995,9 @@ class StudioApp:
         restart=values['language']!=get_language() or values['ui_scale']!=round(zoom_factor(self.root)*100)
         self.status.set(tr('設定を保存しました。言語と画面の拡大率はソフトの再起動後に適用されます。') if restart else tr('設定を保存しました。画質と再生ソフトの変更は次の再生から適用されます。'))
     def apply_theme(self):
-        dark=self.settings['theme']=='dark';self.root._dark_mode=dark;bg='#212121' if dark else '#f4f6fa';fg='#ffffff' if dark else '#243149';field='#303030' if dark else '#ffffff'
+        dark=self.settings['theme']=='dark';self.root._dark_mode=dark;bg='#16181d' if dark else '#eef0f4';fg='#e8eaf0' if dark else '#243149';field='#1f232b' if dark else '#ffffff'
         self.root.configure(bg=bg);style=ttk.Style(self.root);style.theme_use('clam')
-        style.configure('.',background=bg,foreground=fg,font=('Yu Gothic UI',10))
+        style.configure('.',background=bg,foreground=fg,font=(ui_font_family(self.root),10))
         for kind in ('TLabel','TLabelframe.Label','TCheckbutton','TRadiobutton'):
             style.configure(kind,background=bg,foreground=fg)
         zoom=zoom_factor(self.root)
@@ -1001,23 +1010,23 @@ class StudioApp:
         self.root.option_add('*TCombobox*Listbox.foreground',fg)
         self.root.option_add('*TCombobox*Listbox.background',field)
         self.root.option_add('*TCombobox*Listbox.selectForeground','#ffffff')
-        self.root.option_add('*TCombobox*Listbox.selectBackground','#505050')
+        self.root.option_add('*TCombobox*Listbox.selectBackground','#2b4a7a')
         for kind in ('TButton','TCheckbutton','TRadiobutton','TCombobox','TEntry','TNotebook.Tab'):
             style.map(kind,foreground=[('disabled',fg),('active',fg),('!disabled',fg)])
         tab_fg=fg
         style.configure('TNotebook.Tab',foreground=tab_fg)
         style.map('TNotebook.Tab',foreground=[('disabled',tab_fg),('selected',tab_fg),('active',tab_fg),('!disabled',tab_fg)])
-        style.map('TButton',background=[('active','#424242' if dark else '#e2e7ef')])
+        style.map('TButton',background=[('active','#2c333f' if dark else '#e2e7ef')])
         style.map('TCombobox',fieldbackground=[('readonly',field)],selectforeground=[('readonly',fg)],selectbackground=[('readonly',field)])
-        style.configure('MenuBar.TFrame',background='#171717' if dark else bg)
-        style.configure('Menu.TButton',background='#171717' if dark else bg,foreground=fg,anchor='w',borderwidth=0)
-        style.map('Menu.TButton',background=[('active','#424242' if dark else '#e2e7ef')],foreground=[('active',fg)])
+        style.configure('MenuBar.TFrame',background='#101216' if dark else bg)
+        style.configure('Menu.TButton',background='#101216' if dark else bg,foreground=fg,anchor='w',borderwidth=0)
+        style.map('Menu.TButton',background=[('active','#2c333f' if dark else '#e2e7ef')],foreground=[('active',fg)])
         style.configure('Treeview',background=field,fieldbackground=field,foreground=fg,rowheight=int(38*zoom),borderwidth=0)
         style.configure('Treeview.Heading',padding=int(8*zoom),background=bg,foreground=fg)
-        style.map('Treeview',background=[('selected','#424242' if dark else '#285da8')],foreground=[('selected','white')])
-        style.configure('Accent.TButton',background='#424242' if dark else '#3678dc',foreground='white')
-        style.map('Accent.TButton',background=[('active','#505050' if dark else '#245eb7')])
-        style.configure('Muted.TLabel',foreground=fg)
+        style.map('Treeview',background=[('selected','#2b4a7a' if dark else '#285da8')],foreground=[('selected','white')])
+        style.configure('Accent.TButton',background='#4f83e3' if dark else '#2f6bd8',foreground='white')
+        style.map('Accent.TButton',background=[('active','#3a6bd0' if dark else '#2656ad')])
+        style.configure('Muted.TLabel',foreground='#9aa3b2' if dark else '#64728a')
         self.paint_ttk(style,dark,bg,fg,field)
         if self.account_window:
             self.account_window.configure(bg=bg)
@@ -1029,7 +1038,7 @@ class StudioApp:
     def paint_ttk(self,style,dark,bg,fg,field):
         """Darken clam's remaining light borders, troughs and indicators; light mode restores clam's own values."""
         saved=self.__dict__.setdefault('_clam_light',{})
-        edge,lit,shade,trough,thumb,hover='#505050','#424242','#303030','#171717','#424242','#505050'
+        edge,lit,shade,trough,thumb,hover='#3a4152','#2c333f','#1a1e26','#101216','#2c333f','#39424f'
         def paint(name,options=None,maps=None,light=None):
             for option in options or {}:
                 if (name,option) not in saved:saved[(name,option)]=style.lookup(name,option)
@@ -1051,7 +1060,7 @@ class StudioApp:
         paint('TNotebook.Tab',{**frame,'background':field},{'background':[('selected',thumb),(field,)],'lightcolor':[('selected',lit),(shade,)]})
         paint('TButton',maps={'lightcolor':[('pressed',shade)],'darkcolor':[('pressed',shade)]})
         paint('TScrollbar',{'troughcolor':trough,'arrowcolor':fg},{'background':[('disabled',shade),('active',hover),(thumb,)]},light={'arrowcolor':'#000000'})
-        paint('TScale',{'troughcolor':trough},{'background':[('disabled',thumb),('active','#6a6a6a'),(hover,)]})
+        paint('TScale',{'troughcolor':trough},{'background':[('disabled',thumb),('active','#55606f'),(hover,)]})
         paint('TSeparator',maps={'background':[(edge,)]})
         paint('TCombobox',maps={'background':[('active',hover),('pressed',hover),(thumb,)],'bordercolor':[('focus',hover)]})
         paint('TSpinbox',{'fieldbackground':field,'arrowcolor':fg},{'background':[('readonly',field),(thumb,)],'bordercolor':[('focus',hover)]},light={'fieldbackground':'#ffffff','arrowcolor':'#000000'})

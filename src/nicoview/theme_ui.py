@@ -15,22 +15,22 @@ def title_theme(window,dark):
         handle=user.GetAncestor(window.winfo_id(),2)
         set_attribute=ctypes.windll.dwmapi.DwmSetWindowAttribute
         set_attribute.argtypes=[wintypes.HWND,wintypes.DWORD,ctypes.c_void_p,wintypes.DWORD]
-        for attribute,value in ((20,int(dark)),(35,0x171717 if dark else 0xFFFFFFFF),(36,0xFFFFFF if dark else 0xFFFFFFFF)):
+        for attribute,value in ((20,int(dark)),(35,0x1D1816 if dark else 0xFFFFFFFF),(36,0xFFFFFF if dark else 0xFFFFFFFF)):
             data=wintypes.DWORD(value);set_attribute(handle,attribute,ctypes.byref(data),ctypes.sizeof(data))
     except (OSError,AttributeError,tk.TclError):pass
 
 
 def theme_widgets(window):
     dark=getattr(window._root(),'_dark_mode',False)
-    bg='#212121' if dark else '#f4f6fa';fg='#ffffff' if dark else '#243149'
+    bg='#16181d' if dark else '#eef0f4';fg='#e8eaf0' if dark else '#243149'
     def visit(widget):
         if isinstance(widget,(tk.Tk,tk.Toplevel)):
             widget.configure(bg=bg);title_theme(widget,dark)
         elif isinstance(widget,tk.Canvas):widget.configure(bg=bg)
         elif isinstance(widget,tk.Text):
             if not hasattr(widget,'_light_edge'):widget._light_edge=(widget.cget('highlightbackground'),widget.cget('highlightcolor'),widget.cget('relief'))
-            widget.configure(bg='#303030' if dark else '#ffffff',fg=fg,insertbackground=fg,selectbackground='#505050',selectforeground='#ffffff')
-            widget.configure(highlightbackground='#505050',highlightcolor='#505050',relief='flat') if dark else widget.configure(highlightbackground=widget._light_edge[0],highlightcolor=widget._light_edge[1],relief=widget._light_edge[2])
+            widget.configure(bg='#1f232b' if dark else '#ffffff',fg=fg,insertbackground=fg,selectbackground='#2b4a7a',selectforeground='#ffffff')
+            widget.configure(highlightbackground='#3a4152',highlightcolor='#3a4152',relief='flat') if dark else widget.configure(highlightbackground=widget._light_edge[0],highlightcolor=widget._light_edge[1],relief=widget._light_edge[2])
         elif isinstance(widget,(ttk.Label,ttk.LabelFrame)):widget.configure(foreground=fg) if isinstance(widget,ttk.Label) else None
         for child in widget.winfo_children():visit(child)
     visit(window)

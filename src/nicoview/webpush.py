@@ -17,6 +17,7 @@ from Crypto.Protocol.KDF import HKDF
 from Crypto.Hash import SHA256
 from .ui import app_dir
 from .preferences import atomic_json
+from .credentials import protect, unprotect
 from .push_registration import session_fingerprint
 
 PUSH_SERVICE = "wss://push.services.mozilla.com/"
@@ -88,13 +89,14 @@ class WebPushCrypto:
         if len(payload_bytes) < 16 + 4 + 1 + 65 + 16:
             raise ValueError('Payload too short')
         salt = payload_bytes[:16]
+        record_size = int.from_bytes(payload_bytes[16:20], 'big')
         pub_len = payload_bytes[20]
         server_pub_bytes = payload_bytes[21:21 + pub_len]
-        ciphertext_and_tag = payload_bytes[21 + pub_len:]
-        if len(ciphertext_and_tag) < 16:
+        body = payload_bytes[21 + pub_len:]
+        if record_size <= 16:
+            raise ValueError('Invalid record size')
+        if len(body) <= 16:
             raise ValueError('Ciphertext too short')
-        ciphertext = ciphertext_and_tag[:-16]
-        tag = ciphertext_and_tag[-16:]
 
         # Import server public key
         if len(server_pub_bytes) != 65 or server_pub_bytes[0] != 4:
@@ -113,14 +115,30 @@ class WebPushCrypto:
             prk_info = b"WebPush: info\0" + context
             prk = HKDF(secret, 32, self.auth_secret, SHA256, 1, prk_info)
             cek = HKDF(prk, 16, salt, SHA256, 1, b"Content-Encoding: aes128gcm\0")
-            nonce = HKDF(prk, 12, salt, SHA256, 1, b"Content-Encoding: nonce\0")
-            cipher = AES.new(cek, AES.MODE_GCM, nonce=nonce)
-            decrypted = cipher.decrypt_and_verify(ciphertext, tag)
-            # RFC 8188 puts a delimiter before optional zero padding.
-            decrypted = decrypted.rstrip(b'\x00')
-            if not decrypted.endswith(b'\x02'):
-                raise ValueError('Invalid final record delimiter')
-            return decrypted[:-1].decode('utf-8')
+            base_nonce = HKDF(prk, 12, salt, SHA256, 1, b"Content-Encoding: nonce\0")
+            # RFC 8188: the body is a sequence of records of up to record_size
+            # bytes; each record carries its own GCM tag and is encrypted
+            # with the base nonce XORed with its sequence number. Each
+            # plaintext record ends with a delimiter (0x01, or 0x02 on the
+            # final record) preceded by optional zero padding.
+            out = bytearray()
+            offset = 0
+            sequence = 0
+            while offset < len(body):
+                record = body[offset:offset + record_size]
+                offset += len(record)
+                final = offset >= len(body)
+                if len(record) <= 16:
+                    raise ValueError('Record too short')
+                nonce = bytes(b ^ s for b, s in zip(base_nonce, sequence.to_bytes(12, 'big')))
+                cipher = AES.new(cek, AES.MODE_GCM, nonce=nonce)
+                plain = cipher.decrypt_and_verify(record[:-16], record[-16:])
+                plain = plain.rstrip(b'\x00')
+                if not plain or plain[-1] != (2 if final else 1):
+                    raise ValueError('Invalid record delimiter')
+                out += plain[:-1]
+                sequence += 1
+            return bytes(out).decode('utf-8')
 
         try:
             return try_decrypt(shared_secret)
@@ -153,9 +171,15 @@ class WebPushClient:
 
     def load_state(self):
         try:
-            if self.storage_path.stat().st_size > 65536:
+            if self.storage_path.stat().st_size > 262144:
                 return
             data = json.loads(self.storage_path.read_text(encoding='utf-8'))
+            if isinstance(data, dict) and 'protected' in data:
+                # Current format: the whole state (including the ECDH private
+                # key) is encrypted with the credential store's protect().
+                data = json.loads(unprotect(base64.b64decode(data['protected'], validate=True)))
+            # Anything else is a legacy plaintext file; it is rewritten in
+            # protected form by the next save_state().
             fingerprint = session_fingerprint(self.cookies_fn())
             if not fingerprint or data.get('registered_for') != fingerprint:
                 # A channel belongs to one account session. Reusing it for a new
@@ -179,9 +203,11 @@ class WebPushClient:
 
     def save_state(self):
         try:
-            atomic_json(self.storage_path, {'uaid':self.uaid, 'channel_id':self.channel_id,
+            state = {'uaid':self.uaid, 'channel_id':self.channel_id,
                         'endpoint':self.endpoint, 'crypto':self.crypto.to_dict(),
-                        'registered_for':self.registered_for}, backup=False)
+                        'registered_for':self.registered_for}
+            sealed = base64.b64encode(protect(json.dumps(state).encode('utf-8'))).decode('ascii')
+            atomic_json(self.storage_path, {'protected':sealed}, backup=False)
         except OSError:
             self.report('storage_failed')
 
@@ -258,8 +284,11 @@ class WebPushClient:
         except (ValueError, TypeError, KeyError, IndexError, UnicodeError):
             code = 101
             self.report('decode_failed')
-        ws.send(json.dumps({'messageType':'ack','updates':[
-            {'channelID':self.channel_id, 'version':version, 'code':code}]}))
+        try:
+            ws.send(json.dumps({'messageType':'ack','updates':[
+                {'channelID':self.channel_id, 'version':version, 'code':code}]}))
+        except Exception:
+            pass
 
     def listen(self, ws):
         last_ping = float('-inf')
@@ -277,7 +306,10 @@ class WebPushClient:
                 continue
             if not msg:
                 raise ConnectionError('Push connection closed')
-            data = json.loads(msg)
+            try:
+                data = json.loads(msg)
+            except ValueError:
+                continue
             if isinstance(data,dict) and data.get('messageType') == 'notification':
                 self.handle_notification(ws, data)
 

@@ -23,6 +23,10 @@ class Controller:
         env=os.environ.copy();env['PYTHONPATH']=str(Path(__file__).resolve().parents[1])
         self.proc=subprocess.Popen(cmd,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
             encoding='utf-8',bufsize=1,env=env,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+        if self.job:
+            try:self.job.close()
+            except Exception:pass
+            self.job=None
         try:self.job=Job(self.proc)
         except Exception:
             self.proc.kill();self.proc.wait();self.proc=None;raise
@@ -71,21 +75,26 @@ class Controller:
             if action=='volume':value=min(100,value)
         if action=='mute' and not isinstance(value,bool):raise ValueError('Invalid mute value')
         if action=='pause' and value is not None and not isinstance(value,bool):raise ValueError('Invalid pause value')
-        if self.busy:self._send({'type':'control','request_id':self.current,'action':action,'value':value})
+        if self.busy:
+            try:self._send({'type':'control','request_id':self.current,'action':action,'value':value})
+            except OSError:pass
 
     def configure(self,settings):
         self.settings=settings.copy()
         if self.proc and self.proc.poll() is None:
-            self._send({'type':'configure','request_id':self.current,'settings':settings})
+            try:self._send({'type':'configure','request_id':self.current,'settings':settings})
+            except OSError:pass
 
     def submit_otp(self,request_id,code):
         if request_id==self.current and self.busy:
-            self._send({'type':'otp','request_id':request_id,'code':code})
+            try:self._send({'type':'otp','request_id':request_id,'code':code})
+            except OSError:pass
 
     def post_comment(self,request_id,text,anonymous):
         if not self.busy or request_id!=self.current:raise ValueError('投稿先が変わりました。投稿ウィンドウを開き直してください。')
         ident=uuid.uuid4().hex
-        self._send({'type':'post_comment','request_id':request_id,'post_id':ident,'text':text,'anonymous':anonymous})
+        try:self._send({'type':'post_comment','request_id':request_id,'post_id':ident,'text':text,'anonymous':anonymous})
+        except OSError:raise ValueError('投稿先が変わりました。投稿ウィンドウを開き直してください。')
         return ident
 
     def stop(self):
