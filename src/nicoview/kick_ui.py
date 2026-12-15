@@ -820,6 +820,12 @@ class KickPostWindow:
     def _client(self):
         return self.client_factory(self.app.kick_session_store.load())
 
+    def reload_emotes(self):
+        """Reload stamp tabs in the background (e.g. after claiming a reward)."""
+        if self.closed:
+            return
+        threading.Thread(target=self._load_emotes, daemon=True, name='kick-emote-list').start()
+
     def _load_emotes(self):
         client = self._client()
         try:
@@ -851,7 +857,10 @@ class KickPostWindow:
                 if kind == 'emotes':
                     self._show_emotes(data)
                 elif kind == 'emotes_error':
-                    self.loading.configure(text=tr('スタンプを読み込めませんでした: {0}').format(tr(data)))
+                    if getattr(self, 'loading', None) and self.loading.winfo_exists():
+                        self.loading.configure(text=tr('スタンプを読み込めませんでした: {0}').format(tr(data)))
+                    else:
+                        self.status.set(tr('スタンプを読み込めませんでした: {0}').format(tr(data)))
                 elif kind == 'sent':
                     self.text.set('')
                     self.status.set(tr('投稿しました。'))
@@ -911,8 +920,13 @@ class KickPostWindow:
     # --- stamps -------------------------------------------------------------
 
     def _show_emotes(self, groups):
-        self.book.forget(self.loading)
-        self.loading.destroy()
+        for tab in list(self.book.tabs()):
+            widget = self.book.nametowidget(tab)
+            self.book.forget(tab)
+            widget.destroy()
+        self.loading = None
+        self.names = {}
+        self.waiting = []
         if not groups:
             empty = ttk.Label(self.book, text=tr('使えるスタンプがありません。'), padding=12)
             self.book.add(empty, text=tr('スタンプ'))

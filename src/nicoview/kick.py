@@ -33,6 +33,13 @@ HEADERS = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
            'Accept': 'application/json'}
 POPULAR_REFRESH_SECONDS = 300
 
+# Kick's web player reports watch time over this websocket; the client
+# token is the public one shipped in kick.com's own scripts.
+VIEWER_CLIENT_TOKEN = 'e1393935a959b4020a4491574f6490129f678acdaa92760471263db43487f823'
+VIEWER_TOKEN_URL = 'https://websockets.kick.com/viewer/v1/token'
+VIEWER_WS_URL = 'wss://websockets.kick.com/viewer/v1/connect'
+DEFAULT_WATCH_INTERVAL = 120
+
 # Language tags Kick attaches to livestreams (ISO codes); the UI offers
 # these plus "all". Filtering also matches a free-text language value.
 LANGUAGES = ('ja', 'en', 'ko', 'zh', 'es', 'pt', 'tr', 'ru', 'de', 'fr',
@@ -263,10 +270,12 @@ class KickClient:
             headers['X-XSRF-TOKEN'] = xsrf
         return headers
 
-    def _get(self, url, params=None, auth=False):
+    def _get(self, url, params=None, auth=False, extra_headers=None):
         headers = dict(HEADERS)
         if auth:
             headers.update(self.auth_headers())
+        if extra_headers:
+            headers.update(extra_headers)
         try:
             response = self.http.get(url, params=params, headers=headers,
                                      timeout=(5, 15), allow_redirects=False)
@@ -292,7 +301,16 @@ class KickClient:
         slug = parse_slug(slug)
         if not slug:
             raise KickError('Kickの配信者名またはURLを確認してください。')
-        data = self._get(f'https://kick.com/emotes/{slug}')
+        url = f'https://kick.com/emotes/{slug}'
+        # A logged-in session also returns the viewer's own Collectibles
+        # (daily / event stamps); fall back to the public list on any refusal.
+        if has_kick_session(self.cookies):
+            try:
+                data = self._get(url, auth=True)
+            except KickError:
+                data = self._get(url)
+        else:
+            data = self._get(url)
         groups = []
         for group in data if isinstance(data, list) else []:
             if not isinstance(group, dict):
@@ -302,7 +320,7 @@ class KickClient:
                 if not isinstance(emote, dict):
                     continue
                 emote_id, name = _int(emote.get('id')), _text(emote.get('name'), 60)
-                if emote_id and re.fullmatch(r'[A-Za-z0-9_]{1,60}', name or ''):
+                if emote_id and re.fullmatch(r'[A-Za-z0-9_-]{1,60}', name or ''):
                     items.append({'id': str(emote_id), 'name': name,
                                   'subscribers_only': bool(emote.get('subscribers_only'))})
             label = _text(group.get('name') or group.get('slug'), 60)
@@ -360,6 +378,41 @@ class KickClient:
         if not stream['playback_url']:
             stream['playback_url'] = _https_url(data.get('playback_url'))
         return stream
+
+    def channel_watch_info(self, slug):
+        """{'channel_id', 'livestream_id', 'vod_id'} Kick's watch tracking
+        needs, or None when the channel is not live."""
+        slug = parse_slug(slug)
+        if not slug:
+            return None
+        data = self._get('https://kick.com/api/v2/channels/' + quote(slug) + '/info')
+        if not isinstance(data, dict):
+            return None
+        live = data.get('livestream') if isinstance(data.get('livestream'), dict) else {}
+        info = {'channel_id': _int(data.get('id')), 'livestream_id': _int(live.get('id')),
+                'vod_id': _text(live.get('vod_id'), 120)}
+        return info if all(info.values()) else None
+
+    def watch_tracking_interval(self):
+        """Seconds between watch-time events, as Kick's own settings say."""
+        try:
+            data = self._get('https://kick.com/api/internal/settings/global')
+        except KickError:
+            return DEFAULT_WATCH_INTERVAL
+        body = data.get('data') if isinstance(data, dict) and isinstance(data.get('data'), dict) else data
+        events = body.get('events') if isinstance(body, dict) else None
+        entry = events.get('tracking.user.watch.livestream') if isinstance(events, dict) else None
+        interval = _int(entry.get('interval')) if isinstance(entry, dict) else 0
+        return max(30, min(600, interval)) if interval else DEFAULT_WATCH_INTERVAL
+
+    def viewer_token(self):
+        """Short-lived token for Kick's viewer websocket (never logged)."""
+        if not has_kick_session(self.cookies):
+            raise KickLoginRequired('視聴時間の記録にはKickへのログインが必要です。')
+        data = self._get(VIEWER_TOKEN_URL, auth=True,
+                         extra_headers={'X-CLIENT-TOKEN': VIEWER_CLIENT_TOKEN})
+        body = data.get('data') if isinstance(data, dict) and isinstance(data.get('data'), dict) else data
+        return _text(body.get('token'), 256) if isinstance(body, dict) else ''
 
     def popular(self, limit=100, language=''):
         """Live streams by viewer count, optionally filtered server-side by language.
@@ -493,7 +546,7 @@ def expand_emote_names(text, emotes):
     def replace(match):
         emote_id = emotes.get(match.group(1))
         return f'[emote:{emote_id}:{match.group(1)}]' if emote_id else match.group(0)
-    return re.sub(r':([A-Za-z0-9_]{1,60}):', replace, str(text or ''))
+    return re.sub(r':([A-Za-z0-9_-]{1,60}):', replace, str(text or ''))
 
 
 def clean_kick_cookies(cookies):
@@ -1304,6 +1357,7 @@ class KickPlayer:
         self.proc = None
         self.chat = None
         self.overlay = None
+        self.viewer = None
         self.comments_visible = True  # quick per-playback toggle; never saved
         self.warnings = []
         self.subtitle = AssSubtitleWriter(
@@ -1329,6 +1383,7 @@ class KickPlayer:
         if not isinstance(settings, dict):
             return
         self.settings = dict(settings)
+        self._sync_viewer()
         self.subtitle.configure(**self._subtitle_kwargs(settings))
         if self.overlay:
             self.overlay.configure(settings)
@@ -1442,7 +1497,27 @@ class KickPlayer:
         self._guard = threading.Thread(target=self._guard_loop, daemon=True,
                                        name='kick-player-guard')
         self._guard.start()
+        self._sync_viewer()
         return self
+
+    def _is_watching(self):
+        return bool(self.running and self.state == 'playing' and not self._stopping.is_set())
+
+    def _sync_viewer(self):
+        """Run the watch-time session while logged in, playing and enabled."""
+        want = bool(self.running and not self._stopping.is_set()
+                    and has_kick_session(self.cookies)
+                    and (self.settings or {}).get('kick_watch_tracking', True))
+        if want and self.viewer is None:
+            self.viewer = KickViewerSession(self.stream['slug'], self.cookies, self._is_watching)
+            self.viewer.start()
+        elif not want:
+            self._stop_viewer()
+
+    def _stop_viewer(self):
+        viewer, self.viewer = self.viewer, None
+        if viewer:
+            viewer.stop()
 
     def _launch(self, url):
         """Open MPC-BE on url and attach the comment overlay to it."""
@@ -1594,6 +1669,7 @@ class KickPlayer:
 
     def _end(self):
         self.state = 'ended'
+        self._stop_viewer()
         self.on_event('ended')
         if self.close_on_end:
             self.stop()
@@ -1665,6 +1741,7 @@ class KickPlayer:
     def stop(self):
         self._stopping.set()
         self._wake.set()
+        self._stop_viewer()
         if self.chat:
             self.chat.stop()
             self.chat = None
@@ -2156,6 +2233,124 @@ class KickChat(threading.Thread):
             special = parse_special_event(event, data)
             if special:
                 self.on_comment(special)
+
+
+class KickViewerSession(threading.Thread):
+    """Reports watch time to Kick while a stream is really playing.
+
+    Kick counts level / daily-reward watch time from the viewer websocket
+    the web player keeps open. MPC-BE plays the stream outside that page,
+    so this session sends the same few messages (channel handshake every
+    15 s, a watch event every `interval` s, a ping every 30 s) but only
+    while is_watching() is true, and leaves the channel as soon as it
+    turns false. Nothing is sent without a Kick login."""
+
+    HANDSHAKE_SECONDS = 15
+    PING_SECONDS = 30
+
+    def __init__(self, slug, cookies, is_watching, client_factory=None,
+                 ws_factory=None, clock=time.monotonic):
+        super().__init__(daemon=True, name='kick-viewer')
+        self.slug = slug
+        self.cookies = cookies
+        self.is_watching = is_watching
+        self.client_factory = client_factory or KickClient
+        self.ws_factory = ws_factory or websocket.create_connection
+        self.clock = clock
+        self.stop_event = threading.Event()
+        self._socket = None
+
+    def stop(self):
+        self.stop_event.set()
+        sock = self._socket
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+    def run(self):
+        delay = 5
+        while not self.stop_event.is_set():
+            if not has_kick_session(self.cookies):
+                return
+            if not self.is_watching():
+                if self.stop_event.wait(1.0):
+                    return
+                continue
+            try:
+                if self._session():
+                    delay = 5
+                    continue
+            except KickLoginRequired:
+                return
+            except Exception:
+                pass
+            if self.stop_event.wait(delay):
+                return
+            delay = min(60, delay * 2)
+
+    def _send(self, socket, kind, message=None):
+        frame = {'type': kind}
+        if message is not None:
+            frame['data'] = {'message': message}
+        socket.send(json.dumps(frame))
+
+    def _session(self):
+        """True when it ended because playback stopped, False on a failure."""
+        client = self.client_factory(self.cookies)
+        try:
+            info = client.channel_watch_info(self.slug)
+            if not info:
+                return False
+            interval = client.watch_tracking_interval()
+            token = client.viewer_token()
+        finally:
+            client.close()
+        if not token:
+            return False
+        socket = self.ws_factory(f'{VIEWER_WS_URL}?token={quote(token, safe="")}',
+                                 timeout=15, origin='https://kick.com',
+                                 header=['User-Agent: ' + HEADERS['User-Agent']])
+        self._socket = socket
+        channel = str(info['channel_id'])
+        last_hand = last_event = None
+        last_ping = self.clock()
+        try:
+            socket.settimeout(1.0)
+            while not self.stop_event.is_set():
+                if not self.is_watching():
+                    return True
+                now = self.clock()
+                if last_hand is None or now - last_hand >= self.HANDSHAKE_SECONDS:
+                    self._send(socket, 'channel_handshake', {'channelId': channel})
+                    last_hand = now
+                if last_event is None or now - last_event >= interval:
+                    self._send(socket, 'user_event', {
+                        'name': 'tracking.user.watch.livestream',
+                        'channel_id': info['channel_id'],
+                        'livestream_id': info['livestream_id'],
+                        'vod_id': info['vod_id']})
+                    last_event = now
+                if now - last_ping >= self.PING_SECONDS:
+                    self._send(socket, 'ping')
+                    last_ping = now
+                try:
+                    if not socket.recv():
+                        return False
+                except websocket.WebSocketTimeoutException:
+                    pass
+            return True
+        finally:
+            self._socket = None
+            try:
+                self._send(socket, 'channel_disconnect', {'channelId': channel})
+            except Exception:
+                pass
+            try:
+                socket.close()
+            except Exception:
+                pass
 
 
 def kick_watch_targets(streams, notify_enabled, notify_disabled, auto_start):

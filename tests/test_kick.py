@@ -1286,3 +1286,102 @@ class KickChatDispatchTests(unittest.TestCase):
              patch('nicoview.kick.websocket.create_connection', return_value=FakeSocket()):
             watcher._session()
         self.assertEqual(updates, [('al', {'title': 'X', 'category': 'Chat'})])
+
+
+class KickCollectiblesAndViewerTests(unittest.TestCase):
+    def test_emotes_uses_auth_when_logged_in_and_falls_back_on_401(self):
+        col = [{'name': 'Collectibles', 'emotes': [{'id': 5747848, 'name': 'collectibles-4HEad', 'subscribers_only': False}]}]
+        http = FakeHttp(FakeResponse(200, col))
+        groups = KickClient(LOGGED_IN, session=http).emotes('xqc')
+        self.assertEqual([g['name'] for g in groups], ['Collectibles'])
+        self.assertEqual(http.calls[0][1]['Authorization'], 'Bearer 123|AbC')
+        self.assertEqual(kick.expand_emote_names(':collectibles-4HEad:', {'collectibles-4HEad': '5747848'}),
+                         '[emote:5747848:collectibles-4HEad]')
+
+        # Expired session falls back cleanly to anonymous request.
+        http2 = FakeHttp(FakeResponse(401, {}), FakeResponse(200, [{'name': 'Global', 'emotes': [{'id': 1, 'name': 'KEKW'}]}]))
+        groups2 = KickClient(LOGGED_IN, session=http2).emotes('xqc')
+        self.assertEqual([g['name'] for g in groups2], ['Global'])
+        self.assertIn('Authorization', http2.calls[0][1])
+        self.assertNotIn('Authorization', http2.calls[1][1])
+
+    def test_watch_info_interval_and_viewer_token(self):
+        http = FakeHttp(
+            FakeResponse(200, {'id': 42, 'livestream': {'id': 99, 'vod_id': 'vod-uuid'}}),
+            FakeResponse(200, {'events': {'tracking.user.watch.livestream': {'interval': 90}}}),
+            FakeResponse(200, {'data': {'token': 'tok-abc'}}),
+        )
+        client = KickClient(LOGGED_IN, session=http)
+        self.assertEqual(client.channel_watch_info('someone'),
+                         {'channel_id': 42, 'livestream_id': 99, 'vod_id': 'vod-uuid'})
+        self.assertEqual(client.watch_tracking_interval(), 90)
+        self.assertEqual(client.viewer_token(), 'tok-abc')
+        self.assertEqual(http.calls[2][1]['X-CLIENT-TOKEN'], kick.VIEWER_CLIENT_TOKEN)
+        self.assertIn('Authorization', http.calls[2][1])
+        with self.assertRaises(KickLoginRequired):
+            KickClient([], session=FakeHttp()).viewer_token()
+
+    def test_viewer_session_sends_handshake_watch_ping_and_disconnect(self):
+        sent = []
+        now = [0.0]
+        watching = [True]
+
+        class FakeClient:
+            def __init__(self, cookies):
+                pass
+
+            def channel_watch_info(self, slug):
+                return {'channel_id': 77, 'livestream_id': 88, 'vod_id': 'vod-1'}
+
+            def watch_tracking_interval(self):
+                return 60
+
+            def viewer_token(self):
+                return 'secret-token'
+
+            def close(self):
+                pass
+
+        class FakeSocket:
+            def __init__(self):
+                self.step = 0
+                self.closed = False
+
+            def settimeout(self, _t):
+                pass
+
+            def send(self, msg):
+                sent.append(json.loads(msg))
+
+            def recv(self):
+                self.step += 1
+                if self.step == 1:
+                    now[0] = 31.0  # trigger handshake + ping
+                    raise kick.websocket.WebSocketTimeoutException()
+                if self.step == 2:
+                    now[0] = 62.0  # trigger second watch event
+                    raise kick.websocket.WebSocketTimeoutException()
+                watching[0] = False
+                raise kick.websocket.WebSocketTimeoutException()
+
+            def close(self):
+                self.closed = True
+
+        sock = FakeSocket()
+        urls = []
+        session = kick.KickViewerSession(
+            'someone', LOGGED_IN, lambda: watching[0],
+            client_factory=FakeClient,
+            ws_factory=lambda url, **kw: (urls.append(url), sock)[1],
+            clock=lambda: now[0])
+        self.assertTrue(session._session())
+        self.assertTrue(sock.closed)
+        self.assertTrue(urls[0].endswith('?token=secret-token'))
+        types = [m['type'] for m in sent]
+        self.assertIn('channel_handshake', types)
+        self.assertIn('ping', types)
+        self.assertEqual(types.count('user_event'), 2)
+        self.assertEqual(types[-1], 'channel_disconnect')
+        ev = next(m for m in sent if m['type'] == 'user_event')['data']['message']
+        self.assertEqual(ev, {'name': 'tracking.user.watch.livestream',
+                              'channel_id': 77, 'livestream_id': 88, 'vod_id': 'vod-1'})

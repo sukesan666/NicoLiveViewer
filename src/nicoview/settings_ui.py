@@ -266,6 +266,8 @@ class KickSettingsDialog(_SettingsBase):
     def _build_notify_page(self,page):
         from .kick import LANGUAGES as KICK_LANGUAGES
         self._check(page,'kick_notify',tr('フォロー中の配信開始を通知（クリックで再生）'))
+        self._check(page,'kick_watch_tracking',tr('MPC-BEでの再生中にKickの視聴時間（レベル・スタンプ報酬）を進める（要ログイン）'))
+        self._check(page,'kick_auto_claim_rewards',tr('スタンプ報酬の視聴条件を達成したら自動で受け取って通知する'))
         self._slider(page,'kick_popular_refresh_minutes',tr('人気配信一覧の自動更新間隔（分）'),1,60)
         lang_map={'':tr('すべて（指定なし）')}
         for code in KICK_LANGUAGES: lang_map[code]=code

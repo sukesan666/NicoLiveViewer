@@ -789,6 +789,8 @@ ENGLISH = {
     'コメント非表示': 'comments hidden',
     'コメント表示切替': 'Toggle comments',
     'ギフト・サブスク・ポイント交換などの特別な通知もコメントに流す': 'Also show gifts, subscriptions, and point redemptions as comments',
+    'MPC-BEでの再生中にKickの視聴時間（レベル・スタンプ報酬）を進める（要ログイン）': 'Count Kick watch time for levels and stamp rewards during MPC-BE playback (login required)',
+    'スタンプ報酬の視聴条件を達成したら自動で受け取って通知する': 'Automatically claim stamp rewards and notify when watch goals are met',
 }
 
 # Only application messages use tr(); titles and user content are shown directly.

@@ -361,3 +361,38 @@ class KickTitleTests(unittest.TestCase):
         self.assertEqual(kick_ui.kick_stream_title({'title': 'T', 'category': 'IRL'}), 'T ｜ IRL')
         self.assertEqual(kick_ui.kick_stream_title({'title': 'T'}), 'T')
         self.assertEqual(kick_ui.kick_stream_title({'category': 'IRL'}), 'IRL')
+
+
+class KickPostReloadTests(KickUiTestCase):
+    def test_reload_emotes_replaces_tabs_and_keeps_typed_text(self):
+        import tempfile
+        import time
+        from nicoview.kick_overlay import EmoteStore
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.app.store = SimpleNamespace(directory=temp.name)
+        self.app.kick_session_store = SimpleNamespace(load=lambda: [])
+        old_groups = FakeKickClient.groups
+        with patch.object(EmoteStore, '_fetch', staticmethod(lambda _id: None)):
+            window = kick_ui.KickPostWindow(
+                self.root, self.app, {'slug': 'aa', 'author': 'AA', 'chatroom_id': 668},
+                client_factory=FakeKickClient)
+            self.addCleanup(window.close)
+            try:
+                deadline = time.time() + 5
+                while not window.names and time.time() < deadline:
+                    window._poll(); self.root.update(); time.sleep(0.02)
+                window.text.set('keep me')
+                FakeKickClient.groups = [
+                    {'name': 'Global', 'emotes': [{'id': '37226', 'name': 'KEKW', 'subscribers_only': False}]},
+                    {'name': 'Collectibles', 'emotes': [{'id': '5747848', 'name': 'collectibles4HEad', 'subscribers_only': False}]},
+                ]
+                window.reload_emotes()
+                deadline = time.time() + 5
+                while 'collectibles4HEad' not in window.names and time.time() < deadline:
+                    window._poll(); self.root.update(); time.sleep(0.02)
+                self.assertEqual([window.book.tab(t, 'text') for t in window.book.tabs()],
+                                 ['Global', 'Collectibles'])
+                self.assertEqual(window.text.get(), 'keep me')
+            finally:
+                FakeKickClient.groups = old_groups
