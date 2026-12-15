@@ -1100,3 +1100,189 @@ class KickCommentToggleTests(unittest.TestCase):
             self.assertEqual(len(player.subtitle.comments), 1)
             self.assertTrue(player.comments_enabled)
             player.stop()
+
+
+class KickEventParseTests(unittest.TestCase):
+    def test_special_events_become_coloured_comments(self):
+        gift = kick.parse_special_event('KicksGifted', {
+            'sender': {'username': 'Ann'}, 'gift': {'name': 'Rose', 'amount': 500},
+            'message': 'hi [emote:1:KEKW]'})
+        self.assertEqual(gift['color'], 'FFC000')
+        self.assertTrue(gift['special'])
+        self.assertEqual(gift['text'], '【ギフト】Ann: Rose（500 KICKs） hi :KEKW:')
+        self.assertIn('[emote:1:KEKW]', gift['raw'])
+        reward = kick.parse_special_event('RewardRedeemedEvent', {
+            'username': 'Bob', 'reward_title': 'Hydrate', 'user_input': 'now'})
+        self.assertEqual((reward['color'], reward['text']), ('00E5FF', '【ポイント交換】Bob: Hydrate — now'))
+        sub = kick.parse_special_event('App\\Events\\SubscriptionEvent', {'username': 'Cy', 'months': 3})
+        self.assertEqual(sub['text'], '【サブスク】Cy（3か月）')
+        first = kick.parse_special_event('App\\Events\\SubscriptionEvent', {'username': 'Cy', 'months': 1})
+        self.assertIn('登録しました', first['text'])
+        gifted = kick.parse_special_event('GiftedSubscriptionsEvent', {
+            'gifter_username': 'Di', 'gifted_total': 5, 'gifted_usernames': ['a']})
+        self.assertEqual(gifted['text'], '【ギフトサブ】Di が 5件のサブスクをギフトしました')
+        self.assertIsNone(kick.parse_special_event('GiftedSubscriptionsEvent', {
+            'gifter_username': 'Di', 'chunk_details': {'chunk_index': 1}}))
+        raid = kick.parse_special_event('App\\Events\\StreamHostedEvent', {
+            'user': {'username': 'Ed'}, 'message': {'numberOfViewers': 42}})
+        self.assertEqual(raid['text'], '【レイド】Ed から 42人でホストされました')
+        self.assertIsNone(kick.parse_special_event('Other', {'x': 1}))
+
+    def test_celebration_chat_message_is_special(self):
+        comment = parse_chat_message({'type': 'celebration', 'content': '',
+                                      'sender': {'username': 'Fay'},
+                                      'metadata': {'celebration': {'total_months': 12}}})
+        self.assertTrue(comment['special'])
+        self.assertEqual(comment['text'], '【継続サブ】Fay（12か月）')
+
+    def test_deleted_id_and_livestream_update(self):
+        self.assertEqual(kick.parse_deleted_message_id({'message': {'id': 'abc'}}), 'abc')
+        self.assertEqual(kick.parse_deleted_message_id({}), '')
+        info = kick.parse_livestream_update({'livestream': {
+            'session_title': 'New', 'categories': [{'name': 'IRL'}], 'language': 'JA', 'is_mature': True}})
+        self.assertEqual(info, {'title': 'New', 'category': 'IRL', 'language': 'ja', 'is_mature': True})
+        self.assertEqual(kick.parse_livestream_update({'livestream': {'categories': []}}), {'category': ''})
+        self.assertIsNone(kick.parse_livestream_update({}))
+
+
+class KickCommentColourTests(unittest.TestCase):
+    def test_ass_colour_tag_and_removal(self):
+        with tempfile.TemporaryDirectory() as folder:
+            writer = AssSubtitleWriter(Path(folder) / 'c.ass')
+            writer.add({'text': 'gift', 'color': 'FFC000', 'id': 'g1'})
+            writer.add({'text': 'plain', 'id': 'p1'})
+            text = writer.path.read_text(encoding='utf-8-sig')
+            self.assertIn('\\c&H00C0FF&', text)
+            self.assertEqual(text.count('\\c&H'), 1)
+            writer.remove('g1')
+            self.assertNotIn('gift', writer.path.read_text(encoding='utf-8-sig'))
+            self.assertIn('plain', writer.path.read_text(encoding='utf-8-sig'))
+            bottom = AssSubtitleWriter(Path(folder) / 'b.ass', flow=False)
+            bottom.add('x', color='#00e5ff')
+            self.assertIn('{\\c&HFFE500&}x', bottom.path.read_text(encoding='utf-8-sig'))
+            writer.write([(1.0, 0, 'old')])  # legacy three-item entries still work
+            self.assertIn('old', writer.path.read_text(encoding='utf-8-sig'))
+
+    def test_overlay_engine_colour_and_removal(self):
+        from nicoview.kick_overlay import CommentOverlayEngine, argb_color
+        self.assertEqual(argb_color('FFC000'), 0xFFFFC000)
+        self.assertEqual(argb_color('bad'), 0xFFFFFFFF)
+        engine = CommentOverlayEngine(duration=8.0)
+        engine.add('a', now=1.0, color='FFC000', comment_id='x1')
+        engine.add('b', now=1.1, comment_id='x2')
+        frame = engine.frame(1920, 1080, now=1.5)
+        self.assertEqual({i['text']: i['color'] for i in frame}, {'a': 'FFC000', 'b': ''})
+        engine.remove('x1')
+        self.assertEqual([i['text'] for i in engine.frame(1920, 1080, now=1.6)], ['b'])
+        delayed = CommentOverlayEngine(delay=3.0)
+        delayed.add('late', now=1.0, comment_id='y1')
+        delayed.remove('y1')
+        self.assertEqual(delayed.frame(1920, 1080, now=5.0), [])
+
+
+class KickChatDispatchTests(unittest.TestCase):
+    def make(self):
+        log = []
+        chat = kick.KickChat({'chatroom_id': 5, 'channel_id': 9}, lambda c: log.append(('comment', c['text'])),
+                             on_live=lambda live: log.append(('live', live)),
+                             on_delete=lambda i: log.append(('delete', i)),
+                             on_clear=lambda: log.append(('clear',)),
+                             on_update=lambda info: log.append(('update', info)), client=object())
+        return chat, log
+
+    def test_events_are_routed(self):
+        chat, log = self.make()
+        chat._dispatch('App\\Events\\ChatMessageEvent', {'content': 'hi', 'sender': {'username': 'a'}})
+        chat._dispatch('App\\Events\\MessageDeletedEvent', {'message': {'id': 'm1'}})
+        chat._dispatch('App\\Events\\ChatroomClearEvent', {})
+        chat._dispatch('App\\Events\\LivestreamUpdated', {'livestream': {'session_title': 'T'}})
+        chat._dispatch('App\\Events\\StopStreamBroadcast', {})
+        chat._dispatch('KicksGifted', {'sender': {'username': 'z'}, 'gift': {'name': 'R', 'amount': 1}})
+        self.assertEqual(log, [('comment', 'hi'), ('delete', 'm1'), ('clear',),
+                               ('update', {'title': 'T'}), ('live', False),
+                               ('comment', '【ギフト】z: R（1 KICKs）')])
+
+    def test_session_subscribes_to_every_channel_and_drops_duplicates(self):
+        chat, log = self.make()
+        gift = json.dumps({'event': 'KicksGifted', 'data': json.dumps(
+            {'sender': {'username': 'z'}, 'gift': {'name': 'R', 'amount': 1}})})
+        packets = [gift, gift]
+
+        class FakeSocket:
+            def __init__(self):
+                self.sent = []
+
+            def settimeout(self, _t):
+                pass
+
+            def send(self, msg):
+                self.sent.append(json.loads(msg))
+
+            def recv(self):
+                if packets:
+                    return packets.pop(0)
+                chat.stop()
+                return ''
+
+            def close(self):
+                pass
+        sock = FakeSocket()
+        with patch.object(kick, 'pusher_connection', return_value={'key': 'abcdef01', 'cluster': 'us2'}), \
+             patch('nicoview.kick.websocket.create_connection', return_value=sock):
+            chat._session()
+        names = [m['data']['channel'] for m in sock.sent if m['event'] == 'pusher:subscribe']
+        self.assertEqual(names, ['chatrooms.5.v2', 'chatrooms.5', 'chatroom_5', 'channel.9', 'channel_9'])
+        self.assertEqual(len(log), 1)
+
+    def test_player_hides_specials_when_disabled_and_deletes_by_id(self):
+        with tempfile.TemporaryDirectory() as folder:
+            player = kick.KickPlayer({'slug': 's', 'chatroom_id': 0}, __file__, folder,
+                                     settings={'kick_comments_enabled': True,
+                                               'kick_comment_renderer': 'ass',
+                                               'kick_show_special': False})
+            special = kick.parse_special_event('KicksGifted', {
+                'sender': {'username': 'z'}, 'gift': {'name': 'R', 'amount': 1}})
+            player._on_comment(special)
+            self.assertEqual(player.subtitle.comments, [])
+            player.apply_settings(dict(player.settings, kick_show_special=True))
+            player._on_comment(special)
+            player._on_comment({'author': 'a', 'text': 'bye', 'id': 'm9'})
+            self.assertEqual(len(player.subtitle.comments), 2)
+            player._on_delete('m9')
+            self.assertEqual(len(player.subtitle.comments), 1)
+            events = []
+            player.on_event = lambda kind, data=None: events.append((kind, data))
+            player._on_update({'title': 'N', 'category': 'IRL'})
+            self.assertEqual(player.stream['title'], 'N')
+            self.assertEqual(events, [('updated', {'title': 'N', 'category': 'IRL'})])
+            player._on_clear()
+            self.assertEqual(player.subtitle.comments, [])
+            player.stop()
+
+    def test_watcher_reports_livestream_updates(self):
+        updates = []
+        watcher = kick.KickLiveWatcher([{'slug': 'al', 'channel_id': 7, 'is_live': True}],
+                                       lambda s: None, on_update=lambda slug, info: updates.append((slug, info)))
+        packets = [json.dumps({'event': 'App\\Events\\LivestreamUpdated', 'channel': 'channel.7',
+                               'data': json.dumps({'livestream': {'session_title': 'X',
+                                                                  'categories': [{'name': 'Chat'}]}})})]
+
+        class FakeSocket:
+            def settimeout(self, _t):
+                pass
+
+            def send(self, msg):
+                pass
+
+            def recv(self):
+                if packets:
+                    return packets.pop(0)
+                watcher.stop()
+                return ''
+
+            def close(self):
+                pass
+        with patch.object(kick, 'pusher_connection', return_value={'key': 'abcdef01', 'cluster': 'us2'}), \
+             patch('nicoview.kick.websocket.create_connection', return_value=FakeSocket()):
+            watcher._session()
+        self.assertEqual(updates, [('al', {'title': 'X', 'category': 'Chat'})])

@@ -36,7 +36,7 @@ from .push_registration import FollowSubscriptions, session_fingerprint
 from .kick import (KickClient, KickError, KickLiveWatcher, KickLoginRequired, KickPlayer, best_variant_url,
                    KickSessionStore, configure_mpc_be, find_mpc_be, is_mpc_be_running, kick_live_actions,
                    kick_watch_targets, parse_slug, start_svp_manager)
-from .kick_ui import KickDiscoveryWindow, KickPanel, kick_state_label, render_followed, show_followed_error
+from .kick_ui import KickDiscoveryWindow, KickPanel, kick_state_label, kick_stream_title, render_followed, show_followed_error
 
 MODE={'play':'再生','record':'録画','both':'再生＋録画'}
 STATE={'waiting':'待機','queued':'起動待ち','started':'実行済み','ended':'終了','disabled':'無効'}
@@ -795,6 +795,8 @@ class StudioApp:
                         launch='nicoview://kick/'+data['slug'])
                 if not self.closed and not self.closing:
                     self.kick_refresh_followed()
+            elif kind=='kick_updated':
+                self._apply_kick_stream_update(*data)
             elif kind=='kick_offline':
                 changed=False
                 for s in self.kick_followed:
@@ -1096,11 +1098,11 @@ class StudioApp:
                     if not player.comments_visible:state+='（'+tr('コメント非表示')+'）'
                     tree.insert('','end',iid='kickplay:'+slug,values=(
                         'Kick',player.stream.get('author',''),
-                        player.stream.get('title',''),state))
+                        kick_stream_title(player.stream),state))
             for stream in self.kick_followed:
                 if stream.get('is_live') and stream['slug'] not in active_kick:
                     tree.insert('','end',iid='kick:'+stream['slug'],values=(
-                        'Kick',stream.get('author',''),stream.get('title',''),
+                        'Kick',stream.get('author',''),kick_stream_title(stream),
                         tr('配信中')))
         except tk.TclError:
             pass
@@ -1252,6 +1254,8 @@ class StudioApp:
         # An ended player that closed MPC-BE may already be cleaned up by
         # the panel's tick; its 'ended' message still belongs to this slug.
         if self.closed or (current is not player and not (kind=='ended' and current is None)):return
+        if kind=='updated':
+            self._apply_kick_stream_update(slug,data);return
         message=self.KICK_PLAYER_MESSAGES.get(kind)
         if not message:return
         self.status.set(tr(message).format(player.stream.get('author',slug))[:300])
@@ -1259,6 +1263,18 @@ class StudioApp:
             for s in self.kick_followed:
                 if s.get('slug')==slug:s['is_live']=False
         self.kick_running()
+        if self.kick_panel:self.kick_panel.refresh()
+        self.refresh_all_list()
+
+    def _apply_kick_stream_update(self,slug,info):
+        """Live title/category change pushed by Kick for a followed or playing stream."""
+        if self.closed or not isinstance(info,dict):return
+        fields={k:v for k,v in info.items() if k in ('title','category','language')}
+        for s in self.kick_followed:
+            if s.get('slug')==slug:s.update(fields)
+        player=self.kick_players.get(slug)
+        if player and player.running:player.stream=dict(player.stream,**fields)
+        render_followed(self)
         if self.kick_panel:self.kick_panel.refresh()
         self.refresh_all_list()
 
@@ -1387,7 +1403,8 @@ class StudioApp:
         self.kick_watcher=KickLiveWatcher(
             targets,
             lambda stream:self.events.put(('kick_live',stream)),
-            on_offline=lambda slug:self.events.put(('kick_offline',slug)))
+            on_offline=lambda slug:self.events.put(('kick_offline',slug)),
+            on_update=lambda slug,info:self.events.put(('kick_updated',(slug,info))))
         self.kick_watcher.start()
 
     def kick_handle_live_started(self,stream):

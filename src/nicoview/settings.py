@@ -14,7 +14,7 @@ DEFAULTS = {'font':'Meiryo','size':28,'delay':0.0,'enabled':True,'player_path':'
  'kick_auto_reload_subtitles':True,'kick_video_renderer':'madvr','kick_svp_mode':'keep',
  'kick_svp_filter':'avisynth','kick_svp_auto_start':True,'kick_svp_manager_path':'',
  'kick_fullscreen':False,'kick_monitor':0,'kick_auto_recover':True,'kick_close_on_end':True,'game_topmost':True,'game_auto_open':False,'game_overlay':False,
- 'kick_comments_enabled':True,'kick_comment_renderer':'overlay','kick_comment_mode':'flow',
+ 'kick_comments_enabled':True,'kick_show_special':True,'kick_comment_renderer':'overlay','kick_comment_mode':'flow',
  'kick_comment_font':'Meiryo','kick_comment_delay':0.0,'kick_comment_size':44,'kick_comment_duration':7.0,
  'kick_comment_lanes':12,'kick_comment_opacity':100,'kick_comment_outline':3,
  'kick_comment_fps':120,'kick_comment_show_author':False,'kick_comment_show_emotes':True,
@@ -58,7 +58,7 @@ def clean_settings(values, fonts=None):
     for key in ('enabled','svp_enabled','muted','reconnect','inhibit_sleep','startup','tray','quiet_enabled','first_run_complete','hide_anytime','windows_notifications',
                         'live_notify_official','live_notify_channels','live_notify_users','kick_notify',
                         'kick_auto_reload_subtitles','kick_svp_auto_start','kick_fullscreen','kick_auto_recover','kick_close_on_end','game_topmost','game_auto_open','game_overlay',
-                        'kick_comments_enabled','kick_comment_show_author','kick_comment_show_emotes',
+                        'kick_comments_enabled','kick_show_special','kick_comment_show_author','kick_comment_show_emotes',
                         'kick_use_shared_ng_words'):
         if isinstance(values.get(key),bool): result[key]=values[key]
     if values.get('login_browser') in LOGIN_BROWSERS: result['login_browser']=values['login_browser']

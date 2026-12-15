@@ -788,6 +788,7 @@ ENGLISH = {
     'コメントを表示': 'Show comments',
     'コメント非表示': 'comments hidden',
     'コメント表示切替': 'Toggle comments',
+    'ギフト・サブスク・ポイント交換などの特別な通知もコメントに流す': 'Also show gifts, subscriptions, and point redemptions as comments',
 }
 
 # Only application messages use tr(); titles and user content are shown directly.

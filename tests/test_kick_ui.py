@@ -354,3 +354,10 @@ class KickPanelToggleTests(KickUiTestCase):
         self.panel.tree.selection_set('aa')
         self.panel.toggle_comments_selected()
         self.assertEqual(toggled, ['aa'])
+
+
+class KickTitleTests(unittest.TestCase):
+    def test_title_with_category(self):
+        self.assertEqual(kick_ui.kick_stream_title({'title': 'T', 'category': 'IRL'}), 'T ｜ IRL')
+        self.assertEqual(kick_ui.kick_stream_title({'title': 'T'}), 'T')
+        self.assertEqual(kick_ui.kick_stream_title({'category': 'IRL'}), 'IRL')

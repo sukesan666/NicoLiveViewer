@@ -11,6 +11,7 @@ quality (the master playlist); subscriber-only streams are not
 attempted. Recording is intentionally not implemented.
 """
 import json
+from collections import deque
 import math
 import os
 from pathlib import Path
@@ -1362,9 +1363,27 @@ class KickPlayer:
                 and not self.chat and self.stream.get('chatroom_id'):
             if self.comment_renderer == 'overlay' and not self.overlay and os.name == 'nt':
                 self.overlay = self._new_overlay(getattr(self.proc, 'pid', 0))
-            self.chat = KickChat(self.stream, self._on_comment,
-                                 on_live=self._on_live)
+            self.chat = self._new_chat()
             self.chat.start()
+
+    def _new_chat(self):
+        return KickChat(self.stream, self._on_comment, on_live=self._on_live,
+                        on_delete=self._on_delete, on_clear=self._on_clear,
+                        on_update=self._on_update)
+
+    def _on_delete(self, comment_id):
+        if self.overlay:
+            self.overlay.remove(comment_id)
+        self.subtitle.remove(comment_id)
+
+    def _on_clear(self):
+        if self.overlay:
+            self.overlay.clear()
+        self.subtitle.write([])
+
+    def _on_update(self, info):
+        self.stream = dict(self.stream, **info)
+        self.on_event('updated', dict(info))
 
     def set_comments_visible(self, visible):
         """Hide or show comments for this playback only (chat stays connected)."""
@@ -1378,7 +1397,7 @@ class KickPlayer:
             if self.comment_renderer == 'overlay' and not self.overlay and os.name == 'nt':
                 self.overlay = self._new_overlay(getattr(self.proc, 'pid', 0))
             if not self.chat and self.stream.get('chatroom_id'):
-                self.chat = KickChat(self.stream, self._on_comment, on_live=self._on_live)
+                self.chat = self._new_chat()
                 self.chat.start()
 
     @property
@@ -1415,8 +1434,7 @@ class KickPlayer:
         self._launch(url)
         try:
             if self.comments_enabled and self.stream.get('chatroom_id'):
-                self.chat = KickChat(self.stream, self._on_comment,
-                                     on_live=self._on_live)
+                self.chat = self._new_chat()
                 self.chat.start()
         except Exception:
             self.stop()
@@ -1586,7 +1604,9 @@ class KickPlayer:
         keep_emotes returns the [emote:id:name] tokens (for the overlay,
         which draws stamp images) instead of :name: placeholders."""
         raw = ''
+        special = False
         if isinstance(comment, dict):
+            special = bool(comment.get('special'))
             author = str(comment.get('author') or '').strip()
             text = str(comment.get('text') or '').strip()
             raw = str(comment.get('raw') or '').strip()
@@ -1610,18 +1630,24 @@ class KickPlayer:
                 return ''
         elif keep_emotes and raw:
             text = raw
-        if s.get('kick_comment_show_author', False) and author:
+        if s.get('kick_comment_show_author', False) and author and not special:
             text = f'{author}: {text}'
         return text
 
     def _on_comment(self, comment):
         if not self.comments_enabled or not self.comments_visible:
             return
+        color = comment_id = ''
+        if isinstance(comment, dict):
+            if comment.get('special') and not (self.settings or {}).get('kick_show_special', True):
+                return
+            color = str(comment.get('color') or '')
+            comment_id = str(comment.get('id') or '')
         text = self._format_comment(comment, keep_emotes=bool(self.overlay))
         if not text:
             return
         if self.overlay:
-            self.overlay.add(text)
+            self.overlay.add(text, color=color, comment_id=comment_id)
         else:
             try:
                 delay = float((self.settings or {}).get('kick_comment_delay', 0.0) or 0.0)
@@ -1631,9 +1657,10 @@ class KickPlayer:
                 delay = 0.0
             delay = max(0.0, min(30.0, delay))
             if delay > 0.0:
-                self.subtitle.add(text, now=time.monotonic() + delay)
+                self.subtitle.add(text, now=time.monotonic() + delay,
+                                  color=color, comment_id=comment_id)
             else:
-                self.subtitle.add(text)
+                self.subtitle.add(text, color=color, comment_id=comment_id)
 
     def stop(self):
         self._stopping.set()
@@ -1772,17 +1799,39 @@ class AssSubtitleWriter:
         return str(text or '').replace('\\', '＼').replace('{', '｛') \
             .replace('}', '｝').replace('\r', ' ').replace('\n', ' ')[:300]
 
-    def add(self, comment, now=None):
+    def add(self, comment, now=None, color='', comment_id=''):
         now = time.monotonic() if now is None else now
+        if isinstance(comment, dict):
+            color = color or comment.get('color') or ''
+            comment_id = comment_id or comment.get('id') or ''
         text = self.escape(comment.get('text') if isinstance(comment, dict) else comment)
         if not text:
             return
+        color = str(color or '').strip().lstrip('#').upper()
+        if not re.fullmatch(r'[0-9A-F]{6}', color):
+            color = ''
         with self._lock:
             self._lane = (self._lane + 1) % self.lanes
-            self.comments.append((now, self._lane, text))
+            self.comments.append((now, self._lane, text, color, str(comment_id or '')))
             self.comments = [c for c in self.comments
                              if now - c[0] < self.duration + 5][-200:]
             self._write_locked()
+
+    def remove(self, comment_id):
+        comment_id = str(comment_id or '')
+        if not comment_id:
+            return
+        with self._lock:
+            kept = [c for c in self.comments if not (len(c) > 4 and c[4] == comment_id)]
+            if len(kept) != len(self.comments):
+                self.comments = kept
+                self._write_locked()
+
+    @staticmethod
+    def _color_tag(color):
+        if not color or color == 'FFFFFF':
+            return ''
+        return f'\\c&H{color[4:6]}{color[2:4]}{color[0:2]}&'
 
     def write(self, comments):
         with self._lock:
@@ -1795,18 +1844,21 @@ class AssSubtitleWriter:
         max_step = max(24, (1020 - self.size) // max(1, self.lanes - 1))
         step = min(natural_step, max_step)
         top_y = 48 if step < 56 else 60
-        for at, lane, text in self.comments:
+        for entry in self.comments:
+            at, lane, text = entry[:3]
+            tag = self._color_tag(entry[3] if len(entry) > 3 else '')
             start = at - self.started
             end = start + self.duration
             if self.flow:
                 y = top_y + (lane % self.lanes) * step
                 end_x = -max(300, min(3200, int(len(text) * self.size * 0.95)))
-                effect = f'{{\\move(2050,{y},{end_x},{y})}}'
+                effect = f'{{\\move(2050,{y},{end_x},{y}){tag}}}'
                 lines.append(f'Dialogue: 0,{self._stamp(start)},{self._stamp(end)},'
                              f'Flow,,0,0,0,,{effect}{text}\n')
             else:
+                prefix = f'{{{tag}}}' if tag else ''
                 lines.append(f'Dialogue: 0,{self._stamp(start)},{self._stamp(end)},'
-                             f'Bottom,,0,0,0,,{text}\n')
+                             f'Bottom,,0,0,0,,{prefix}{text}\n')
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.path.with_suffix('.tmp')
@@ -1824,6 +1876,18 @@ class AssSubtitleWriter:
 
 # --- Realtime chat / live-start events (Pusher) ----------------------
 
+SPECIAL_COLORS = {'gift': 'FFC000', 'reward': '00E5FF', 'sub': '53FC18', 'raid': 'FF8A65'}
+
+
+def _special_comment(text, color, author='', raw=None, ident=''):
+    return {'author': _text(author, 100), 'text': text, 'raw': raw or text,
+            'id': _text(ident, 100), 'color': color, 'special': True}
+
+
+def _plain_emotes(raw):
+    return re.sub(r'\[emote:\d+:([^\]]+)\]', r':\1:', raw)
+
+
 def parse_chat_message(payload):
     if not isinstance(payload, dict):
         return None
@@ -1831,11 +1895,99 @@ def parse_chat_message(payload):
     raw = _text(payload.get('content'), 500)
     # 'text' names stamps as :name: (subtitles, NG words); 'raw' keeps the
     # [emote:id:name] tokens so the overlay can draw the stamp images.
-    content = re.sub(r'\[emote:\d+:([^\]]+)\]', r':\1:', raw)
+    content = _plain_emotes(raw)
+    if payload.get('type') == 'celebration':
+        metadata = payload.get('metadata') if isinstance(payload.get('metadata'), dict) else {}
+        celebration = metadata.get('celebration') if isinstance(metadata.get('celebration'), dict) else {}
+        months = _int(celebration.get('total_months'))
+        user = _text(sender.get('username'), 100)
+        head = f'【継続サブ】{user}（{months}か月）' if months else f'【継続サブ】{user}'
+        return _special_comment(head + (' ' + content if content else ''), SPECIAL_COLORS['sub'],
+                                user, head + (' ' + raw if raw else ''), payload.get('id'))
     if not content:
         return None
     return {'author': _text(sender.get('username'), 100), 'text': content,
             'raw': raw, 'id': _text(payload.get('id'), 100)}
+
+
+def parse_deleted_message_id(payload):
+    """Kick message id carried by a MessageDeletedEvent, or ''."""
+    if not isinstance(payload, dict):
+        return ''
+    message = payload.get('message')
+    return _text(message.get('id') if isinstance(message, dict) else payload.get('id'), 100)
+
+
+def parse_livestream_update(payload):
+    """Changed title / category / language / mature flag of a LivestreamUpdated
+    event as a dict of only the fields present, or None."""
+    if not isinstance(payload, dict):
+        return None
+    live = payload.get('livestream') if isinstance(payload.get('livestream'), dict) else payload
+    info = {}
+    title = _text(live.get('session_title') or live.get('title'), 1000)
+    if title:
+        info['title'] = title
+    categories = live.get('categories')
+    if isinstance(categories, list):
+        first = categories[0] if categories and isinstance(categories[0], dict) else {}
+        info['category'] = _text(first.get('name'), 200)
+    language = _text(live.get('language'), 32).lower()
+    if language:
+        info['language'] = language
+    if 'is_mature' in live:
+        info['is_mature'] = bool(live.get('is_mature'))
+    return info or None
+
+
+def parse_special_event(event, payload):
+    """A comment-shaped dict (special=True, with a colour) for gifts, point
+    redemptions, subscriptions and raids; None for anything else."""
+    if not isinstance(payload, dict):
+        return None
+    event = str(event or '')
+    if event.endswith('KicksGifted'):
+        sender = payload.get('sender') if isinstance(payload.get('sender'), dict) else {}
+        gift = payload.get('gift') if isinstance(payload.get('gift'), dict) else {}
+        user = _text(sender.get('username'), 100)
+        name = _text(gift.get('name') or gift.get('gift_id'), 100)
+        amount = _int(gift.get('amount'))
+        raw_msg = _text(payload.get('message'), 300)
+        head = f'【ギフト】{user}: {name}（{amount} KICKs）'
+        return _special_comment(head + (' ' + _plain_emotes(raw_msg) if raw_msg else ''),
+                                SPECIAL_COLORS['gift'], user,
+                                head + (' ' + raw_msg if raw_msg else ''))
+    if event.endswith('RewardRedeemedEvent'):
+        user = _text(payload.get('username'), 100)
+        title = _text(payload.get('reward_title'), 200)
+        note = _text(payload.get('user_input'), 200)
+        text = f'【ポイント交換】{user}: {title}' + (f' — {note}' if note else '')
+        return _special_comment(text, SPECIAL_COLORS['reward'], user)
+    if event.endswith('GiftedSubscriptionsEvent'):
+        chunk = payload.get('chunk_details')
+        if isinstance(chunk, dict) and _int(chunk.get('chunk_index')) > 0:
+            return None  # one banner per multi-gift, not one per chunk
+        gifter = _text(payload.get('gifter_username'), 100) or '匿名'
+        names = payload.get('gifted_usernames')
+        count = _int(payload.get('gifted_total')) or (len(names) if isinstance(names, list) else 0) or 1
+        return _special_comment(f'【ギフトサブ】{gifter} が {count}件のサブスクをギフトしました',
+                                SPECIAL_COLORS['sub'], gifter)
+    if event.endswith('SubscriptionEvent'):
+        user = _text(payload.get('username'), 100)
+        months = _int(payload.get('months')) or 1
+        note = _text(payload.get('custom_message'), 200)
+        head = f'【サブスク】{user}（{months}か月）' if months > 1 \
+            else f'【サブスク】{user} がサブスク登録しました'
+        return _special_comment(head + (f' — {note}' if note else ''), SPECIAL_COLORS['sub'], user)
+    if event.endswith(('StreamHostedEvent', 'StreamHostEvent')):
+        user = payload.get('user') if isinstance(payload.get('user'), dict) else {}
+        message = payload.get('message') if isinstance(payload.get('message'), dict) else {}
+        host = _text(user.get('username') or payload.get('host_username'), 100)
+        viewers = _int(message.get('numberOfViewers') or payload.get('number_viewers'))
+        text = (f'【レイド】{host} から {viewers}人でホストされました' if viewers
+                else f'【レイド】{host} からホストされました')
+        return _special_comment(text, SPECIAL_COLORS['raid'], host)
+    return None
 
 
 def pusher_connection(client, channel_id=None):
@@ -1877,15 +2029,20 @@ def parse_pusher_connection(data):
 class KickChat(threading.Thread):
     """Chat comments for one channel; reconnects with backoff."""
 
-    def __init__(self, stream, on_comment, on_live=None, client=None):
+    def __init__(self, stream, on_comment, on_live=None, client=None,
+                 on_delete=None, on_clear=None, on_update=None):
         super().__init__(daemon=True, name='kick-chat')
         self.stream = stream
         self.on_comment = on_comment
         self.on_live = on_live
+        self.on_delete = on_delete
+        self.on_clear = on_clear
+        self.on_update = on_update
         self._owns_client = client is None
         self.client = client or KickClient()
         self.stop_event = threading.Event()
         self._socket = None
+        self._seen = deque(maxlen=128)
 
     def stop(self):
         self.stop_event.set()
@@ -1924,9 +2081,16 @@ class KickChat(threading.Thread):
         self._socket = socket
         try:
             socket.settimeout(35)
-            channels = [f"chatrooms.{self.stream['chatroom_id']}.v2"]
+            channels = []
+            chatroom = self.stream.get('chatroom_id')
+            if chatroom:
+                # Kick spreads chat events over these channels: messages and
+                # deletions (.v2), raids, and gifted subs / point redemptions.
+                channels += [f'chatrooms.{chatroom}.v2', f'chatrooms.{chatroom}',
+                             f'chatroom_{chatroom}']
             if self.stream.get('channel_id'):
-                channels.append(f"channel.{self.stream['channel_id']}")
+                channels += [f"channel.{self.stream['channel_id']}",
+                             f"channel_{self.stream['channel_id']}"]
             for name in channels:
                 socket.send(json.dumps({'event': 'pusher:subscribe',
                                         'data': {'channel': name}}))
@@ -1943,23 +2107,19 @@ class KickChat(threading.Thread):
                     continue
                 event = str(packet.get('event', '') or '')
                 data = packet.get('data')
+                if event == 'pusher:ping':
+                    socket.send(json.dumps({'event': 'pusher:pong', 'data': {}}))
+                    continue
+                key = (event, data if isinstance(data, str) else json.dumps(data, sort_keys=True))
+                if key in self._seen:
+                    continue  # the same event reached us on two channels
+                self._seen.append(key)
                 if isinstance(data, str):
                     try:
                         data = json.loads(data)
                     except ValueError:
                         data = {}
-                if event.endswith('ChatMessageEvent'):
-                    comment = parse_chat_message(data)
-                    if comment:
-                        self.on_comment(comment)
-                elif event.endswith(('StreamerIsLive', 'LivestreamCreated')):
-                    if self.on_live:
-                        self.on_live(True)
-                elif event.endswith(('StreamerIsOffline', 'LivestreamDeleted', 'StopStreamBroadcast')):
-                    if self.on_live:
-                        self.on_live(False)
-                elif event == 'pusher:ping':
-                    socket.send(json.dumps({'event': 'pusher:pong', 'data': {}}))
+                self._dispatch(event, data)
             return True
         finally:
             self._socket = None
@@ -1967,6 +2127,35 @@ class KickChat(threading.Thread):
                 socket.close()
             except Exception:
                 pass
+
+    def _dispatch(self, event, data):
+        if not isinstance(data, dict):
+            data = {}
+        if event.endswith('ChatMessageEvent'):
+            comment = parse_chat_message(data)
+            if comment:
+                self.on_comment(comment)
+        elif event.endswith('MessageDeletedEvent'):
+            comment_id = parse_deleted_message_id(data)
+            if comment_id and self.on_delete:
+                self.on_delete(comment_id)
+        elif event.endswith('ChatroomClearEvent'):
+            if self.on_clear:
+                self.on_clear()
+        elif event.endswith('LivestreamUpdated'):
+            info = parse_livestream_update(data)
+            if info and self.on_update:
+                self.on_update(info)
+        elif event.endswith(('StreamerIsLive', 'LivestreamCreated')):
+            if self.on_live:
+                self.on_live(True)
+        elif event.endswith(('StreamerIsOffline', 'LivestreamDeleted', 'StopStreamBroadcast')):
+            if self.on_live:
+                self.on_live(False)
+        else:
+            special = parse_special_event(event, data)
+            if special:
+                self.on_comment(special)
 
 
 def kick_watch_targets(streams, notify_enabled, notify_disabled, auto_start):
@@ -2000,7 +2189,7 @@ class KickLiveWatcher(threading.Thread):
     and/or auto-start, decided by the caller). This replaces
     polling, which Kick's terms and rate limits make risky."""
 
-    def __init__(self, streams, on_live, client=None, on_offline=None):
+    def __init__(self, streams, on_live, client=None, on_offline=None, on_update=None):
         super().__init__(daemon=True, name='kick-live-watch')
         seen = set()
         self.streams = []
@@ -2011,6 +2200,7 @@ class KickLiveWatcher(threading.Thread):
                 self.streams.append(stream)
         self.on_live = on_live
         self.on_offline = on_offline
+        self.on_update = on_update
         self._owns_client = client is None
         self.client = client or KickClient()
         self.stop_event = threading.Event()
@@ -2096,6 +2286,16 @@ class KickLiveWatcher(threading.Thread):
                         if title:
                             info['title'] = title
                         self.on_live(info)
+                elif event.endswith('LivestreamUpdated'):
+                    payload = packet.get('data')
+                    if isinstance(payload, str):
+                        try:
+                            payload = json.loads(payload)
+                        except ValueError:
+                            payload = {}
+                    info = parse_livestream_update(payload)
+                    if info and self.on_update:
+                        self.on_update(stream['slug'], info)
                 elif event.endswith(('StreamerIsOffline', 'LivestreamDeleted', 'StopStreamBroadcast')):
                     was_live = stream['slug'] in self._live
                     self._live.discard(stream['slug'])

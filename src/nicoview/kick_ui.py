@@ -42,6 +42,13 @@ def author_label(stream):
     return '  ' + stream['author']
 
 
+def kick_stream_title(stream):
+    """'title ｜ category' when both are known (Kick changes them live)."""
+    title = str(stream.get('title') or '').strip()
+    category = str(stream.get('category') or '').strip()
+    return f'{title} ｜ {category}' if title and category else title or category
+
+
 def _tree(parent, columns, height):
     frame = ScrollableTree(parent, columns=tuple(key for key, _, _ in columns),
                            show='tree headings', selectmode='browse', height=height)
@@ -513,7 +520,7 @@ class KickFollowedView(ttk.Frame):
                 '☐' if stream['slug'] in disabled else '☑',
                 '☑' if stream['slug'] in auto_start else '☐', 'Kick',
                 tr('配信中') if stream['is_live'] else tr('オフライン'),
-                stream['title'] if stream['is_live'] else ''))
+                kick_stream_title(stream) if stream['is_live'] else ''))
         self.icons.show([(str(i), s.get('icon', '')) for i, s in enumerate(self.followed)])
         if self.followed:
             live = sum(1 for s in self.followed if s['is_live'])
@@ -657,7 +664,7 @@ class KickPanel(ttk.Frame):
 
     def refresh(self):
         playing = self.app.kick_running()
-        key = tuple((slug, stream.get('title', ''), stream.get('state', 'playing'),
+        key = tuple((slug, kick_stream_title(stream), stream.get('state', 'playing'),
                      bool(stream.get('comments_visible', True)))
                     for slug, stream in playing)
         if key == self._shown:
@@ -670,7 +677,7 @@ class KickPanel(ttk.Frame):
             if not stream.get('comments_visible', True):
                 state += '（' + tr('コメント非表示') + '）'
             self.tree.insert('', 'end', iid=slug, text=author_label(stream), values=(
-                'Kick', stream.get('title', ''), state))
+                'Kick', kick_stream_title(stream), state))
         if selected and self.tree.exists(selected):
             self.tree.selection_set(selected)
         self.icons.show([(slug, stream.get('icon', '')) for slug, stream in playing])

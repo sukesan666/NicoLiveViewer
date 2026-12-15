@@ -25,6 +25,18 @@ EMOTE_SCALE = 1.15  # stamp height relative to the font size
 IMAGE_SIGNATURES = (b'\x89PNG\r\n\x1a\n', b'GIF87a', b'GIF89a', b'\xff\xd8\xff', b'BM')
 
 
+def _rgb_hex(value):
+    """'RRGGBB' (any case, optional #) as upper-case hex, or ''."""
+    text = str(value or '').strip().lstrip('#')
+    return text.upper() if re.fullmatch(r'[0-9A-Fa-f]{6}', text) else ''
+
+
+def argb_color(value):
+    """GDI+ ARGB for 'RRGGBB'; opaque white when empty or invalid."""
+    code = _rgb_hex(value)
+    return 0xFF000000 | int(code, 16) if code else 0xFFFFFFFF
+
+
 def split_emotes(text):
     """[('text', str) | ('emote', id, name)] for a chat line."""
     parts, last = [], 0
@@ -218,6 +230,16 @@ class CommentOverlayEngine:
             self.arrivals.clear()
             self.pending.clear()
 
+    def remove(self, comment_id):
+        """Drop a comment by Kick message id (deleted by a moderator)."""
+        comment_id = str(comment_id or '')
+        if not comment_id:
+            return
+        with self._lock:
+            self.comments = [c for c in self.comments if c.get('id') != comment_id]
+            self.pending = deque((p for p in self.pending if p[3] != comment_id),
+                                 maxlen=self.pending.maxlen)
+
     def has_active(self, now=None):
         now = time.monotonic() if now is None else now
         with self._lock:
@@ -252,18 +274,20 @@ class CommentOverlayEngine:
         scale = min(1.0, (pressure - 4) / 46.0)
         return base - scale * (base - min_dur)
 
-    def add(self, text, pixel_w=1920, pixel_h=1080, now=None):
+    def add(self, text, pixel_w=1920, pixel_h=1080, now=None, color='', comment_id=''):
         text = str(text or '').replace('\r', ' ').replace('\n', ' ').strip()[:300]
         if not text:
             return False
         now = time.monotonic() if now is None else now
+        color = color if _rgb_hex(color) else ''
+        comment_id = str(comment_id or '')
         with self._lock:
             if self.delay > 0.0:
-                self.pending.append((now + self.delay, text))
+                self.pending.append((now + self.delay, text, color, comment_id))
                 return True
-            return self._insert_locked(text, pixel_w, pixel_h, now)
+            return self._insert_locked(text, pixel_w, pixel_h, now, color, comment_id)
 
-    def _insert_locked(self, text, pixel_w, pixel_h, now):
+    def _insert_locked(self, text, pixel_w, pixel_h, now, color='', comment_id=''):
         w, h = self._logical_canvas(pixel_w, pixel_h)
         self.comments = [c for c in self.comments if now - c['at'] < c['duration']]
         if len(self.arrivals) < 200:
@@ -331,6 +355,7 @@ class CommentOverlayEngine:
                 'y': chosen, 'size': font_size, 'font': self.font,
                 'width': width, 'parts': parts, 'flow': True,
                 'opacity': self.opacity, 'outline': self.outline,
+                'color': color, 'id': comment_id,
             })
         else:
             used = {round(c['y']) for c in self.comments if not c['flow']}
@@ -347,6 +372,7 @@ class CommentOverlayEngine:
                 'y': chosen, 'size': font_size, 'font': self.font,
                 'width': width, 'parts': parts, 'flow': False,
                 'opacity': self.opacity, 'outline': self.outline,
+                'color': color, 'id': comment_id,
             })
         return True
 
@@ -363,12 +389,12 @@ class CommentOverlayEngine:
             # necessarily sorted by ready time; scan all of it.
             waiting = deque()
             while self.pending:
-                ready_at, text = self.pending.popleft()
+                ready_at, text, color, comment_id = self.pending.popleft()
                 if ready_at <= now:
                     if now - ready_at < 10.0:
-                        self._insert_locked(text, pixel_w, pixel_h, now)
+                        self._insert_locked(text, pixel_w, pixel_h, now, color, comment_id)
                 else:
-                    waiting.append((ready_at, text))
+                    waiting.append((ready_at, text, color, comment_id))
             self.pending = waiting
             keep = []
             for c in self.comments:
@@ -391,6 +417,7 @@ class CommentOverlayEngine:
                         'opacity': c['opacity'],
                         'outline': max(0.0, c['outline'] * scale),
                         'center': center,
+                        'color': c.get('color') or '',
                     })
             self.comments = keep
         return result
@@ -731,7 +758,7 @@ class _GdipCanvas:
                     finally:
                         self.gdip.GdipDeletePen(pen)
             brush = ctypes.c_void_p()
-            if self.gdip.GdipCreateSolidFill(0xFFFFFFFF, ctypes.byref(brush)) == 0:
+            if self.gdip.GdipCreateSolidFill(argb_color(item.get('color')), ctypes.byref(brush)) == 0:
                 try:
                     self.gdip.GdipFillPath(graphics, brush, path)
                 finally:
@@ -933,12 +960,15 @@ class Win32CommentOverlay:
     def configure(self, settings):
         self.engine.configure(**self._engine_kwargs(settings))
 
-    def add(self, text):
+    def add(self, text, color='', comment_id=''):
         _, _, w, h = self._rect
         if self.emotes:
             for match in EMOTE_TOKEN.finditer(text or ''):
                 self.emotes.request(match.group(1))  # fetch while it waits to appear
-        self.engine.add(text, pixel_w=w, pixel_h=h)
+        self.engine.add(text, pixel_w=w, pixel_h=h, color=color, comment_id=comment_id)
+
+    def remove(self, comment_id):
+        self.engine.remove(comment_id)
 
     def clear(self):
         self.engine.clear()

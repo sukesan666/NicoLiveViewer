@@ -248,6 +248,7 @@ class KickSettingsDialog(_SettingsBase):
         self._slider(page,'kick_comment_outline',tr('Kickコメントの縁取りの太さ'),0,8)
         self._check(page,'kick_comment_show_author',tr('投稿者名も表示する（名前: コメント）'))
         self._check(page,'kick_comment_show_emotes',tr('エモート表記（:emote:）を表示する'))
+        self._check(page,'kick_show_special',tr('ギフト・サブスク・ポイント交換などの特別な通知もコメントに流す'))
         self._check(page,'kick_use_shared_ng_words',tr('ニコ生のNGワードもKickに適用する'))
         self._textbox(page,'kick_ng_words',tr('Kick用 NGワード（1行に1件）'))
         self._textbox(page,'kick_ng_users',tr('Kick用 NGユーザー名（1行に1件）'))
