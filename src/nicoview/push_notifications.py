@@ -26,8 +26,14 @@ def parse_notification(payload, now=None):
             return None
         params = data.get('log_params')
         params = params if isinstance(params, dict) else {}
-        kind = params.get('content_type') or parse_qs(url.query).get('_topic', [''])[0].replace('_', '.')
-        if kind not in ('live.user.program.onairs', 'live.channel.program.onairs', 'live.official.program.onairs'):
+        topics = ('live.user.program.onairs', 'live.channel.program.onairs',
+                  'live.official.program.onairs')
+        # content_type may use the underscore form (like _topic) or carry
+        # an unrelated value; accept whichever source names a known topic.
+        candidates = [str(params.get('content_type') or '').replace('_', '.'),
+                      parse_qs(url.query).get('_topic', [''])[0].replace('_', '.')]
+        kind = next((c for c in candidates if c in topics), None)
+        if kind is None:
             return None
         ttl = min(600, max(0, float(data.get('ttl', 600))))
         if not math.isfinite(ttl):
@@ -50,11 +56,27 @@ def parse_notification(payload, now=None):
             if channel:
                 channel_id = channel[1]
         body = str(payload.get('body') or '')[:2000]
-        title_match = re.search(r'「(.*)」を放送', body)
+        title_match = re.search(r'「(.*?)」を放送', body)
         title = title_match[1] if title_match else body or str(payload.get('title') or match[1])
+        author_match = re.match(r'(.+?)さんが生放送を開始', str(payload.get('title') or ''))
+        # The push icon is the broadcaster/channel icon, not the program
+        # thumbnail; keep it as a toast image fallback.
+        icon_url = ''
+        if (icon.scheme == 'https' and not icon.username and not icon.password
+                and icon.port in (None, 443)
+                and icon.hostname in ('secure-dcdn.cdn.nimg.jp', 'dcdn.cdn.nimg.jp',
+                                      'img.nicoprofile.nimg.jp')):
+            icon_url = str(payload.get('icon'))[:2000]
+        provider, category = {
+            'live.user.program.onairs': ('user', 'users'),
+            'live.channel.program.onairs': ('channel', 'channels'),
+            'live.official.program.onairs': ('official', 'official'),
+        }[kind]
         return dict(id=match[1], url='https://live.nicovideo.jp/watch/' + match[1],
                     title=title[:1000], user_id=user_id, channel_id=channel_id,
-                    provider='user' if kind == 'live.user.program.onairs' else 'channel' if channel_id else 'official',
+                    provider=provider, category=category,
+                    author=author_match[1][:500] if author_match else '',
+                    icon=icon_url,
                     status='ON_AIR', start=stamp, expires_at=stamp + ttl)
     except (TypeError, ValueError, OverflowError):
         return None

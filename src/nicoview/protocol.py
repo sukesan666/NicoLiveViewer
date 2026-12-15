@@ -2,7 +2,7 @@ import json
 
 TYPES = {'start', 'stop', 'otp', 'logout', 'shutdown', 'configure', 'preview',
          'status', 'otp_required', 'authenticated', 'auth_status', 'error', 'stopped', 'comment_status', 'ready','session_invalid',
-         'post_comment','post_result','post_ready','control','metadata','position','recording','completed','job_ready','player_closed'}
+         'post_comment','post_result','post_ready','control','metadata','position','recording','completed','job_ready','player_closed','game_state'}
 MAX_BYTES = 65536
 
 

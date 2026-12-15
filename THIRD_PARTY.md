@@ -14,6 +14,8 @@ Pythonの依存パッケージと固定バージョンは [requirements.txt](req
 
 特に、依存物にはpycountry、certifi、lxmlとそのネイティブ依存物などがあり、ソース提供等の条件は配布する実物とそのライセンスに基づいて確認してください。PyInstallerのライセンスとbootloader exceptionも確認対象です。この文書だけで再配布に必要な通知・ソースの提供を完了したことにはなりません。
 
+ニコ生ゲームの画面には [pywebview](https://github.com/r0x0r/pywebview)（BSD-3-Clause）を使い、Windowsでは [pythonnet](https://github.com/pythonnet/pythonnet)（MIT）経由でOS標準の Microsoft Edge WebView2 を、macOSではWKWebView、LinuxではWebKitGTKを利用します。WebView2ランタイムやWebKitGTKはアプリに同梱せず、OSにあるものを使います。
+
 `build-public.ps1` はmpv・FFmpeg・SVPや、それらのランタイムDLLを同梱する設定ではありません。これらは別途入手して使用します。独自に同梱して配布する場合は、採用するビルドのライセンスと配布条件も確認してください。
 
 ## Design and protocol references

@@ -6,6 +6,7 @@ Unknown protobuf fields are skipped; only routing, IDs, chat text and colors are
 from collections import OrderedDict
 from dataclasses import dataclass
 import hashlib
+import re
 import threading
 import time
 from urllib.parse import urlsplit
@@ -100,16 +101,68 @@ def decode_color(modifier):
         return 'FFFFFF'
 
 
+GIFT_COLOR='FFC000'
+NICOAD_COLOR='FF9900'
+
+
+def _string(value):
+    if not isinstance(value,bytes):return ''
+    try:text=value.decode('utf-8')
+    except UnicodeDecodeError:return ''
+    return text.strip() if text.isprintable() else ''
+
+
+def _first_string(message,depth=0):
+    """The first readable text in a protobuf message (nested once)."""
+    for value in message.values():
+        text=_string(value)
+        if text:return text
+    if depth<1:
+        for value in message.values():
+            if isinstance(value,bytes):
+                try:text=_first_string(fields(value),depth+1)
+                except ValueError:continue
+                if text:return text
+    return ''
+
+
+def gift_text(gift):
+    """NDGR Gift: 3 advertiser_name, 4 point, 5 message, 6 item_name."""
+    name=_string(gift.get(3)) or '名無し'
+    item=_string(gift.get(6)) or 'ギフト'
+    point=gift.get(4)
+    text=f'【ギフト】{name}さんが{item}'+(f'（{point}pt）' if isinstance(point,int) and point>0 else '')+'を贈りました'
+    extra=_string(gift.get(5))
+    return text+(f'「{extra}」' if extra else '')
+
+
+def nicoad_text(nicoad):
+    """NDGR Nicoad carries a ready-made line such as
+    【ニコニ広告】〇〇さんが800ptニコニ広告しました."""
+    text=_first_string(nicoad)
+    if not text:return ''
+    return text if text.startswith('【') else '【ニコニ広告】'+text
+
+
 def decode_comment(data):
     f=fields(data)
     if 2 not in f: return None
     if not isinstance(f[2],bytes): return None
     message=fields(f[2]); chat=message.get(1, message.get(20))
-    if not isinstance(chat,bytes): return None
+    special=''
+    if not isinstance(chat,bytes):
+        # Gifts (8) and Nico ads (9) are flowed as one line of text: the
+        # official animations cannot be reproduced in the player.
+        try:
+            if isinstance(message.get(8),bytes):special=gift_text(fields(message[8]));color=GIFT_COLOR
+            elif isinstance(message.get(9),bytes):special=nicoad_text(fields(message[9]));color=NICOAD_COLOR
+        except ValueError:special=''
+        if not special:return None
+        chat=b''
     chat_fields=fields(chat)
     content=chat_fields.get(1,b'')
     if not isinstance(content,bytes): return None
-    text=content.decode('utf-8',errors='replace')[:1000]
+    text=(special or content.decode('utf-8',errors='replace'))[:1000]
     if not text: return None
     raw_meta=f.get(1,b'')
     meta=fields(raw_meta) if isinstance(raw_meta,bytes) else {}
@@ -127,7 +180,57 @@ def decode_comment(data):
     stamp=fields(raw_stamp) if isinstance(raw_stamp,bytes) else {}
     sec,nsec=stamp.get(1,0),stamp.get(2,0)
     timestamp=sec+nsec/1e9 if stamp and isinstance(sec,int) and isinstance(nsec,int) else None
-    return Comment(ident,text,time.monotonic(),decode_color(chat_fields.get(7,b'')),user,position,timestamp)
+    return Comment(ident,text,time.monotonic(),color if special else decode_color(chat_fields.get(7,b'')),user,position,timestamp)
+
+
+@dataclass(frozen=True)
+class GameEvent:
+    """A Niconico live game (Akashic) starting or ending."""
+    id: str
+    state: str          # 'start' or 'end'
+    session: str = ''
+
+
+GAME_STATES = {'child_start': 'start', 'child_end': 'end'}
+
+
+def _strings(data, depth=0):
+    """Readable strings nested in a protobuf message, in field order."""
+    if depth > 6:return []
+    try:items=fields(data)
+    except ValueError:return []
+    found=[]
+    for value in items.values():
+        if not isinstance(value,bytes):continue
+        try:
+            text=value.decode('utf-8')
+            if text.isprintable() and text:found.append(text);continue
+        except UnicodeDecodeError:pass
+        found+=_strings(value,depth+1)
+    return found
+
+
+def decode_game_event(data):
+    """GameEvent from the akashicMessageServer stream, else None.
+
+    A game starting or ending arrives as NicoliveState field 13 holding
+    'child_start' / 'child_end' with the program id and a sessionId
+    (seen 2026-12-16); other frames there (game_end, aggregating_result)
+    are result notices and are ignored."""
+    try:
+        f=fields(data)
+        state=f.get(4)
+        akashic=fields(state).get(13) if isinstance(state,bytes) else None
+    except ValueError:return None
+    if not isinstance(akashic,bytes):return None
+    strings=_strings(akashic)
+    kind=next((GAME_STATES[s] for s in strings if s in GAME_STATES),None)
+    if not kind:return None
+    session=next((s for s in strings if re.fullmatch(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}',s)),'')
+    meta=f.get(1)
+    raw_ident=fields(meta).get(1,b'') if isinstance(meta,bytes) else b''
+    ident=raw_ident.decode('utf-8','replace') if isinstance(raw_ident,bytes) and raw_ident else hashlib.sha256(data).hexdigest()
+    return GameEvent(ident,kind,session)
 
 
 class RecentIDs:
@@ -146,7 +249,10 @@ def allowed_uri(uri):
 
 
 class CommentReceiver:
-    def __init__(self, report=lambda text:None):
+    def __init__(self, report=lambda text:None, decode=None):
+        # decode turns one segment frame into an item with an .id (a
+        # Comment by default; GameEvent for the game message server).
+        self.decode=decode or decode_comment
         self.stop_event=threading.Event(); self.report=report
         self.lock=threading.Lock(); self.ids=RecentIDs(); self.segments=RecentIDs(200)
         self.active=set(); self.thread=None
@@ -180,7 +286,7 @@ class CommentReceiver:
                 if self.stop_event.is_set():return
                 try:
                     for frame in self._fetch(uri):
-                        c=decode_comment(frame)
+                        c=self.decode(frame)
                         with self.lock: fresh = c is not None and self.ids.add(c.id)
                         if fresh and not self.stop_event.is_set(): self.emit(c)
                     return

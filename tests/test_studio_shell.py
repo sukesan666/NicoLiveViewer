@@ -328,3 +328,233 @@ class ShellTests(unittest.TestCase):
         self.assertFalse(self.app.settings['hide_anytime'])
 
 if __name__=='__main__':unittest.main()
+
+
+class PlatformTabTests(unittest.TestCase):
+    """The 全部/ニコ生/Kick tab headers stay in view on every tab, also zoomed."""
+
+    def test_platform_tabs_stay_visible_when_switching_tabs(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        store = PreferenceStore(temp.name)
+        store.save_settings({**store.load_settings(), 'ui_scale': 150})
+        root = tk.Tk()
+        app = StudioApp(root, store, FakeController, background=False)
+        self.addCleanup(app.shutdown)
+        root.deiconify()
+        root.geometry('1000x480')
+        book = app.platform_book
+        for index in range(book.index('end')):
+            book.select(index)
+            page = root.nametowidget(book.select())
+            page.focus_set()
+            for child in page.winfo_children():
+                if isinstance(child, (ttk.Entry, ttk.Frame)):
+                    child.focus_set()
+            root.update()
+            self.assertGreaterEqual(book.winfo_rooty(), root.winfo_rooty(),
+                                    book.tab(index, 'text'))
+            self.assertLess(book.winfo_rooty(), root.winfo_rooty() + 60,
+                            book.tab(index, 'text'))
+
+
+class KickPlayerEventTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = tk.Tk()
+        self.root.withdraw()
+        self.app = StudioApp(self.root, PreferenceStore(self.temp.name), FakeController, background=False)
+
+    def tearDown(self):
+        self.app.shutdown()
+        self.temp.cleanup()
+
+    def player(self, running=True, state='playing'):
+        class Player:
+            def __init__(self):
+                self.stream = {'slug': 'someone', 'author': 'Someone', 'title': 't'}
+                self.running = running
+                self.state = state
+
+            def stop(self):
+                self.running = False
+        return Player()
+
+    def test_guard_events_update_status_and_state(self):
+        player = self.player(state='reconnecting')
+        self.app.kick_players['someone'] = player
+        self.app.kick_player_event('someone', player, 'reconnecting')
+        self.assertIn('Someone', self.app.status.get())
+        self.assertIn('再接続', self.app.status.get())
+        self.assertEqual(self.app.kick_running()[0][1]['state'], 'reconnecting')
+
+    def test_an_ended_stream_left_open_can_be_played_again(self):
+        old = self.player(state='ended')
+        self.app.kick_players['someone'] = old
+        started = []
+
+        class Player:
+            def __init__(self, stream, *args, **kwargs):
+                self.stream, self.running, self.state, self.warnings = stream, False, 'playing', []
+
+            def start(self):
+                self.running = True
+                started.append(self)
+                return self
+
+            def stop(self):
+                self.running = False
+        with patch('nicoview.studio_ui.KickPlayer', Player), \
+                patch.object(self.app, 'notify_windows', lambda *a, **k: None):
+            self.app.kick_start_player({'slug': 'someone', 'author': 'Someone'})
+        self.assertFalse(old.running)
+        self.assertEqual(len(started), 1)
+        self.assertIs(self.app.kick_players['someone'], started[0])
+
+    def test_ended_message_survives_cleanup_and_stale_players_are_ignored(self):
+        player = self.player(running=False, state='ended')
+        self.app.kick_players['someone'] = player
+        self.app.kick_running()  # the panel tick cleans up the closed player
+        self.app.kick_player_event('someone', player, 'ended')
+        self.assertIn('終了', self.app.status.get())
+        self.app.status.set('')
+        newer = self.player()
+        self.app.kick_players['someone'] = newer
+        self.app.kick_player_event('someone', player, 'failed')
+        self.assertEqual(self.app.status.get(), '')
+
+
+class KickGamificationRefreshTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = tk.Tk()
+        self.root.withdraw()
+        self.app = StudioApp(self.root, PreferenceStore(self.temp.name), FakeController, background=False)
+        self.app.kick_session_store.load = lambda: [{'name': 'session_token', 'value': 'x'}]
+
+    def tearDown(self):
+        self.app.shutdown()
+        self.temp.cleanup()
+
+    def test_a_refresh_asked_for_while_one_runs_happens_after_it(self):
+        started = []
+
+        class Thread:
+            def __init__(self, target=None, **kwargs):
+                started.append(target)
+
+            def start(self):
+                pass
+        with patch('nicoview.studio_ui.threading.Thread', Thread):
+            self.app.kick_refresh_gamification()
+            self.app.kick_refresh_gamification()  # e.g. right after a claim
+            self.assertEqual(len(started), 1)
+            self.app._handle_kick_gamification({'level': {'level': 1}, 'challenges': []}, '', False)
+            self.root.update()
+        self.assertEqual(len(started), 2)
+
+    def test_a_client_that_cannot_be_made_does_not_leave_the_refresh_stuck(self):
+        with patch('nicoview.studio_ui.KickClient', side_effect=RuntimeError('boom')):
+            self.app.kick_refresh_gamification()
+            for _ in range(100):
+                self.app.poll() if hasattr(self.app, 'poll') else None
+                self.root.update()
+                if not self.app._kick_gamification_busy:
+                    break
+                import time
+                time.sleep(0.02)
+        self.assertFalse(self.app._kick_gamification_busy)
+
+    def test_levels_and_rewards_are_read_again_only_once_an_hour(self):
+        class Player:
+            running = True
+        self.app.kick_players = {'someone': Player()}
+        calls = []
+        self.app.kick_refresh_gamification = lambda manual=False: calls.append(manual)
+        with patch('nicoview.studio_ui.time.time', return_value=10000.0):
+            self.app._kick_last_gamification_at = 10000.0 - 3599
+            self.app.schedule_tick()
+            self.assertEqual(calls, [])
+            self.app._kick_last_gamification_at = 10000.0 - 3600
+            self.app.schedule_tick()
+        self.assertEqual(calls, [False])
+        self.app.kick_players = {}
+
+
+class KickLiveStartTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = tk.Tk()
+        self.root.withdraw()
+        self.app = StudioApp(self.root, PreferenceStore(self.temp.name), FakeController, background=False)
+
+    def tearDown(self):
+        self.app.shutdown()
+        self.temp.cleanup()
+
+    def test_a_live_start_updates_that_row_without_reading_kick_again(self):
+        self.app.kick_followed = [
+            {'slug': 'a', 'author': 'A', 'title': 'old', 'is_live': True, 'viewers': 5},
+            {'slug': 'b', 'author': 'B', 'title': 'b', 'is_live': False, 'viewers': 0}]
+        refreshed, restarted = [], []
+        self.app.kick_refresh_followed = lambda: refreshed.append(1)
+        self.app.kick_restart_watcher = lambda: restarted.append(1)
+        self.app.notify_windows = lambda *a, **k: None
+        self.app.events.put(('kick_live_toast', {'slug': 'b', 'author': 'B', 'title': 'new title',
+                                                 'thumbnail': 'https://files.kick.com/t.jpg'}))
+        self.app.poll()
+        self.assertEqual(refreshed, [])
+        self.assertEqual(restarted, [])
+        b = next(s for s in self.app.kick_followed if s['slug'] == 'b')
+        self.assertTrue(b['is_live'])
+        self.assertEqual(b['title'], 'new title')
+
+    def test_after_a_reconnect_the_list_is_read_once_and_missed_starts_are_picked_up(self):
+        self.app.kick_followed = [
+            {'slug': 'a', 'author': 'A', 'title': 'a', 'is_live': True, 'viewers': 5},
+            {'slug': 'b', 'author': 'B', 'title': 'b', 'is_live': False, 'viewers': 0}]
+        reads, restarted, started = [], [], []
+        self.app.kick_catch_up = lambda: (reads.append(1), setattr(self.app, '_kick_catchup_due', 0.0),
+                                          setattr(self.app, '_kick_last_catchup_at', 1000.0))
+        self.app.kick_restart_watcher = lambda: restarted.append(1)
+        self.app.kick_handle_live_started = lambda s: started.append(s['slug'])
+        with patch('nicoview.studio_ui.time.time', return_value=1000.0):
+            self.app.events.put(('kick_watch_reconnected', None))
+            self.app.events.put(('kick_watch_reconnected', None))  # flapping: no second read now
+            self.app.poll()
+        self.assertEqual(reads, [1])
+        self.assertTrue(self.app._kick_catchup_due >= 1300.0)
+        self.app._handle_kick_catch_up([
+            {'slug': 'a', 'author': 'A', 'title': 'a', 'is_live': True, 'viewers': 5},
+            {'slug': 'b', 'author': 'B', 'title': 'b2', 'is_live': True, 'viewers': 1},
+            {'slug': 'c', 'author': 'C', 'title': 'c', 'is_live': True, 'viewers': 1}], '')
+        self.assertEqual(started, ['b'])  # a was already live; c was not known before
+        self.assertEqual(restarted, [1])
+        self.assertTrue(next(s for s in self.app.kick_followed if s['slug'] == 'b')['is_live'])
+
+    def test_a_catch_up_with_no_earlier_list_does_not_toast_everyone(self):
+        started = []
+        self.app.kick_followed = []
+        self.app.kick_restart_watcher = lambda: None
+        self.app.kick_handle_live_started = lambda s: started.append(s['slug'])
+        self.app._handle_kick_catch_up([{'slug': 'a', 'author': 'A', 'title': 'a', 'is_live': True, 'viewers': 1}], '')
+        self.assertEqual(started, [])
+
+    def test_a_push_newer_than_the_catch_up_read_is_not_undone(self):
+        self.app.kick_followed = [{'slug': 'b', 'author': 'B', 'title': 'b', 'is_live': False, 'viewers': 0}]
+        self.app.kick_restart_watcher = lambda: None
+        started = []
+        self.app.kick_handle_live_started = lambda s: started.append(s['slug'])
+        self.app._kick_last_catchup_at = 1000.0  # read began
+        with patch('nicoview.studio_ui.time.time', return_value=1002.0):
+            self.app._kick_mark_live({'slug': 'b', 'is_live': True})  # pushed while reading
+        self.app._handle_kick_catch_up([{'slug': 'b', 'author': 'B', 'title': 'b', 'is_live': False, 'viewers': 0}], '')
+        self.assertTrue(self.app.kick_followed[0]['is_live'])
+        self.assertEqual(started, [])  # the push already handled it
+
+    def test_a_reconnect_during_a_running_catch_up_schedules_another(self):
+        self.app.kick_session_store.load = lambda: [{'name': 'session_token', 'value': 'x'}]
+        self.app._kick_catchup_busy = True
+        self.app._kick_last_catchup_at = 1000.0
+        self.app.kick_catch_up()
+        self.assertEqual(self.app._kick_catchup_due, 1000.0 + self.app.KICK_CATCHUP_SECONDS)

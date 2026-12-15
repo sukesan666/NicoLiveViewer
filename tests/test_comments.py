@@ -89,3 +89,50 @@ class ColorTests(unittest.TestCase):
         c=self.decode(field(4,b'\x08'+vi(256)))
         self.assertEqual((c.text,c.color),('color','FFFFFF'))
         self.assertEqual(self.decode(field(4,b'\xff')).color,'FFFFFF')
+
+
+class GiftTests(unittest.TestCase):
+    def wrap(self, kind, body):
+        return field(1,field(1,b'G1'))+field(2,field(kind,body))
+
+    def test_gift_becomes_a_flowing_line(self):
+        gift=(field(1,b'item1')+vi(2*8)+vi(12345)+field(3,'かかし'.encode())+vi(4*8)+vi(500)
+              +field(5,'がんばれ'.encode())+field(6,'たこ焼き'.encode()))
+        comment=decode_comment(self.wrap(8,gift))
+        self.assertEqual(comment.id,'G1')
+        self.assertEqual(comment.text,'【ギフト】かかしさんがたこ焼き（500pt）を贈りました「がんばれ」')
+        self.assertEqual(comment.color,'FFC000')
+        minimal=decode_comment(self.wrap(8,vi(4*8)+vi(0)))
+        self.assertEqual(minimal.text,'【ギフト】名無しさんがギフトを贈りました')
+
+    def test_nicoad_uses_its_own_message(self):
+        line='【ニコニ広告】かかしさんが800ptニコニ広告しました'
+        nicoad=field(2,vi(1*8)+vi(426000)+field(2,line.encode()))
+        comment=decode_comment(self.wrap(9,nicoad))
+        self.assertEqual((comment.text,comment.color),(line,'FF9900'))
+        self.assertIsNone(decode_comment(self.wrap(9,b'')))
+
+    def test_other_messages_are_still_ignored(self):
+        self.assertIsNone(decode_comment(self.wrap(13,field(1,b'game'))))
+
+
+class GameEventTests(unittest.TestCase):
+    """Frames shaped like the akashicMessageServer ones seen 2026-12-16."""
+    SESSION = b'e4544270-b0d2-4c37-a084-0cf5a5b27f05'
+
+    def frame(self, slot, name):
+        session = field(5, field(1, field(1, b'sessionId') + field(2, field(3, self.SESSION))))
+        event = vi(1 * 8) + vi(9) + field(slot, field(1, name) + field(2, b'lv1') + session)
+        return field(1, field(1, b'EV1')) + field(4, field(13, event))
+
+    def test_child_start_and_end_become_game_events(self):
+        from nicoview.comments import decode_game_event
+        start = decode_game_event(self.frame(4, b'child_start'))
+        self.assertEqual((start.id, start.state, start.session), ('EV1', 'start', self.SESSION.decode()))
+        self.assertEqual(decode_game_event(self.frame(3, b'child_end')).state, 'end')
+
+    def test_other_frames_are_not_game_events(self):
+        from nicoview.comments import decode_game_event
+        game_end = field(1, field(1, b'X')) + field(2, field(24, field(1, b'game_end')))
+        for data in (game_end, self.frame(4, b'something_else'), b'', field(4, b'\x00')):
+            self.assertIsNone(decode_game_event(data))

@@ -11,7 +11,7 @@ import time
 import uuid
 from pathlib import Path
 from .auth import AuthSession, Cancelled, CodePrompt
-from .comments import Comment, CommentReceiver
+from .comments import Comment, CommentReceiver, decode_game_event
 from .overlay import OverlayQueue
 from .playback import asset_path, build_player_args, pump
 from .player_ipc import PlayerIPC
@@ -25,7 +25,7 @@ from .timeline import Timeline, allowed_comment
 from .media_proxy import MediaProxy
 
 
-def stream_plugin(session, url, on_comments):
+def stream_plugin(session, url, on_comments, on_game=None):
     from streamlink.plugins.nicolive import NicoLive, NicoLiveWsClient, NicoLiveHLSStream
 
     class ViewerSocket(NicoLiveWsClient):
@@ -41,6 +41,8 @@ def stream_plugin(session, url, on_comments):
                     info['archive']=getattr(self,'archive',False)
                     if info['archive']:info['at']='now'
                     on_comments(info)
+                elif message.get('type')=='akashicMessageServer' and on_game and not getattr(self,'archive',False):
+                    on_game(dict(message['data']))
                 if getattr(self,'poster',None):self.poster.receive(message)
                 if message.get('type')=='disconnect':
                     self.disconnect_reason=message.get('data',{}).get('reason','')
@@ -74,7 +76,7 @@ class Worker:
         logging.disable(logging.CRITICAL)
         self.emit=emit;self.auth=AuthSession.create();self.stop=threading.Event()
         self.thread=None;self.current='';self.prompt=None;self.player=None;self.ipc=None
-        self.source=None;self.receiver=None;self.plugin=None;self.settings=clean_settings({})
+        self.source=None;self.receiver=None;self.game_receiver=None;self.plugin=None;self.settings=clean_settings({})
         self.comments=OverlayQueue();self.overlay_thread=None
         self.can_post=False
         self.timeline=None;self.recording=None;self.proxy=None;self.seekable=False;self.position=0.0;self.mode='play'
@@ -169,7 +171,8 @@ class Worker:
                     position=state.get('time-pos')
                     if isinstance(position,(int,float)) and math.isfinite(position):
                         if self.mode=='play' and not self.ready_sent:
-                            self.ready_sent=True;self.event('job_ready',mode=self.mode)
+                            self.ready_sent=True
+                            self.event('job_ready',mode=self.mode,player_pid=getattr(self.player,'pid',0) or 0)
                         self.position=position
                         if position<last_position-.1 or position-last_position>2:
                             ipc.send(['script-message','nico-clear'])
@@ -219,6 +222,19 @@ class Worker:
         receiver=CommentReceiver(report);self.receiver=receiver
         receiver.start(info,self.auth.session,deliver)
 
+    def _on_game(self, info, ident):
+        """Follow the program's game message server: Niconico live games
+        starting or ending become 'game_state' events for the app."""
+        if self.stop.is_set() or ident!=self.current or not isinstance(info.get('viewUri'),str):return
+        if self.game_receiver:self.game_receiver.stop()
+        stop=self.stop
+        def deliver(event):
+            if ident==self.current and not stop.is_set() and self.game_receiver is receiver:
+                self.event('game_state',state=event.state,session=event.session)
+        receiver=CommentReceiver(decode=decode_game_event);self.game_receiver=receiver
+        try:receiver.start(info,self.auth.session,deliver)
+        except Exception:self.game_receiver=None
+
     @staticmethod
     def _close_plugin(plugin):
         # stream_plugin() starts the comment websocket inside _get_streams(),
@@ -233,7 +249,8 @@ class Worker:
         plugin=None
         try:
             ident=self.current
-            plugin=stream_plugin(self.auth.session,url,lambda info:self._on_comments(info,ident))
+            plugin=stream_plugin(self.auth.session,url,lambda info:self._on_comments(info,ident),
+                                 lambda info:self._on_game(info,ident))
             streams=plugin.streams()
             if not streams:
                 self._close_plugin(plugin)
@@ -367,7 +384,8 @@ class Worker:
             self.auth.session.set_option('ffmpeg-fout','mpegts')
             self.event('status','番組に接続しています…')
             ident=self.current
-            self.plugin=stream_plugin(self.auth.session,url,lambda info:self._on_comments(info,ident))
+            self.plugin=stream_plugin(self.auth.session,url,lambda info:self._on_comments(info,ident),
+                                      lambda info:self._on_game(info,ident))
             try:streams=self.plugin.streams()
             except ValueError as exc:
                 if str(exc).startswith('ログインの有効期限'):
@@ -433,7 +451,8 @@ class Worker:
                                 break
                             self.recording.write(chunk)
                             if not self.ready_sent:
-                                self.ready_sent=True;self.event('job_ready',mode=self.mode)
+                                self.ready_sent=True
+                                self.event('job_ready',mode=self.mode,player_pid=getattr(self.player,'pid',0) or 0)
                             if reconnect_attempts and time.monotonic()-session_started>=10:
                                 # Only a stream that stays up earns a reset;
                                 # a flapping stream keeps counting towards the cap.
@@ -498,6 +517,7 @@ class Worker:
                 self.event('recording',path=str(self.recording.path),state=self.recording.metadata['state'],metadata_path=str(self.recording.metadata_path))
             if self.proxy:self.proxy.close();self.proxy=None
             if self.receiver:self.receiver.stop();self.receiver=None
+            if self.game_receiver:self.game_receiver.stop();self.game_receiver=None
             if self.player:
                 if self.player.poll() is None:
                     self.player.terminate()
