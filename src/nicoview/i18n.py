@@ -780,6 +780,14 @@ ENGLISH = {
     'ニコ生のコメント設定（フォント・表示・受信待機・文字サイズ換算・FPS・NGワード）を取り込みました。「保存して適用」で確定します。': 'Imported Niconico comment settings (font, visibility, delay, scaled font size, FPS, and blocked words). Click Save and apply to confirm.',
     'Kickの検索結果 {0}件': 'Kick search results: {0}',
     '該当するライブ配信が見つかりませんでした。': 'No matching live streams were found.',
+    'コメントを切り替える配信を「再生中」から選んでください。': 'Select a stream under Playing to toggle its comments.',
+    'Kick専用設定でコメント表示がオフになっています。': 'Comments are turned off in Kick settings.',
+    'コメントを表示しました: {0}': 'Comments shown: {0}',
+    'コメントを隠しました: {0}': 'Comments hidden: {0}',
+    'コメントを隠す': 'Hide comments',
+    'コメントを表示': 'Show comments',
+    'コメント非表示': 'comments hidden',
+    'コメント表示切替': 'Toggle comments',
 }
 
 # Only application messages use tr(); titles and user content are shown directly.

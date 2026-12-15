@@ -1303,6 +1303,7 @@ class KickPlayer:
         self.proc = None
         self.chat = None
         self.overlay = None
+        self.comments_visible = True  # quick per-playback toggle; never saved
         self.warnings = []
         self.subtitle = AssSubtitleWriter(
             Path(subtitle_dir) / f"kick-{stream['slug']}-{uuid.uuid4().hex[:8]}.ass",
@@ -1364,6 +1365,21 @@ class KickPlayer:
             self.chat = KickChat(self.stream, self._on_comment,
                                  on_live=self._on_live)
             self.chat.start()
+
+    def set_comments_visible(self, visible):
+        """Hide or show comments for this playback only (chat stays connected)."""
+        self.comments_visible = bool(visible)
+        if not self.comments_visible:
+            if self.overlay:
+                self.overlay.clear()
+            self.subtitle.write([])
+            return
+        if self.comments_enabled and self.running:
+            if self.comment_renderer == 'overlay' and not self.overlay and os.name == 'nt':
+                self.overlay = self._new_overlay(getattr(self.proc, 'pid', 0))
+            if not self.chat and self.stream.get('chatroom_id'):
+                self.chat = KickChat(self.stream, self._on_comment, on_live=self._on_live)
+                self.chat.start()
 
     @property
     def running(self):
@@ -1599,7 +1615,7 @@ class KickPlayer:
         return text
 
     def _on_comment(self, comment):
-        if not self.comments_enabled:
+        if not self.comments_enabled or not self.comments_visible:
             return
         text = self._format_comment(comment, keep_emotes=bool(self.overlay))
         if not text:

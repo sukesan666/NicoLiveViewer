@@ -629,6 +629,8 @@ class KickPanel(ttk.Frame):
                    command=self.open_selected).pack(side='left', padx=(0, 7))
         ttk.Button(controls, text=tr('コメント投稿'),
                    command=self.post_selected).pack(side='left', padx=(0, 7))
+        ttk.Button(controls, text=tr('コメント表示切替'),
+                   command=self.toggle_comments_selected).pack(side='left', padx=(0, 7))
         self.posts = {}
         ttk.Label(footer, textvariable=app.status, style='Muted.TLabel',
                   wraplength=950).pack(anchor='w', pady=(6, 0))
@@ -655,7 +657,8 @@ class KickPanel(ttk.Frame):
 
     def refresh(self):
         playing = self.app.kick_running()
-        key = tuple((slug, stream.get('title', ''), stream.get('state', 'playing'))
+        key = tuple((slug, stream.get('title', ''), stream.get('state', 'playing'),
+                     bool(stream.get('comments_visible', True)))
                     for slug, stream in playing)
         if key == self._shown:
             return
@@ -663,8 +666,11 @@ class KickPanel(ttk.Frame):
         selected = self.selected_slug()
         self.tree.delete(*self.tree.get_children())
         for slug, stream in playing:
+            state = tr(kick_state_label(stream.get('state')))
+            if not stream.get('comments_visible', True):
+                state += '（' + tr('コメント非表示') + '）'
             self.tree.insert('', 'end', iid=slug, text=author_label(stream), values=(
-                'Kick', stream.get('title', ''), tr(kick_state_label(stream.get('state')))))
+                'Kick', stream.get('title', ''), state))
         if selected and self.tree.exists(selected):
             self.tree.selection_set(selected)
         self.icons.show([(slug, stream.get('icon', '')) for slug, stream in playing])
@@ -691,6 +697,9 @@ class KickPanel(ttk.Frame):
         self.tree.selection_set(row)
         self.tree.focus(row)
         menu = tk.Menu(self.tree, tearoff=False)
+        visible = dict(self.app.kick_running()).get(row, {}).get('comments_visible', True)
+        menu.add_command(label=tr('コメントを隠す') if visible else tr('コメントを表示'),
+                         command=self.toggle_comments_selected)
         menu.add_command(label=tr('既定のブラウザで表示する'), command=self.open_selected)
         menu.add_command(label=tr('コメント投稿'), command=self.post_selected)
         menu.add_separator()
@@ -699,6 +708,16 @@ class KickPanel(ttk.Frame):
             menu.tk_popup(event.x_root, event.y_root)
         finally:
             menu.grab_release()
+
+    def toggle_comments_selected(self):
+        slug = self.selected_slug()
+        if not slug:
+            self.app.status.set(tr('コメントを切り替える配信を「再生中」から選んでください。'))
+            return
+        toggle = getattr(self.app, 'kick_toggle_stream_comments', None)
+        if toggle:
+            toggle(slug)
+        self.refresh()
 
     def post_selected(self):
         slug = self.selected_slug()

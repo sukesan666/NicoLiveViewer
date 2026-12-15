@@ -339,3 +339,18 @@ class KickPostWindowTests(KickUiTestCase):
             self.panel.tree.selection_set('aa')
             self.panel.post_selected()
             post.assert_called_once()
+
+
+class KickPanelToggleTests(KickUiTestCase):
+    def test_hidden_state_is_shown_and_toggle_goes_to_app(self):
+        toggled = []
+        self.app.kick_toggle_stream_comments = toggled.append
+        self.app.playing = [('aa', {'author': 'AA', 'title': 't', 'icon': '', 'comments_visible': False})]
+        self.panel.refresh()
+        values = self.panel.tree.item('aa', 'values')
+        self.assertEqual(values[2], '再生中（コメント非表示）')
+        self.panel.toggle_comments_selected()
+        self.assertEqual(toggled, [])
+        self.panel.tree.selection_set('aa')
+        self.panel.toggle_comments_selected()
+        self.assertEqual(toggled, ['aa'])

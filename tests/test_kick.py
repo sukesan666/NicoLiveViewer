@@ -1079,3 +1079,24 @@ class ProtocolCommandTests(unittest.TestCase):
             self.assertIn('python.exe', command)
             (Path(folder) / 'pythonw.exe').write_text('', encoding='utf-8')
             self.assertIn('pythonw.exe', protocol_command(False, str(py), base))
+
+
+class KickCommentToggleTests(unittest.TestCase):
+    def test_hidden_comments_are_dropped_and_shown_again(self):
+        with tempfile.TemporaryDirectory() as folder:
+            player = kick.KickPlayer({'slug': 'someone', 'chatroom_id': 0}, __file__, folder,
+                                     settings={'kick_comments_enabled': True,
+                                               'kick_comment_renderer': 'ass'})
+            player.proc = FakeProc()
+            player._on_comment({'author': 'a', 'text': 'one'})
+            self.assertEqual(len(player.subtitle.comments), 1)
+            player.set_comments_visible(False)
+            self.assertFalse(player.comments_visible)
+            self.assertEqual(player.subtitle.comments, [])
+            player._on_comment({'author': 'a', 'text': 'two'})
+            self.assertEqual(player.subtitle.comments, [])
+            player.set_comments_visible(True)
+            player._on_comment({'author': 'a', 'text': 'three'})
+            self.assertEqual(len(player.subtitle.comments), 1)
+            self.assertTrue(player.comments_enabled)
+            player.stop()

@@ -1092,9 +1092,11 @@ class StudioApp:
             for slug,player in list(self.kick_players.items()):
                 if player.running:
                     active_kick.add(slug)
+                    state=tr(kick_state_label(player.state))
+                    if not player.comments_visible:state+='（'+tr('コメント非表示')+'）'
                     tree.insert('','end',iid='kickplay:'+slug,values=(
                         'Kick',player.stream.get('author',''),
-                        player.stream.get('title',''),tr(kick_state_label(player.state))))
+                        player.stream.get('title',''),state))
             for stream in self.kick_followed:
                 if stream.get('is_live') and stream['slug'] not in active_kick:
                     tree.insert('','end',iid='kick:'+stream['slug'],values=(
@@ -1130,6 +1132,8 @@ class StudioApp:
             menu.add_command(label=tr('既定のブラウザで表示する'),command=lambda s=slug:webbrowser.open('https://kick.com/'+s))
         elif row.startswith('kickplay:'):
             slug=row[9:]
+            player=self.kick_players.get(slug)
+            menu.add_command(label=tr('コメントを隠す') if not player or player.comments_visible else tr('コメントを表示'),command=lambda s=slug:self.kick_toggle_stream_comments(s))
             menu.add_command(label=tr('既定のブラウザで表示する'),command=lambda s=slug:webbrowser.open('https://kick.com/'+s))
             menu.add_separator()
             menu.add_command(label=tr('停止'),command=lambda s=slug:self.kick_stop(s))
@@ -1269,8 +1273,20 @@ class StudioApp:
         if ended:
             self._kick_restore_svp_after_all_stopped()
             self.update_sleep();self.refresh_all_list()
-        return [(slug,dict(player.stream,state=player.state))
+        return [(slug,dict(player.stream,state=player.state,comments_visible=player.comments_visible))
                 for slug,player in self.kick_players.items()]
+
+    def kick_toggle_stream_comments(self,slug):
+        player=self.kick_players.get(slug)
+        if not player or not player.running:
+            self.status.set(tr('コメントを切り替える配信を「再生中」から選んでください。'));return
+        if not player.comments_enabled:
+            self.status.set(tr('Kick専用設定でコメント表示がオフになっています。'));return
+        player.set_comments_visible(not player.comments_visible)
+        author=player.stream.get('author',slug)
+        self.status.set((tr('コメントを表示しました: {0}') if player.comments_visible else tr('コメントを隠しました: {0}')).format(author))
+        if self.kick_panel:self.kick_panel.refresh()
+        self.refresh_all_list()
 
     def kick_stop(self,slug):
         player=self.kick_players.pop(slug,None)
