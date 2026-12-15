@@ -427,6 +427,53 @@ class TwitCastingPanelTests(unittest.TestCase):
         self.addCleanup(self.panel.close)
         self.root.update()
 
+    def test_tab_controls_follow_the_selected_stream_like_the_niconico_tab(self):
+        volumes, mutes = [], []
+        self.app.twitcasting_set_volume = lambda u, v: volumes.append((u, round(v)))
+        self.app.twitcasting_set_mute = lambda u, m: mutes.append((u, m))
+        self.app.playing = [('c:someone', {'author': '作者', 'title': '題', 'state': 'playing',
+                                           'comments_visible': False, 'volume': 40, 'muted': True})]
+        self.panel.refresh()
+        # The only stream is selected, and the controls show its state.
+        self.assertEqual(self.panel.selected_user(), 'c:someone')
+        self.assertIn('題', self.panel.detail.get())
+        self.assertFalse(self.panel.comments_on.get())
+        self.assertEqual(self.panel.volume.get(), 40)
+        self.assertTrue(self.panel.muted.get())
+        self.panel._volume_changed('70')
+        self.panel.muted.set(False)
+        self.panel._mute_changed()
+        self.assertEqual(volumes, [('c:someone', 70)])
+        self.assertEqual(mutes, [('c:someone', False)])
+        self.panel.comments_on.set(True)
+        self.panel._comments_checked()
+        self.assertEqual(self.app.toggled, ['c:someone'])
+
+    def test_post_window_needs_a_stream_and_a_login(self):
+        self.assertIsNone(self.panel.open_post())
+        self.assertIn('選んで', self.app.status.get())
+        self.app.playing = [('some_user', {'author': '作者', 'title': '題', 'state': 'playing',
+                                           'movie_id': '1'})]
+        self.panel.refresh()
+        self.assertIsNone(self.panel.open_post())
+        self.assertIn('ログイン', self.app.status.get())
+        self.panel._login = lambda: {'access_token': 'dummy-token-value', 'expires_at': 9999999999}
+        window = self.panel.open_post()
+        self.assertIsNotNone(window)
+        self.assertEqual(window.user, 'some_user')
+        self.assertIsNotNone(self.panel.post_button)
+        window.close()
+        self.assertIsNone(self.panel.post_button)
+
+    def test_login_window_opens_once_and_closes_cleanly(self):
+        first = self.panel.open_login()
+        self.assertIs(self.panel.open_login(), first)
+        self.assertIsNotNone(self.panel.login_button)
+        self.assertIn('disabled', self.panel.logout_button.state())  # not logged in
+        first.close()
+        self.assertIsNone(self.panel.login_button)
+        self.panel._update_login_status()  # no window: must not fail
+
     def test_url_box_plays_parsed_user_only(self):
         self.panel.url.set('https://twitcasting.tv/some_user')
         self.panel.play_url()

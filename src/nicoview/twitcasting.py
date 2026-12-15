@@ -627,6 +627,9 @@ class TwitCastingPlayer:
         self.stream['comments_visible'] = self.comments_visible
         self.items_visible = bool(settings.get('twitcasting_items_enabled', True))
         self.stream['items_visible'] = self.items_visible
+        # Per-player volume and mute, starting from the app settings.
+        self.volume = int(settings.get('volume', 100))
+        self.muted = bool(settings.get('muted', False))
         self._seen_gift_ids = []
         self._gift_overlay = GiftOverlay(
             self._send_ipc, self._osd_size,
@@ -682,6 +685,14 @@ class TwitCastingPlayer:
         self.set_comments_visible(not self.comments_visible)
         return self.comments_visible
 
+    def set_volume(self, volume):
+        self.volume = max(0, min(100, int(round(float(volume)))))
+        self._send_ipc(['set_property', 'volume', self.volume])
+
+    def set_mute(self, muted):
+        self.muted = bool(muted)
+        self._send_ipc(['set_property', 'mute', self.muted])
+
     # -- internals -----------------------------------------------------
     def _emit(self, kind, data=None):
         try:
@@ -706,8 +717,8 @@ class TwitCastingPlayer:
                   'fps': self.settings.get('fps', 120)}
         self._send_ipc(['script-message', 'nico-config',
                         json.dumps(config, ensure_ascii=False)])
-        self._send_ipc(['set_property', 'volume', self.settings.get('volume', 100)])
-        self._send_ipc(['set_property', 'mute', bool(self.settings.get('muted', False))])
+        self._send_ipc(['set_property', 'volume', self.volume])
+        self._send_ipc(['set_property', 'mute', self.muted])
 
     def _launch_mpv(self):
         if os.name == 'nt':

@@ -53,7 +53,14 @@ def _attach_entry_menu(entry):
 
 
 class TwitCastingPanel(ttk.Frame):
-    """Laid out like the Kick tab."""
+    """Laid out like the Niconico tab.
+
+    URL box and play button on top; 番組を探す / サポート中を更新 with
+    ログイン on the right; the 再生中 list; then details, playback controls
+    (停止, コメント投稿, ブラウザ, コメント, 音量, 消音), the status line and
+    the notification line.  Login and posting open small windows of their
+    own, like the Niconico account and post windows.
+    """
 
     REFRESH_MS = 2000
 
@@ -62,6 +69,16 @@ class TwitCastingPanel(ttk.Frame):
         self.app = app
         family = tkfont.nametofont('TkDefaultFont').actual('family')
         self.url = tk.StringVar(self)
+        self.comment = tk.StringVar(self)
+        self.login_status = tk.StringVar(self)
+        self.notify_status = tk.StringVar(self)
+        self.detail = tk.StringVar(self)
+        self.comments_on = tk.BooleanVar(self, value=True)
+        self.volume = tk.DoubleVar(self, value=100)
+        self.muted = tk.BooleanVar(self, value=False)
+        self.login_button = self.logout_button = None
+        self.post_button = self.comment_entry = None
+        self.login_window = self.post_window = None
         row = ttk.Frame(self)
         row.pack(fill='x')
         self.url_entry = ttk.Entry(row, textvariable=self.url, font=(family, 12))
@@ -70,26 +87,17 @@ class TwitCastingPanel(ttk.Frame):
         _attach_entry_menu(self.url_entry)
         ttk.Button(row, text=tr('▶ 再生'), style='Accent.TButton',
                    command=self.play_url).pack(side='left')
-        ttk.Label(self, text=tr('ツイキャスの配信者名またはURLを入力して再生できます。'),
-                  style='Muted.TLabel', wraplength=920).pack(anchor='w', pady=(12, 0))
-        # Like the Niconico/Kick tabs, discovery is a separate window
-        # opened from this button, not a section squeezed into the tab.
         nav = ttk.Frame(self)
-        nav.pack(fill='x', pady=(12, 4))
-        ttk.Button(nav, text=tr('番組を探す'),
-                   command=self.open_discovery).pack(side='left', padx=(0, 8))
-        ttk.Button(nav, text=tr('サポート中を更新'),
-                   command=self.refresh_supporting).pack(side='left', padx=(0, 8))
-        self.notify_status = tk.StringVar(self)
-        ttk.Label(nav, textvariable=self.notify_status,
-                  style='Muted.TLabel', wraplength=640).pack(
-                      side='left', fill='x', expand=True)
-        self._build_login(family)
-        ttk.Label(self, text=tr('再生中'), font=(family, 13, 'bold')).pack(anchor='w', pady=(16, 8))
+        nav.pack(fill='x', pady=(12, 20))
+        for label, command in [(tr('番組を探す'), self.open_discovery),
+                               (tr('サポート中を更新'), self.refresh_supporting)]:
+            ttk.Button(nav, text=label, command=command).pack(side='left', padx=(0, 8))
+        ttk.Button(nav, text=tr('ログイン'), command=self.open_login).pack(side='right')
+        ttk.Label(self, text=tr('再生中'), font=(family, 13, 'bold')).pack(anchor='w', pady=(0, 8))
         footer = ttk.Frame(self)
         footer.pack(side='bottom', fill='x')
         frame = ScrollableTree(self, columns=('badge', 'title', 'state'),
-                               show='tree headings', selectmode='browse', height=5)
+                               show='tree headings', selectmode='browse', height=4)
         frame.pack(fill='both', expand=True)
         self.tree = frame.tree
         self.tree.heading('#0', text=tr('配信者'), anchor='w')
@@ -98,16 +106,27 @@ class TwitCastingPanel(ttk.Frame):
                                   ('state', '状態', 160)]:
             self.tree.heading(key, text=tr(label))
             self.tree.column(key, width=width, minwidth=50, stretch=key == 'title')
+        self.tree.bind('<<TreeviewSelect>>', lambda e: self.refresh_selection())
         self.tree.bind('<Button-3>', self._context)
+        ttk.Label(footer, textvariable=self.detail, style='Muted.TLabel',
+                  wraplength=940).pack(anchor='w', pady=(12, 5))
         controls = ttk.Frame(footer)
-        controls.pack(fill='x', pady=(12, 10))
-        ttk.Button(controls, text=tr('停止'), command=self.stop_selected).pack(side='left', padx=(0, 7))
-        ttk.Button(controls, text=tr('既定のブラウザで表示する'),
-                   command=self.open_selected).pack(side='left', padx=(0, 7))
-        ttk.Button(controls, text=tr('コメント表示切替'),
-                   command=self.toggle_comments_selected).pack(side='left', padx=(0, 7))
+        controls.pack(fill='x', pady=10)
+        for label, command in [(tr('停止'), self.stop_selected),
+                               (tr('コメント投稿'), self.open_post),
+                               (tr('既定のブラウザで表示する'), self.open_selected)]:
+            ttk.Button(controls, text=label, command=command).pack(side='left', padx=(0, 7))
+        ttk.Checkbutton(controls, text=tr('コメント'), variable=self.comments_on,
+                        command=self._comments_checked).pack(side='left', padx=8)
+        ttk.Checkbutton(controls, text=tr('消音'), variable=self.muted,
+                        command=self._mute_changed).pack(side='right')
+        ttk.Scale(controls, from_=0, to=100, variable=self.volume,
+                  command=self._volume_changed, length=110).pack(side='right', padx=8)
+        ttk.Label(controls, text=tr('音量')).pack(side='right')
         ttk.Label(footer, textvariable=app.status, style='Muted.TLabel',
                   wraplength=950).pack(anchor='w', pady=(6, 0))
+        ttk.Label(footer, textvariable=self.notify_status, style='Muted.TLabel',
+                  wraplength=950).pack(anchor='w', pady=(4, 0))
         self._shown = None
         self._closed = False
         self.discovery_window = None
@@ -117,6 +136,7 @@ class TwitCastingPanel(ttk.Frame):
         self._post_busy = False
         self._post_queue = queue.Queue()
         self._update_login_status()
+        self.refresh_selection()
         self.notify_status.set(tr(
             '配信開始通知: ログインすると、サポート中の配信開始を通知します。'))
         self.bind('<Destroy>', lambda e: self.close() if e.widget is self else None, add='+')
@@ -149,46 +169,31 @@ class TwitCastingPanel(ttk.Frame):
             return {}
         return login
 
-    def _build_login(self, family):
-        ttk.Label(self, text=tr('ログインとコメント投稿'),
-                  font=(family, 13, 'bold')).pack(anchor='w', pady=(16, 8))
-        row = ttk.Frame(self)
-        row.pack(fill='x')
-        self.login_button = ttk.Button(
-            row, text=tr('ツイキャスにログイン'), command=self.start_login)
-        self.login_button.pack(side='left', padx=(0, 7))
-        self.logout_button = ttk.Button(
-            row, text=tr('ログアウト'), command=self.logout)
-        self.logout_button.pack(side='left', padx=(0, 10))
-        self.login_status = tk.StringVar(self)
-        ttk.Label(row, textvariable=self.login_status,
-                  style='Muted.TLabel', wraplength=640).pack(
-                      side='left', fill='x', expand=True)
-        callback = ttk.Frame(self)
-        callback.pack(fill='x', pady=(8, 0))
-        ttk.Label(callback, text=tr('Callback URL（アプリ登録時）')).pack(
-            side='left', padx=(0, 6))
-        callback_entry = ttk.Entry(callback, width=52)
-        callback_entry.insert(0, OAUTH_CALLBACK_URL)
-        callback_entry.configure(state='readonly')
-        callback_entry.pack(side='left')
-        post = ttk.Frame(self)
-        post.pack(fill='x', pady=(10, 0))
-        self.comment = tk.StringVar(self)
-        self.comment_entry = ttk.Entry(
-            post, textvariable=self.comment, font=(family, 12))
-        self.comment_entry.pack(side='left', fill='x', expand=True,
-                                padx=(0, 10))
-        self.comment_entry.bind('<Return>', lambda e: self.post_comment())
-        _attach_entry_menu(self.comment_entry)
-        self.post_button = ttk.Button(
-            post, text=tr('コメントを投稿'), style='Accent.TButton',
-            command=self.post_comment)
-        self.post_button.pack(side='left')
-        ttk.Label(self, text=tr(
-            '「再生中」で選んだ配信へ投稿します。送る前に、送り先と中身を'
-            '確認する画面が出ます（1〜140文字）。'),
-            style='Muted.TLabel', wraplength=920).pack(anchor='w', pady=(6, 0))
+    # --- small windows, like the Niconico account and post windows -------
+    def open_login(self):
+        if self.login_window is not None and self.login_window.alive:
+            self.login_window.show()
+            return self.login_window
+        self.login_window = TwitCastingLoginWindow(self.winfo_toplevel(), self)
+        self._update_login_status()
+        return self.login_window
+
+    def open_post(self):
+        user = self.selected_user()
+        stream = dict(self.app.twitcasting_running()).get(user, {})
+        if not user or not stream:
+            self.app.status.set(tr(
+                'コメントを投稿する配信を「再生中」から選んでください。'))
+            return None
+        if not self._login():
+            self.app.status.set(tr(
+                'コメント投稿は、ツイキャスにログインすると使えます。「ログイン」から設定してください。'))
+            return None
+        if self.post_window is not None and self.post_window.alive:
+            self.post_window.retarget(user, stream)
+            return self.post_window
+        self.post_window = TwitCastingPostWindow(self.winfo_toplevel(), self, user, stream)
+        return self.post_window
 
     def _update_login_status(self):
         login = self._login()
@@ -203,10 +208,15 @@ class TwitCastingPanel(ttk.Frame):
                 '未ログインです。コメント投稿にはログインが必要です。'
                 'アプリ登録のScopeは書き込み可（Write）にしてください。'))
         busy = getattr(self, '_login_busy', False)
-        self.login_button.configure(
-            state='disabled' if busy or login else 'normal')
-        self.logout_button.configure(
-            state='normal' if login and not busy else 'disabled')
+        try:
+            if self.login_button is not None:
+                self.login_button.configure(
+                    state='disabled' if busy or login else 'normal')
+            if self.logout_button is not None:
+                self.logout_button.configure(
+                    state='normal' if login and not busy else 'disabled')
+        except tk.TclError:  # the login window was just closed
+            self.login_button = self.logout_button = None
 
     def start_login(self):
         if self._login_busy:
@@ -297,7 +307,10 @@ class TwitCastingPanel(ttk.Frame):
             self.app.status.set(tr('ツイキャスにログインしてください。'))
             self._update_login_status()
             return
-        user = self.selected_user()
+        # The open post window keeps its own destination; otherwise use the
+        # stream selected in 再生中.
+        window = self.post_window
+        user = window.user if window is not None and window.alive else self.selected_user()
         stream = dict(self.app.twitcasting_running()).get(user, {})
         if not user or not stream:
             self.app.status.set(tr(
@@ -323,7 +336,7 @@ class TwitCastingPanel(ttk.Frame):
         if not confirmed:
             return
         self._post_busy = True
-        self.post_button.configure(state='disabled')
+        self._set_post_button('disabled')
         token = login['access_token']
 
         def work():
@@ -351,7 +364,7 @@ class TwitCastingPanel(ttk.Frame):
             self.after(100, self._poll_post)
             return
         self._post_busy = False
-        self.post_button.configure(state='normal')
+        self._set_post_button('normal')
         if error:
             self.app.status.set(tr(error))
             return
@@ -361,6 +374,13 @@ class TwitCastingPanel(ttk.Frame):
             message += ' ' + tr('APIの残り回数: {0}').format(remaining)
         self.app.status.set(message)
 
+
+    def _set_post_button(self, state):
+        try:
+            if self.post_button is not None:
+                self.post_button.configure(state=state)
+        except tk.TclError:  # the post window was just closed
+            self.post_button = None
 
     def refresh_supporting(self):
         # Manual refresh only: the supporting list is never polled.
@@ -402,6 +422,48 @@ class TwitCastingPanel(ttk.Frame):
                              values=(tr('ツイキャス'), stream.get('title', ''), state))
         if selected and self.tree.exists(selected):
             self.tree.selection_set(selected)
+        elif playing and not selected:
+            self.tree.selection_set(playing[0][0])
+        self.refresh_selection()
+
+    def refresh_selection(self):
+        user = self.selected_user()
+        stream = dict(self.app.twitcasting_running()).get(user) if user else None
+        if not stream:
+            self.detail.set(tr('再生する配信がここに並びます。配信者名かURLを入れて「▶ 再生」を押してください。'))
+            return
+        state = tr(twitcasting_state_label(stream.get('state')))
+        self.detail.set('  ·  '.join(part for part in (
+            stream.get('title') or stream.get('author') or user, state) if part))
+        self.comments_on.set(bool(stream.get('comments_visible', True)))
+        if 'volume' in stream:
+            self.volume.set(stream.get('volume'))
+        if 'muted' in stream:
+            self.muted.set(bool(stream.get('muted')))
+
+    def _comments_checked(self):
+        user = self.selected_user()
+        if not user:
+            self.comments_on.set(True)
+            self.app.status.set(tr('コメントを切り替える配信を「再生中」から選んでください。'))
+            return
+        stream = dict(self.app.twitcasting_running()).get(user, {})
+        if bool(stream.get('comments_visible', True)) != self.comments_on.get():
+            self.app.twitcasting_toggle_comments(user)
+        self._shown = None
+        self.refresh()
+
+    def _volume_changed(self, value):
+        user = self.selected_user()
+        control = getattr(self.app, 'twitcasting_set_volume', None)
+        if user and control is not None:
+            control(user, float(value))
+
+    def _mute_changed(self):
+        user = self.selected_user()
+        control = getattr(self.app, 'twitcasting_set_mute', None)
+        if user and control is not None:
+            control(user, self.muted.get())
 
     def selected_user(self):
         selection = self.tree.selection()
@@ -437,8 +499,7 @@ class TwitCastingPanel(ttk.Frame):
         menu.add_command(label=tr('コメントを隠す') if visible else tr('コメントを表示'),
                          command=self.toggle_comments_selected)
         menu.add_command(label=tr('既定のブラウザで表示する'), command=self.open_selected)
-        menu.add_command(label=tr('コメントを投稿'),
-                         command=lambda: self.comment_entry.focus_set())
+        menu.add_command(label=tr('コメント投稿'), command=self.open_post)
         menu.add_separator()
         menu.add_command(label=tr('停止'), command=self.stop_selected)
         try:
@@ -453,10 +514,127 @@ class TwitCastingPanel(ttk.Frame):
         if self.discovery_window is not None:
             self.discovery_window.close()
             self.discovery_window = None
+        for window in (self.login_window, self.post_window):
+            if window is not None:
+                window.close()
+        self.login_window = self.post_window = None
         if self._login_receiver is not None:
             self._login_receiver.close()
         try:
             self.after_cancel(self._timer)
+        except tk.TclError:
+            pass
+
+
+class TwitCastingLoginWindow:
+    """Login, logout and the app-registration hints, like the Niconico login window."""
+
+    def __init__(self, root, panel):
+        self.panel = panel
+        self.window = tk.Toplevel(root)
+        self.window.title(tr('ツイキャスのログイン'))
+        self.window.minsize(520, 230)
+        self.window.transient(root)
+        frame = ttk.Frame(self.window, padding=16)
+        frame.pack(fill='both', expand=True)
+        ttk.Label(frame, textvariable=panel.login_status, wraplength=520).pack(anchor='w')
+        row = ttk.Frame(frame)
+        row.pack(fill='x', pady=(12, 0))
+        panel.login_button = ttk.Button(row, text=tr('ツイキャスにログイン'),
+                                        style='Accent.TButton', command=panel.start_login)
+        panel.login_button.pack(side='left', padx=(0, 7))
+        panel.logout_button = ttk.Button(row, text=tr('ログアウト'), command=panel.logout)
+        panel.logout_button.pack(side='left')
+        ttk.Button(row, text=tr('開発者ページを開く'),
+                   command=lambda: webbrowser.open(DEVELOPER_URL)).pack(side='right')
+        callback = ttk.Frame(frame)
+        callback.pack(fill='x', pady=(14, 0))
+        ttk.Label(callback, text=tr('Callback URL（アプリ登録時）')).pack(side='left', padx=(0, 6))
+        entry = ttk.Entry(callback, width=46)
+        entry.insert(0, OAUTH_CALLBACK_URL)
+        entry.configure(state='readonly')
+        entry.pack(side='left', fill='x', expand=True)
+        _attach_entry_menu(entry)
+        ttk.Label(frame, style='Muted.TLabel', wraplength=520, text=tr(
+            'ログインには、開発者ページで自分のアプリを登録し、「番組を探す」の画面で'
+            'ClientIDを保存しておく必要があります。')).pack(anchor='w', pady=(10, 0))
+        ttk.Button(frame, text=tr('閉じる'), command=self.close).pack(side='right', pady=(12, 0))
+        self.window.protocol('WM_DELETE_WINDOW', self.close)
+
+    @property
+    def alive(self):
+        try:
+            return bool(self.window.winfo_exists())
+        except tk.TclError:
+            return False
+
+    def show(self):
+        self.window.deiconify()
+        self.window.lift()
+
+    def close(self):
+        self.panel.login_button = self.panel.logout_button = None
+        if self.panel.login_window is self:
+            self.panel.login_window = None
+        try:
+            self.window.destroy()
+        except tk.TclError:
+            pass
+
+
+class TwitCastingPostWindow:
+    """Small posting window, like the Niconico one; posting always confirms first."""
+
+    def __init__(self, root, panel, user, stream):
+        self.panel = panel
+        self.window = tk.Toplevel(root)
+        self.window.title(tr('コメント投稿'))
+        self.window.geometry('460x170')
+        self.window.minsize(360, 160)
+        self.top = tk.BooleanVar(self.window, value=True)
+        self.window.attributes('-topmost', True)
+        frame = ttk.Frame(self.window, padding=10)
+        frame.pack(fill='both', expand=True)
+        self.target = tk.StringVar(self.window)
+        ttk.Label(frame, textvariable=self.target, wraplength=430).pack(anchor='w')
+        family = tkfont.nametofont('TkDefaultFont').actual('family')
+        panel.comment_entry = ttk.Entry(frame, textvariable=panel.comment, font=(family, 11))
+        panel.comment_entry.pack(fill='x', pady=6)
+        panel.comment_entry.bind('<Return>', lambda e: panel.post_comment())
+        _attach_entry_menu(panel.comment_entry)
+        row = ttk.Frame(frame)
+        row.pack(fill='x')
+        ttk.Checkbutton(row, text=tr('最前面'), variable=self.top,
+                        command=lambda: self.window.attributes('-topmost', self.top.get())).pack(side='left')
+        panel.post_button = ttk.Button(row, text=tr('投稿'), style='Accent.TButton',
+                                       command=panel.post_comment)
+        panel.post_button.pack(side='right')
+        ttk.Label(frame, style='Muted.TLabel', wraplength=430, text=tr(
+            'Enterで投稿 / 1〜140文字 / 送る前に送り先と中身の確認が出ます')).pack(anchor='w', pady=(6, 0))
+        self.window.protocol('WM_DELETE_WINDOW', self.close)
+        self.retarget(user, stream)
+        panel.comment_entry.focus_set()
+
+    def retarget(self, user, stream):
+        self.user = user
+        self.target.set(tr('投稿先: ') + (stream.get('author') or user) +
+                        ('  ·  ' + stream['title'] if stream.get('title') else ''))
+        self.window.deiconify()
+        self.window.lift()
+
+    @property
+    def alive(self):
+        try:
+            return bool(self.window.winfo_exists())
+        except tk.TclError:
+            return False
+
+    def close(self):
+        self.panel.post_button = self.panel.comment_entry = None
+        if self.panel.post_window is self:
+            self.panel.post_window = None
+        try:
+            self.window.destroy()
         except tk.TclError:
             pass
 

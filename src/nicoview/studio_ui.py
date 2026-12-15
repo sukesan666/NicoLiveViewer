@@ -1308,8 +1308,17 @@ class StudioApp:
         for user in ended:self.twitcasting_players.pop(user).stop()
         if ended:
             self.update_sleep();self.refresh_all_list()
-        return [(user,dict(player.stream,state=player.state,comments_visible=getattr(player,'comments_visible',True)))
+        return [(user,dict(player.stream,state=player.state,comments_visible=getattr(player,'comments_visible',True),
+                           volume=getattr(player,'volume',100),muted=getattr(player,'muted',False)))
                 for user,player in self.twitcasting_players.items()]
+
+    def twitcasting_set_volume(self,user,volume):
+        player=self.twitcasting_players.get(user)
+        if player and player.running:player.set_volume(volume)
+
+    def twitcasting_set_mute(self,user,muted):
+        player=self.twitcasting_players.get(user)
+        if player and player.running:player.set_mute(muted)
 
     def twitcasting_toggle_comments(self,user):
         player=self.twitcasting_players.get(user)
