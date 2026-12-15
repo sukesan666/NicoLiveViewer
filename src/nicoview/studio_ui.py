@@ -16,12 +16,12 @@ import uuid
 import webbrowser
 
 from .controller import Controller
-from .desktop import SleepInhibitor, TrayIcon, NotificationSound, set_startup
+from .desktop import SleepInhibitor, TrayIcon, NotificationSound, WindowsNotification, set_startup
 from .post_window import PostWindow
 from .preferences import PreferenceStore
 from .scheduler import Scheduler, reservation_key, JST
 from .settings import clean_settings
-from .settings_ui import SettingsDialog, FirstRunGuide
+from .settings_ui import SettingsDialog, KickSettingsDialog, FirstRunGuide
 from .ui import App as LoginApp, app_dir, find_player
 from .url import normalize_url, web_url_for_item
 from . import svp
@@ -30,7 +30,12 @@ from .theme_ui import MenuBar, theme_widgets
 
 from .webpush import WebPushClient
 from .push_notifications import parse_notification
+from .live_watch import CATEGORY_SETTINGS, LiveStartTracker, category_for_program
 from .push_registration import FollowSubscriptions, session_fingerprint
+from .kick import (KickClient, KickError, KickLiveWatcher, KickLoginRequired, KickPlayer, best_variant_url,
+                   KickSessionStore, configure_mpc_be, find_mpc_be, is_mpc_be_running, kick_live_actions,
+                   kick_watch_targets, parse_slug, start_svp_manager)
+from .kick_ui import KickDiscoveryWindow, KickPanel, render_followed, show_followed_error
 
 MODE={'play':'再生','record':'録画','both':'再生＋録画'}
 STATE={'waiting':'待機','queued':'起動待ち','started':'実行済み','ended':'終了','disabled':'無効'}
@@ -72,7 +77,7 @@ class StudioApp:
         self.root=root;self.store=store or PreferenceStore();self.controller_factory=controller_factory
         self.closed=False;self.closing=False;self.jobs={};self.events=queue.Queue();self.stop_event=threading.Event()
         self.background=background;self.tray=None;self.account=None;self.account_window=None
-        self.sleep=SleepInhibitor();self.sound=NotificationSound();self.reservation_window=None
+        self.sleep=SleepInhibitor();self.sound=NotificationSound();self.windows_notification=WindowsNotification();self.reservation_window=None
         self.reservation_sort=(None,False);self.execution_sort=(None,False);self._hidden_toplevels=[]
         self.webpush=None
         self.push_generation='';self.push_ready=False;self.last_push_check=0
@@ -80,9 +85,15 @@ class StudioApp:
         self.push_follow_results={}
         self.push_reset_requested=False;self.force_push_registration=False;self.push_follow_cancel=threading.Event()
         self.follow_subscriptions=FollowSubscriptions(self.store.directory/'push-follows.json')
+        self.live_start_tracker=LiveStartTracker()
+        self.kick_panel=None;self.kick_players={};self.kick_watcher=None;self.kick_discovery=None
+        self.kick_followed=[];self.kick_tracker=LiveStartTracker();self._kick_connecting=set()
+        self.settings_dialog=None;self.kick_settings_dialog=None
+        self.kick_session_store=None  # set after store is known below
         if background:self.store.migrate(app_dir())
         self.settings=self.store.load_settings();initialize_zoom(root,self.settings['ui_scale']);self.state=self.store.load_state()
         set_language(self.settings['language'])
+        self.kick_session_store=KickSessionStore(self.store.directory/'kick-session.dat')
         self.scheduler=Scheduler(self.state.get('reservations',[]))
         self.history=object_rows(self.state.get('history'),200)
         self.executions=object_rows(self.state.get('executions'),500)
@@ -132,6 +143,10 @@ class StudioApp:
                     self.scheduler.records=deduped;self.save_state()
             self.expire_recording_reservations()
             root.after(100,self.poll);root.after(1000,self.schedule_tick)
+            self.kick_register_protocol()
+            if self.kick_session_store.load():root.after(1500,self.kick_refresh_followed)
+            pending=getattr(root,'_kick_play_slug','')
+            if pending:root.after(800,lambda:self.kick_play_slug(pending))
             if not self.settings['first_run_complete']:
                 root.after(400,lambda:FirstRunGuide(root,self.settings,self.apply_settings,self.show_account))
 
@@ -167,12 +182,31 @@ class StudioApp:
         menu(tr('再生'),[(tr('一時停止・再開'),lambda:self.selected_control('pause')),(tr('再接続  F5'),self.reconnect_selected),(tr('コメント投稿'),self.open_post),(tr('選択した番組を停止'),self.stop_selected),(tr('コメントのテスト'),self.preview)])
         menu(tr('録画・予約'),[(tr('予約'),self.open_schedule_picker),(tr('予約と実行履歴'),self.open_reservations),(tr('入力したURLを録画'),lambda:self.launch_url('record')),(tr('入力したURLを再生＋録画'),lambda:self.launch_url('both'))])
         menu(tr('表示'),[(tr('番組を探す'),self.open_discovery),(tr('ダーク／ライト切り替え'),self.toggle_theme),(tr('録画一覧'),self.open_library)])
-        menu(tr('設定'),[(tr('設定  Ctrl+,'),self.open_settings),(tr('ログイン・アカウント'),self.show_account)])
+        menu(tr('設定'),[(tr('設定  Ctrl+,'),self.open_settings),(tr('Kick専用設定'),self.open_kick_settings),(tr('ログイン・アカウント'),self.show_account)])
         menu(tr('ヘルプ'),[(tr('使い方と制限'),self.help),(tr('診断情報を書き出す'),self.export_diagnostics)])
 
     def build_body(self):
-        content=zoom_container(self.root)
-        body=ttk.Frame(content,padding=24);body.pack(fill='both',expand=True)
+        # A plain frame, not a scrolling page: when the zoom is above 100%
+        # a scrolling page moves the 全部/ニコ生/Kick tab headers out of view
+        # on a tab switch or focus change. The lists scroll inside instead.
+        content=ttk.Frame(self.root);content.pack(fill='both',expand=True)
+        self.platform_book=ttk.Notebook(content);self.platform_book.pack(fill='both',expand=True)
+        all_page=ttk.Frame(self.platform_book,padding=16)
+        self.platform_book.add(all_page,text=tr('全部'))
+        ttk.Label(all_page,text=tr('再生・録画中と、フォロー中の配信（プラットフォーム混在）'),
+                  font=(ui_font_family(self.root),13,'bold')).pack(anchor='w',pady=(0,8))
+        all_frame=ScrollableTree(all_page,columns=('badge','author','title','state'),
+                                 show='headings',selectmode='browse',height=14)
+        all_frame.pack(fill='both',expand=True)
+        self.all_tree=all_frame.tree
+        for key,label,width in [('badge',tr('種別'),90),('author',tr('配信者'),200),
+                                ('title',tr('番組'),470),('state',tr('状態'),180)]:
+            self.all_tree.heading(key,text=label)
+            self.all_tree.column(key,width=width,minwidth=60,stretch=key=='title')
+        self.all_tree.bind('<Double-1>',self._all_double_click)
+        self.all_tree.bind('<Button-3>',self._all_context)
+        body=ttk.Frame(self.platform_book,padding=24)
+        self.platform_book.add(body,text=tr('ニコ生'))
         row=ttk.Frame(body);row.pack(fill='x')
         self.url_entry=ttk.Entry(row,textvariable=self.url,font=(ui_font_family(self.root),12))
         self.url_entry.pack(side='left',fill='x',expand=True,padx=(0,10));self.url_entry.bind('<Return>',lambda e:self.launch_url())
@@ -184,10 +218,10 @@ class StudioApp:
         ttk.Button(nav,text=tr('ログイン'),command=self.show_account).pack(side='right')
         ttk.Label(body,text=tr('再生・録画中'),font=(ui_font_family(self.root),13,'bold')).pack(anchor='w',pady=(0,8))
         footer=ttk.Frame(body);footer.pack(side='bottom',fill='x')
-        frame=ScrollableTree(body,columns=('mode','title','state'),show='headings',selectmode='browse',height=4)
+        frame=ScrollableTree(body,columns=('badge','mode','title','state'),show='headings',selectmode='browse',height=4)
         frame.pack(fill='x')
         self.tree=frame.tree
-        for key,label,width in [('mode',tr('操作'),110),('title',tr('番組'),470),('state',tr('状態'),245)]:
+        for key,label,width in [('badge',tr('種別'),80),('mode',tr('操作'),110),('title',tr('番組'),470),('state',tr('状態'),245)]:
             self.tree.heading(key,text=label);self.tree.column(key,width=width,minwidth=70,stretch=key!='mode')
         self.tree.bind('<<TreeviewSelect>>',lambda e:self.refresh_selection())
         def job_context(event):
@@ -224,6 +258,10 @@ class StudioApp:
         ttk.Label(pushbar,textvariable=self.push_status,style='Muted.TLabel',wraplength=760).pack(side='left',fill='x',expand=True)
         ttk.Button(pushbar,text=tr('通知登録を再試行'),command=self.retry_push_setup).pack(side='right')
         ttk.Label(footer,textvariable=self.push_follow_status,style='Muted.TLabel',wraplength=950).pack(anchor='w')
+        self.kick_panel=KickPanel(self.platform_book,self)
+        self.platform_book.add(self.kick_panel,text='Kick')
+        self.platform_book.select(body)
+        self.refresh_all_list()
 
     def ensure_account(self):
         if self.account:return
@@ -329,6 +367,7 @@ class StudioApp:
         ident=replace_ident or uuid.uuid4().hex
         retries=self.jobs[ident]['retries']+1 if ident in self.jobs else 0
         ever_ready=bool(self.jobs[ident].get('ever_ready') or self.jobs[ident].get('ready')) if ident in self.jobs else False
+        disconnect_notified=bool(self.jobs[ident].get('disconnect_notified')) if ident in self.jobs else False
         title=str(program.get('title') or (Path(local_path).name if local_path else url) or tr('コメントのテスト'))
         source=''
         if schedule_id:
@@ -351,9 +390,10 @@ class StudioApp:
             'settings':settings,'state':tr('接続中'),'post_ready':False,'post':None,'manual_stop':False,
             'retries':retries,'error':False,'completed':False,'preview':preview,'schedule_id':schedule_id,
             'run_key':run_key,'restart_pending':False,
-            'auth_snapshot':credentials,'ready':False,'ever_ready':ever_ready,'source':source}
-        if self.tree.exists(ident):self.tree.item(ident,values=(tr(MODE[mode]),title,tr('接続中')))
-        else:self.tree.insert('',0,iid=ident,values=(tr(MODE[mode]),title,tr('接続中')))
+            'auth_snapshot':credentials,'ready':False,'ever_ready':ever_ready,'source':source,
+            'disconnect_notified':disconnect_notified,'error_notified':False}
+        if self.tree.exists(ident):self.tree.item(ident,values=(tr('ニコ生'),tr(MODE[mode]),title,tr('接続中')))
+        else:self.tree.insert('',0,iid=ident,values=(tr('ニコ生'),tr(MODE[mode]),title,tr('接続中')))
         self.tree.selection_set(ident)
         self.status.set(tr('接続を開始しました。'));self.update_sleep()
         self.execution(self.jobs[ident],tr('開始'));self.save_state();return True
@@ -453,13 +493,29 @@ class StudioApp:
         if job['post'] and not job['post'].closed:job['post'].window.lift();return
         job['post']=PostWindow(self.root,job['controller'],job['controller'].current,job['url'])
 
+    def notify_windows(self,title,body='',image_url=None,launch=None):
+        # Playback/recording toasts pass the program thumbnail; every other
+        # toast passes None and shows the app icon instead. Kick live-start
+        # toasts carry a protocol launch so a click starts playback.
+        try:
+            if launch:
+                self.windows_notification.notify(title,body,self.settings,image_url=image_url,launch=launch)
+            else:
+                self.windows_notification.notify(title,body,self.settings,image_url=image_url)
+        except Exception:pass
     def handle_event(self,ident,event):
         job=self.jobs.get(ident)
         if not job:return
         kind=event.get('type');text=tr(event.get('text',''))
         if kind in ('status','error'):
             job['state']=text[:160]
-            if kind=='error':job['error']=True;self.execution(job,tr('エラー'),text)
+            if kind=='error':
+                job['error']=True;self.execution(job,tr('エラー'),text)
+                # Transient disconnect errors are covered by the disconnect /
+                # reconnected toasts; notifying here too would triple-toast.
+                if not job['preview'] and not job.get('error_notified') and '再接続を確認しています' not in str(event.get('text','')):
+                    job['error_notified']=True
+                    self.notify_windows(tr('エラーが発生しました'),f"{job['title']}\n{text}" if text else job['title'])
         elif kind=='metadata':
             job['title']=str(event.get('title') or job['title']);job['program'].update({k:event[k] for k in ('title','author','provider','id') if k in event})
             job['seekable']=bool(event.get('seekable',False))
@@ -471,6 +527,13 @@ class StudioApp:
         elif kind=='completed':
             job['completed']=event.get('ok') is True;job['recording_path']=event.get('path',job.get('recording_path',''))
             self.execution(job,tr('完了') if event.get('ok') else tr('中断'));self.remember(job)
+            # 'completed' fires for every mode (playback, preview, manual
+            # stop, errors); only a recording that ended on its own is a
+            # recording completion/interruption worth a toast.
+            if job['mode'] in ('record','both') and not job['preview'] and not job['manual_stop'] and (event.get('ok') or not job['error']):
+                self.notify_windows(tr('録画が完了しました') if event.get('ok') else tr('録画が中断しました'),
+                    f"{job['title']}\n{Path(job['recording_path']).name}" if job.get('recording_path') else job['title'],
+                    image_url=(job.get('program') or {}).get('thumbnail') or None)
         elif kind=='player_closed':
             job['manual_stop']=True;job['restart_pending']=False;job['post_ready']=False;job['state']=tr('終了',context='state')
         elif kind=='comment_status':job['comment_status']=text
@@ -482,14 +545,28 @@ class StudioApp:
             try:self.account.session_store.delete()
             except OSError:pass
             self.account.auth_status.set(tr('ログイン期限が切れました。ブラウザでログインし直してください。'))
-        elif kind=='otp_required':self.ask_otp(job,event.get('request_id',''))
+            self.notify_windows(tr('ログイン期限が切れました'),tr('ブラウザでログインし直してください。'))
+        elif kind=='otp_required':
+            self.notify_windows(tr('二段階認証'),tr('メールに届いた6桁の認証コードの入力待ちです。'))
+            self.ask_otp(job,event.get('request_id',''))
         elif kind=='authenticated':
             credentials=job.get('auth_snapshot') or {}
             if self.account.remember.get() and credentials==self.credentials() and credentials.get('password'):
                 try:self.account.credential_store.save(credentials['email'],credentials['password'])
                 except (OSError,ValueError):pass
         elif kind=='job_ready':
-            job['ready']=True;job['ever_ready']=True;job['retries']=0
+            was_ready=job.get('ever_ready')
+            job['ready']=True;job['ever_ready']=True;job['retries']=0;job['disconnect_notified']=False;job['error_notified']=False
+            if not job['preview']:
+                # Reservation playback/recording reaches job_ready the same
+                # way as manual starts, so it toasts here too (with the
+                # program thumbnail). Reconnects show the app icon.
+                started={'play':tr('再生を開始しました'),'record':tr('録画を開始しました'),'both':tr('再生＋録画を開始しました')}
+                if was_ready:
+                    self.notify_windows(tr('再接続しました'),job['title'])
+                else:
+                    self.notify_windows(started.get(job['mode'],tr('開始しました')),job['title'],
+                                        image_url=(job.get('program') or {}).get('thumbnail') or None)
             if job['schedule_id']:
                 self.scheduler.ack(job['schedule_id'],True,tr('実行中'),job['program']);self.save_state();self.refresh_reservations()
                 self.sound.notify(job['mode'],self.settings)
@@ -501,6 +578,14 @@ class StudioApp:
                 self.scheduler.ack(job['schedule_id'],job['manual_stop'],tr('手動で終了しました。') if job['manual_stop'] else tr('接続に失敗しました。再試行を待っています。'),job['program'])
             if job['error'] and not job['manual_stop'] and not job['completed'] and not job['local_path'] and (not job['schedule_id'] or job['ready'] or job.get('ever_ready')) and (job['mode']=='play' or not job['seekable']) and job['retries']<3 and self.settings['reconnect']:
                 job['restart_pending']=True;job['state']=tr('再接続待ち');self.root.after(3000*(job['retries']+1),lambda:self.restart(ident))
+                if not job.get('disconnect_notified'):
+                    job['disconnect_notified']=True
+                    self.notify_windows(tr('切断しました'),f"{job['title']}\n{tr('再接続を待っています。')}")
+            elif job['error'] and not job.get('error_notified') and not job['manual_stop'] and not job['completed'] and not job['preview']:
+                # Reconnects exhausted (or not attempted) after only transient
+                # errors: surface the final failure once.
+                job['error_notified']=True
+                self.notify_windows(tr('エラーが発生しました'),f"{job['title']}\n{job['state']}" if job.get('state') else job['title'])
             self.remember(job);self.save_state();self.update_sleep()
             job['controller'].close()
             job['auth_snapshot']=None
@@ -508,7 +593,8 @@ class StudioApp:
                 status_text=tr('完了') if job.get('completed') else (tr('手動で終了しました。') if job.get('manual_stop') else tr('終了'))
                 self.finish_job_reservation(job,status_text)
                 self.remove_job(ident)
-        if self.tree.exists(ident):self.tree.item(ident,values=(tr(MODE[job['mode']]),job['title'],tr(job['state'])))
+        if self.tree.exists(ident):self.tree.item(ident,values=(tr('ニコ生'),tr(MODE[job['mode']]),job['title'],tr(job['state'])))
+        self.refresh_all_list()
         self.refresh_selection()
 
     def ask_otp(self,job,request_id):
@@ -534,7 +620,14 @@ class StudioApp:
         instance_event=getattr(self.root,'_instance_event',None)
         if instance_event and os.name=='nt':
             import ctypes
-            if ctypes.windll.kernel32.WaitForSingleObject(instance_event,0)==0:self.show()
+            if ctypes.windll.kernel32.WaitForSingleObject(instance_event,0)==0:
+                self.show()
+                request=self.store.directory/'kick-play-request.txt'
+                try:
+                    slug=parse_slug(request.read_text(encoding='utf-8').strip())
+                    request.unlink(missing_ok=True)
+                    if slug:self.kick_play_slug(slug)
+                except OSError:pass
         if self.background and time.monotonic()-self.last_push_check>=1:
             self.last_push_check=time.monotonic();self.ensure_webpush()
         for ident,job in list(self.jobs.items()):
@@ -552,6 +645,64 @@ class StudioApp:
                     if any(r['id']==reservation and r['state']=='queued' for r in self.scheduler.snapshot()):
                         self.launch(program,mode,schedule_id=reservation)
             elif kind=='schedule_done':self.save_state();self.refresh_reservations()
+            elif kind=='reservations_added':
+                lines=[f"{tr(MODE.get(item.get('mode'),'play'))}: {item.get('title','')}" for item in data[:3]]
+                if len(data)>3:lines.append(tr('ほか{0}件').format(len(data)-3))
+                self.notify_windows(tr('予約を登録しました'),f"{tr('{0}件の予約を自動登録しました。').format(len(data))}\n"+'\n'.join(lines))
+                self.save_state();self.refresh_reservations()
+            elif kind=='push_live_toast':
+                generation,program=data
+                # The thumbnail fetch ran in a thread; the account or the
+                # notification settings may have changed meanwhile.
+                category=category_for_program(program)
+                if (generation==self.push_generation
+                        and generation==session_fingerprint(self.cookies())
+                        and not self.closed and not self.closing and category
+                        and self.settings.get('windows_notifications',True)
+                        and self.settings.get(CATEGORY_SETTINGS[category],True)):
+                    self.toast_live_started(program)
+            elif kind=='kick_panel':
+                view,generation,done,result,error=data
+                view.deliver(generation,done,result,error)
+            elif kind=='kick_followed':
+                streams,error=data
+                if error:
+                    self.status.set(tr(error)[:200]);show_followed_error(self,error)
+                else:
+                    self.kick_followed=streams or []
+                    render_followed(self)
+                    self.kick_restart_watcher();self.refresh_all_list()
+            elif kind=='kick_live':
+                self.kick_handle_live_started(data)
+            elif kind=='kick_live_toast':
+                if (not self.closed and not self.closing
+                        and self.settings.get('windows_notifications',True)
+                        and self.settings.get('kick_notify',True)):
+                    self.notify_windows(
+                        tr('Kickで配信が始まりました'),
+                        f"{data.get('author','')}\n{data.get('title','')}",
+                        image_url=data.get('thumbnail') or data.get('icon') or None,
+                        launch='nicoview://kick/'+data['slug'])
+                if not self.closed and not self.closing:
+                    self.kick_refresh_followed()
+            elif kind=='kick_offline':
+                changed=False
+                for s in self.kick_followed:
+                    if s.get('slug')==data and s.get('is_live'):
+                        s['is_live']=False;changed=True
+                if changed:
+                    render_followed(self);self.refresh_all_list()
+            elif kind=='kick_login_done':
+                if data:
+                    self.status.set(tr('Kickにログインしました: {0}').format(data)[:200])
+                self.kick_refresh_followed()
+            elif kind=='kick_status':
+                self.status.set(data[:200])
+            elif kind=='kick_play_ready':
+                slug,stream,error=data
+                self._kick_connecting.discard(slug)
+                if error:self.status.set(tr(error)[:300])
+                else:self.kick_start_player(stream)
             elif kind=='push':
                 generation,payload=data
                 if generation==self.push_generation and generation==session_fingerprint(self.cookies()):self.handle_push(payload)
@@ -601,7 +752,8 @@ class StudioApp:
                 try:
                     from .catalog import Catalog
                     catalog=Catalog(cookies)
-                    self.scheduler.expand_rules(catalog,now)
+                    added=self.scheduler.expand_rules(catalog,now)
+                    if added:self.events.put(('reservations_added',added))
                 except Exception:
                     self.scheduler.defer_searches(now)
                 finally:
@@ -609,6 +761,52 @@ class StudioApp:
                     self.scheduling=False;self.events.put(('schedule_done',None))
             threading.Thread(target=run,daemon=True,name='official-search').start()
         self.root.after(1000,self.schedule_tick)
+
+    def maybe_notify_live_started(self,generation,program):
+        """Toast a stream start received via WebPush (never by polling).
+
+        The program thumbnail needs one program-page fetch; do it in a
+        thread so reservation launching is not delayed, and fall back to
+        the broadcaster icon carried by the push itself.
+        """
+        category=category_for_program(program)
+        if not category or self.closed or self.closing:return
+        if generation!=self.push_generation:return
+        if not self.settings.get('windows_notifications',True):return
+        if not self.settings.get(CATEGORY_SETTINGS[category],True):return
+        if not self.live_start_tracker.claim(program.get('id')):return
+        cookies=copy.deepcopy(self.cookies())
+        if program.get('thumbnail') or not cookies:
+            self.toast_live_started(program);return
+        def resolve():
+            catalog=None;enriched=dict(program)
+            try:
+                from .catalog import Catalog
+                catalog=Catalog(cookies)
+                info=catalog.program(program['url'])
+                for k in ('title','author','thumbnail'):
+                    if info.get(k):enriched[k]=info[k]
+            except Exception:pass
+            finally:
+                # A close() failure must not swallow the toast event; the
+                # program ID is already claimed in the tracker.
+                try:
+                    if catalog:catalog.close()
+                except Exception:pass
+                cookies.clear()
+                self.events.put(('push_live_toast',(generation,enriched)))
+        threading.Thread(target=resolve,daemon=True,name='push-live-toast').start()
+
+    def toast_live_started(self,program):
+        titles={'official':tr('公式番組が始まりました'),
+                'channels':tr('チャンネルの配信が始まりました'),
+                'users':tr('フォロー中のユーザーが配信を始めました')}
+        category=category_for_program(program)
+        title=str(program.get('title') or program.get('id') or '')
+        author=str(program.get('author') or '').strip()
+        body=f'{author}\n{title}' if author and author not in title else title
+        self.notify_windows(titles.get(category,tr('配信が始まりました')),body,
+                            image_url=program.get('thumbnail') or program.get('icon') or None)
 
     def ensure_webpush(self):
         if self.closed or self.closing:return
@@ -623,6 +821,9 @@ class StudioApp:
                     if r['id'] in self.scheduler.pending_push and r['state']=='queued':r['state']='waiting'
             self.push_attempted.clear();self.scheduler.pending_push.clear()
             self.push_follow_results.clear();self.push_follow_status.set('')
+            # A different account must not inherit the previous account's
+            # already-toasted program IDs.
+            self.live_start_tracker.reset()
         if not generation:
             self.push_status.set(tr('プッシュ通知: ログインが必要です。'))
             return
@@ -742,12 +943,16 @@ class StudioApp:
                         from .catalog import Catalog
                         catalog=Catalog(cookies)
                         info=catalog.program(program['url'])
-                        for k in ('user_id','channel_id','title','author'):
+                        for k in ('user_id','channel_id','title','author','thumbnail'):
                             if info.get(k) and not enriched.get(k):enriched[k]=info[k]
                     except Exception:pass
                     finally:
-                        if catalog:catalog.close()
-                    self.events.put(('push_resolved',(generation,enriched)))
+                        # A close() failure must not swallow the delivery;
+                        # reservations launch from this event.
+                        try:
+                            if catalog:catalog.close()
+                        except Exception:pass
+                        self.events.put(('push_resolved',(generation,enriched)))
                 threading.Thread(target=resolve,daemon=True,name='push-resolve').start()
                 return
         self._deliver_push(generation,program)
@@ -756,7 +961,327 @@ class StudioApp:
         self.scheduler.notify_live(program,
             lambda ident,p,mode:self.events.put(('launch_push',(generation,ident,p,mode))),
             preflight=lambda p,mode:self.preflight(p,mode))
+        self.maybe_notify_live_started(generation,program)
         self.save_state();self.refresh_reservations()
+
+    # --- Kick -------------------------------------------------------
+    def refresh_all_list(self):
+        tree=getattr(self,'all_tree',None)
+        if not tree:return
+        try:
+            tree.delete(*tree.get_children())
+            for ident,job in self.jobs.items():
+                tree.insert('','end',iid='nico:'+ident,values=(
+                    tr('ニコ生'),(job.get('program') or {}).get('author',''),
+                    job['title'],tr(job['state'])))
+            active_kick=set()
+            for slug,player in list(self.kick_players.items()):
+                if player.running:
+                    active_kick.add(slug)
+                    tree.insert('','end',iid='kickplay:'+slug,values=(
+                        'Kick',player.stream.get('author',''),
+                        player.stream.get('title',''),tr('再生中')))
+            for stream in self.kick_followed:
+                if stream.get('is_live') and stream['slug'] not in active_kick:
+                    tree.insert('','end',iid='kick:'+stream['slug'],values=(
+                        'Kick',stream.get('author',''),stream.get('title',''),
+                        tr('配信中')))
+        except tk.TclError:
+            pass
+
+    def _all_double_click(self,event):
+        selection=self.all_tree.selection()
+        if not selection:return
+        iid=selection[0]
+        if iid.startswith('kick:'):
+            self.kick_play_slug(iid[5:])
+        elif iid.startswith('kickplay:'):
+            slug=iid[9:]
+            self.platform_book.select(2)
+            if self.kick_panel and self.kick_panel.tree.exists(slug):
+                self.kick_panel.tree.selection_set(slug)
+        elif iid.startswith('nico:'):
+            ident=iid[5:]
+            self.platform_book.select(1)
+            if self.tree.exists(ident):self.tree.selection_set(ident)
+
+    def _all_context(self,event):
+        row=self.all_tree.identify_row(event.y)
+        if not row:return
+        self.all_tree.selection_set(row);self.all_tree.focus(row)
+        menu=tk.Menu(self.all_tree,tearoff=False)
+        if row.startswith('kick:'):
+            slug=row[5:]
+            menu.add_command(label=tr('▶ 再生'),command=lambda s=slug:self.kick_play_slug(s))
+            menu.add_command(label=tr('既定のブラウザで表示する'),command=lambda s=slug:webbrowser.open('https://kick.com/'+s))
+        elif row.startswith('kickplay:'):
+            slug=row[9:]
+            menu.add_command(label=tr('既定のブラウザで表示する'),command=lambda s=slug:webbrowser.open('https://kick.com/'+s))
+            menu.add_separator()
+            menu.add_command(label=tr('停止'),command=lambda s=slug:self.kick_stop(s))
+        elif row.startswith('nico:'):
+            ident=row[5:];job=self.jobs.get(ident)
+            url=web_url_for_item(job.get('program',{})) if job else ''
+            if not url and job:url=web_url_for_item({'url':job.get('url','')})
+            if url:
+                menu.add_command(label=tr('既定のブラウザで表示する'),command=lambda u=url:webbrowser.open(u))
+                menu.add_separator()
+            if job:
+                menu.add_command(label=tr('選択した番組を停止'),command=lambda j=job:self.stop_job(j))
+        try:menu.tk_popup(event.x_root,event.y_root)
+        finally:menu.grab_release()
+
+    def kick_mpc_path(self):
+        path=self.settings.get('kick_mpc_be_path') or find_mpc_be()
+        return path if path and Path(path).is_file() else ''
+
+    def kick_play(self,stream):
+        # Always re-read the channel: list entries lack the chatroom id that
+        # comments need, and the playback URL is resolved to the best variant.
+        if stream:self.kick_play_slug(stream.get('slug',''))
+
+    def kick_play_slug(self,slug):
+        slug=parse_slug(slug)
+        if not slug:
+            self.status.set(tr('Kickの配信者名またはURLを確認してください。'));return
+        self.kick_running()
+        existing=self.kick_players.get(slug)
+        if slug in self._kick_connecting or (existing and existing.running):
+            self.status.set(tr('このKick配信は再生中です。'));return
+        if not self.kick_mpc_path():
+            messagebox.showinfo(tr('MPC-BEが必要です'),
+                tr('Kickの再生にはMPC-BEが必要です。MPC-BEをインストールし、設定→Kick専用設定の「Kick用 MPC-BE 実行ファイル」で場所を指定してください。'),
+                parent=self.root)
+            self.status.set(tr('MPC-BEが見つかりません。設定から場所を指定してください。'))
+            return
+        self._kick_connecting.add(slug)
+        self.status.set(tr('Kickの配信に接続しています…'))
+        has_running_kick=any(p.running for p in list(self.kick_players.values()))
+        svp_mode=self.settings.get('kick_svp_mode','keep')
+        auto_svp=bool(self.settings.get('kick_svp_auto_start',True))
+        svp_mgr=self.settings.get('kick_svp_manager_path','')
+        need_svp=auto_svp and (svp_mode=='all' or (svp_mode=='first' and not has_running_kick))
+        def work():
+            client=KickClient(self.kick_session_store.load())
+            try:
+                stream=client.channel(slug)
+                if not stream['is_live'] or not stream['playback_url']:
+                    raise KickError('このKick配信はオフラインか、ログイン必須のため再生できません。')
+                if stream.get('subscriber_only'):
+                    raise KickError('サブ限定配信は対象外です。')
+                stream=dict(stream,playback_url=best_variant_url(stream['playback_url'],client.http))
+                if need_svp:
+                    try:
+                        if start_svp_manager(svp_mgr):
+                            self.stop_event.wait(1.5)
+                    except KickError:
+                        pass
+                self.events.put(('kick_play_ready',(slug,stream,'')))
+            except Exception as exc:
+                self.events.put(('kick_play_ready',(slug,None,str(exc))))
+            finally:
+                client.close()
+        threading.Thread(target=work,daemon=True,name='kick-play').start()
+
+    def kick_start_player(self,stream):
+        # Clean up finished players first so first-stream SVP tracking is exact.
+        self.kick_running()
+        slug=stream['slug']
+        existing=self.kick_players.get(slug)
+        if existing and existing.running:
+            self.status.set(tr('このKick配信は再生中です。'));return
+        is_first=len(self.kick_players)==0
+        if self.settings.get('kick_svp_auto_start',True):
+            svp_mode=self.settings.get('kick_svp_mode','keep')
+            if svp_mode=='all' or (svp_mode=='first' and is_first):
+                try:start_svp_manager(self.settings.get('kick_svp_manager_path',''))
+                except KickError:pass
+        player=KickPlayer(stream,self.kick_mpc_path(),
+                          self.store.directory/'kick-comments',
+                          settings=self.settings,is_first_stream=is_first)
+        try:
+            player.start()
+        except Exception as exc:
+            self.status.set(tr(str(exc))[:300]);return
+        self.kick_players[slug]=player
+        if self.kick_panel:self.kick_panel.refresh()
+        msg=tr('Kickの再生を開始しました: {0}').format(stream.get('author',slug))
+        if player.warnings:
+            msg+=' — '+tr(player.warnings[0])
+        self.status.set(msg[:300])
+        self.notify_windows(tr('Kickの再生を開始しました'),
+                            f"{stream.get('author','')}\n{stream.get('title','')}",
+                            image_url=stream.get('thumbnail') or stream.get('icon') or None)
+        self.update_sleep();self.refresh_all_list()
+
+    def _kick_restore_svp_after_all_stopped(self):
+        if not self.kick_players and self.settings.get('kick_svp_mode')=='first' and not is_mpc_be_running():
+            configure_mpc_be(self.settings,self.kick_mpc_path(),is_first_stream=True)
+
+    def kick_running(self):
+        """Playing Kick streams as (slug, stream); ended players are cleaned up."""
+        ended=[slug for slug,player in self.kick_players.items() if not player.running]
+        for slug in ended:self.kick_players.pop(slug).stop()
+        if ended:
+            self._kick_restore_svp_after_all_stopped()
+            self.update_sleep();self.refresh_all_list()
+        return [(slug,player.stream) for slug,player in self.kick_players.items()]
+
+    def kick_stop(self,slug):
+        player=self.kick_players.pop(slug,None)
+        if not player:return
+        player.stop()
+        self._kick_restore_svp_after_all_stopped()
+        self.status.set(tr('Kickの再生を停止しました: {0}').format(player.stream.get('author',slug)))
+        self.update_sleep();self.refresh_all_list()
+
+    def kick_login(self):
+        if getattr(self,'kick_login_thread',None) and self.kick_login_thread.is_alive():
+            return
+        self.status.set(tr('専用ブラウザでKickにログインし、完了したらウィンドウを閉じてください。'))
+        def work():
+            from .auth import Cancelled
+            from .browser_login import BrowserLogin, BrowserLoginError
+            try:
+                cookies=BrowserLogin.kick(self.stop_event,browser=self.settings.get('login_browser','auto'),
+                                          browser_path=self.settings.get('login_browser_path','')).run()
+                # Save only a session Kick itself accepts. A network or
+                # Cloudflare failure cannot decide, so that session is kept
+                # and the follow refresh reports the problem.
+                client=KickClient(cookies)
+                try:user=client.current_user()
+                except KickError:user={}
+                finally:client.close()
+                if user is None:
+                    raise KickLoginRequired('Kickのログインを確認できませんでした。専用ブラウザでログインを完了してから閉じてください。')
+                self.kick_session_store.save(cookies)
+                self.events.put(('kick_login_done',user.get('username','')))
+            except (Cancelled,BrowserLoginError,ValueError) as exc:
+                if str(exc):
+                    self.events.put(('kick_followed',(None,str(exc))))
+        self.kick_login_thread=threading.Thread(target=work,daemon=True,name='kick-login')
+        self.kick_login_thread.start()
+
+    def kick_logout(self):
+        try:self.kick_session_store.delete()
+        except OSError:pass
+        if self.kick_watcher:
+            self.kick_watcher.stop();self.kick_watcher=None
+        self.kick_followed=[]
+        render_followed(self);self.refresh_all_list()
+        self.status.set(tr('Kickからログアウトしました。'))
+
+    def open_kick_discovery(self):
+        if self.kick_discovery and self.kick_discovery.alive:
+            self.kick_discovery.show();return
+        self.kick_discovery=KickDiscoveryWindow(self.root,self)
+
+    def kick_refresh_followed(self):
+        cookies=self.kick_session_store.load()
+        if not cookies:
+            self.status.set(tr('Kickのフォロー中を見るには、Kickタブからログインしてください。'))
+            return
+        def work():
+            client=KickClient(cookies)
+            try:
+                self.events.put(('kick_followed',(client.followed(),'')))
+            except KickLoginRequired as exc:
+                # Kick rejected the saved session: drop it so startup does
+                # not keep retrying, and ask for a fresh login.
+                try:self.kick_session_store.delete()
+                except OSError:pass
+                self.events.put(('kick_followed',(None,str(exc))))
+            except Exception as exc:
+                self.events.put(('kick_followed',(None,str(exc))))
+            finally:
+                client.close()
+        threading.Thread(target=work,daemon=True,name='kick-followed').start()
+
+    def kick_toggle_notify(self,slug):
+        disabled=set(self.settings.get('kick_follow_disabled',[]))
+        if slug in disabled:disabled.discard(slug)
+        else:disabled.add(slug)
+        values=dict(self.settings);values['kick_follow_disabled']=sorted(disabled)
+        self.settings=self.store.save_settings(values)
+        self.kick_restart_watcher()
+
+    def kick_toggle_auto_start(self,slug):
+        auto=set(self.settings.get('kick_follow_auto_start',[]))
+        if slug in auto:auto.discard(slug)
+        else:auto.add(slug)
+        values=dict(self.settings);values['kick_follow_auto_start']=sorted(auto)
+        self.settings=self.store.save_settings(values)
+        self.kick_restart_watcher()
+
+    def kick_restart_watcher(self):
+        if self.kick_watcher:
+            self.kick_watcher.stop();self.kick_watcher=None
+        # Auto-start channels are watched even when notifications are
+        # off globally or for that streamer; the two are independent.
+        targets=kick_watch_targets(
+            self.kick_followed,self.settings.get('kick_notify',True),
+            self.settings.get('kick_follow_disabled',[]),
+            self.settings.get('kick_follow_auto_start',[]))
+        if not targets:return
+        self.kick_watcher=KickLiveWatcher(
+            targets,
+            lambda stream:self.events.put(('kick_live',stream)),
+            on_offline=lambda slug:self.events.put(('kick_offline',slug)))
+        self.kick_watcher.start()
+
+    def kick_handle_live_started(self,stream):
+        if self.closed or self.closing:return
+        notify,auto_start=kick_live_actions(
+            stream['slug'],self.settings.get('kick_notify',True),
+            self.settings.get('kick_follow_disabled',[]),
+            self.settings.get('kick_follow_auto_start',[]))
+        notify=notify and self.settings.get('windows_notifications',True)
+        if not notify and not auto_start:return
+        live_key=(f"{stream['slug']}:{stream['live_id']}" if stream.get('live_id')
+                  else f"{stream['slug']}:{int(time.time()//600)}:{stream.get('title','')}")
+        if not self.kick_tracker.claim(live_key):
+            return
+        if auto_start:
+            # Push received: start playback right away. kick_play_slug
+            # re-reads the channel and ignores already-playing streams.
+            self.kick_play_slug(stream['slug'])
+        if not notify:return
+        # Refresh thumbnail/title once off-thread, then hand back to poll()
+        # so Tkinter variables and follow refresh run only on the main thread.
+        cookies=self.kick_session_store.load()
+        def work():
+            client=KickClient(cookies)
+            enriched=dict(stream)
+            try:
+                info=client.channel(stream['slug'])
+                for key in ('title','author','thumbnail','icon'):
+                    if info.get(key):enriched[key]=info[key]
+            except Exception:
+                pass
+            finally:
+                client.close()
+            self.events.put(('kick_live_toast',enriched))
+        threading.Thread(target=work,daemon=True,name='kick-live-toast').start()
+
+    def kick_register_protocol(self):
+        """Register nicoview:// so toast clicks can start Kick playback."""
+        if os.name!='nt':return
+        try:
+            import winreg
+            if getattr(sys,'frozen',False):
+                command=f'"{sys.executable}" "%1"'
+            else:
+                command=subprocess.list2cmdline(
+                    [sys.executable,'-m','nicoview'])+' "%1"'
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER,
+                                  r'Software\Classes\nicoview') as key:
+                winreg.SetValueEx(key,None,0,winreg.REG_SZ,'URL:NicoLive Studio')
+                winreg.SetValueEx(key,'URL Protocol',0,winreg.REG_SZ,'')
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER,
+                                  r'Software\Classes\nicoview\shell\open\command') as key:
+                winreg.SetValueEx(key,None,0,winreg.REG_SZ,command)
+        except OSError:
+            pass
 
     def open_discovery(self):
         from .discovery_ui import DiscoveryWindow
@@ -974,7 +1499,17 @@ class StudioApp:
         else:self.history.insert(0,{'local_path':path,'url':'','title':Path(path).name,'position':0,'watched':watched})
         self.save_state()
 
-    def open_settings(self):SettingsDialog(self.root,self.settings,self.apply_settings)
+    def open_settings(self):
+        if self.settings_dialog and self.settings_dialog.winfo_exists():
+            self.settings_dialog.deiconify();self.settings_dialog.lift();return
+        self.settings_dialog=SettingsDialog(self.root,self.settings,self.apply_settings)
+    def open_kick_settings(self):
+        if self.kick_settings_dialog and self.kick_settings_dialog.winfo_exists():
+            self.kick_settings_dialog.deiconify();self.kick_settings_dialog.lift();return
+        self.kick_settings_dialog=KickSettingsDialog(
+            self.root,self.settings,self.apply_settings,
+            on_login=self.kick_login,on_logout=self.kick_logout,
+            logged_in=lambda:bool(self.kick_session_store.load()))
     def toggle_theme(self):
         values=dict(self.settings);values['theme']='light' if values['theme']=='dark' else 'dark';self.apply_settings(values)
     def toggle_comments(self):
@@ -985,13 +1520,20 @@ class StudioApp:
             command=None if getattr(sys,'frozen',False) else subprocess.list2cmdline([sys.executable,str(app_dir()/'launch.py')])
             set_startup(values['startup'],command)
         volume_changed=values['volume']!=self.settings['volume'];mute_changed=values['muted']!=self.settings['muted']
+        kick_mpc_keys=('kick_mpc_be_path','kick_auto_reload_subtitles','kick_video_renderer',
+                       'kick_svp_mode','kick_svp_filter','kick_svp_manager_path')
+        kick_mpc_changed=any(values[k]!=self.settings[k] for k in kick_mpc_keys)
         self.settings=self.store.save_settings(values);self.comments_enabled.set(values['enabled'])
         for job in self.jobs.values():
             old=job['settings'];new=dict(values);new['svp_enabled']=old['svp_enabled']
             if not mute_changed:new['muted']=old['muted']
             if not volume_changed:new['volume']=old['volume']
             job['settings']=new;job['controller'].configure(new)
-        self.apply_theme();self.update_sleep()
+        for player in list(self.kick_players.values()):
+            player.apply_settings(self.settings)
+        if kick_mpc_changed and not is_mpc_be_running():
+            configure_mpc_be(self.settings,self.kick_mpc_path(),is_first_stream=True)
+        self.apply_theme();self.update_sleep();self.kick_restart_watcher()
         restart=values['language']!=get_language() or values['ui_scale']!=round(zoom_factor(self.root)*100)
         self.status.set(tr('設定を保存しました。言語と画面の拡大率はソフトの再起動後に適用されます。') if restart else tr('設定を保存しました。画質と再生ソフトの変更は次の再生から適用されます。'))
     def apply_theme(self):
@@ -1087,7 +1629,9 @@ class StudioApp:
     def preview(self):self.launch({},preview=True)
     def help(self):messagebox.showinfo(tr('使い方'),tr('番組URLを入力して再生します。\n「自動起動」で再生、「自動録画」で録画を予約できます。ソフトの起動中に実行します。\n録画は映像とコメントを別ファイルで保存し、一緒に再生します。\nコメントFPSは設定画面で数値を指定できます。\n\nプレミアム限定番組は視聴権限のあるアカウントが必要です。\n公式ギフトの演出については同梱の機能確認表をご覧ください。'),parent=self.root)
     def update_sleep(self):
-        active=bool(self.settings['inhibit_sleep'] and any(j['controller'].busy for j in self.jobs.values()))
+        busy_nico=any(j['controller'].busy for j in self.jobs.values())
+        busy_kick=any(p.running for p in self.kick_players.values())
+        active=bool(self.settings['inhibit_sleep'] and (busy_nico or busy_kick))
         if active!=self.sleep.active:
             try:self.sleep.set_active(active)
             except OSError:self.status.set(tr('自動スリープの抑制を設定できませんでした。'))
@@ -1140,6 +1684,10 @@ class StudioApp:
         self.closed=True;self.stop_event.set();self.save_state()
         if self.tray:self.tray.stop()
         if self.webpush:self.webpush.stop()
+        if self.kick_watcher:self.kick_watcher.stop()
+        for player in list(self.kick_players.values()):player.stop()
+        if self.kick_discovery:self.kick_discovery.close();self.kick_discovery=None
+        if self.kick_panel:self.kick_panel.close()
         self.sleep.close()
         for job in self.jobs.values():job['controller'].close()
         if self.account:self.account.close()
@@ -1162,9 +1710,23 @@ def main():
         kernel.SetEvent.argtypes=[ctypes.c_void_p]
         instance_event=kernel.CreateEventW(None,0,0,'Local\\NicoLiveStudio_SingleInstance')
         if instance_event and ctypes.get_last_error()==183:
+            slug=kick_slug_from_argv(sys.argv)
+            if slug:
+                try:
+                    from .preferences import PreferenceStore
+                    store=PreferenceStore();store.directory.mkdir(parents=True,exist_ok=True)
+                    (store.directory/'kick-play-request.txt').write_text(slug,encoding='utf-8')
+                except OSError:pass
             kernel.SetEvent(instance_event)
             kernel.CloseHandle(instance_event)
             return
     root=tk.Tk()
     if instance_event:root._instance_event=instance_event
+    root._kick_play_slug=kick_slug_from_argv(sys.argv)
     StudioApp(root);root.mainloop()
+
+def kick_slug_from_argv(argv):
+    for arg in argv[1:]:
+        if isinstance(arg,str) and arg.startswith('nicoview://kick/'):
+            return parse_slug(arg[len('nicoview://kick/'):].strip('/'))
+    return ''

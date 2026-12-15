@@ -324,12 +324,14 @@ class App:
         self.browser_generation+=1;generation=self.browser_generation
         self.browser_stop=threading.Event();stop=self.browser_stop
         self.browser_busy=True;self.browser_button.configure(state='disabled')
-        self.auth_status.set(tr('開いた専用Edgeでログイン・二段階認証を完了後、Edgeを×で閉じてください。閉じると状態を保存します。'))
+        self.auth_status.set(tr('開いた専用ブラウザでログイン・二段階認証を完了後、ブラウザを×で閉じてください。閉じると状態を保存します。'))
         def work():
-            try:result=('success',BrowserLogin(stop).run())
+            settings=load_settings(self.settings_path)
+            try:result=('success',BrowserLogin(stop,browser=settings['login_browser'],
+                                               browser_path=settings['login_browser_path']).run())
             except Cancelled:result=('cancel',tr('ブラウザログインを中止しました。'))
             except BrowserLoginError as e:result=('error',str(e))
-            except Exception:result=('error',tr('ブラウザログインに失敗しました。Edgeを確認して再試行してください。'))
+            except Exception:result=('error',tr('ブラウザログインに失敗しました。ログイン用ブラウザを確認して再試行してください。'))
             self.browser_results.put((generation,result))
         threading.Thread(target=work,daemon=True).start()
 

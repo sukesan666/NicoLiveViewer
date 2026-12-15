@@ -1,0 +1,811 @@
+"""Niconico-style smooth scrolling comment overlay for MPC-BE on Windows.
+
+Reproduces the layout and timing model of assets/comments.lua (720p logical
+coordinates, collision-free lanes with catch-up speed checks, dynamic speed
+scaling under high chat volume, never cutting off active comments mid-scroll)
+rendered onto a click-through Win32 layered window (UpdateLayeredWindow +
+GDI+ stroked text) that tracks MPC-BE's video viewport.
+"""
+from collections import deque
+import ctypes
+from ctypes import wintypes as W
+import math
+import os
+import threading
+import time
+
+
+class CommentOverlayEngine:
+    """Pure-Python port of comments.lua's layout, lane collision, and timing."""
+
+    def __init__(self, flow=True, duration=7.0, lanes=12, font='Meiryo',
+                 size=44, opacity=100, outline=3, fps=120, delay=0.0):
+        self._lock = threading.Lock()
+        self.comments = []
+        self.arrivals = []
+        self.pending = deque(maxlen=500)
+        self.flow = True
+        self.duration = 7.0
+        self.lanes = 12
+        self.font = 'Meiryo'
+        self.size = 44
+        self.opacity = 100
+        self.outline = 3
+        self.fps = 120
+        self.delay = 0.0
+        self.configure(flow=flow, duration=duration, lanes=lanes, font=font,
+                       size=size, opacity=opacity, outline=outline, fps=fps, delay=delay)
+
+    def configure(self, flow=None, duration=None, lanes=None, font=None,
+                  size=None, opacity=None, outline=None, fps=None, delay=None):
+        with self._lock:
+            if flow is not None:
+                self.flow = bool(flow)
+            if duration is not None:
+                try:
+                    val = float(duration)
+                    if math.isfinite(val):
+                        self.duration = max(2.0, min(20.0, val))
+                except (TypeError, ValueError):
+                    pass
+            if lanes is not None:
+                try:
+                    self.lanes = max(4, min(24, int(float(lanes))))
+                except (TypeError, ValueError):
+                    pass
+            if font is not None:
+                clean = ''.join(ch for ch in str(font).strip()
+                                if ch not in '{},\\\r\n')[:99]
+                if clean:
+                    self.font = clean
+            if size is not None:
+                try:
+                    self.size = max(12, min(120, int(float(size))))
+                except (TypeError, ValueError):
+                    pass
+            if opacity is not None:
+                try:
+                    self.opacity = max(10, min(100, int(float(opacity))))
+                except (TypeError, ValueError):
+                    pass
+            if outline is not None:
+                try:
+                    self.outline = max(0, min(8, int(float(outline))))
+                except (TypeError, ValueError):
+                    pass
+            if fps is not None:
+                try:
+                    self.fps = max(1, min(240, int(float(fps))))
+                except (TypeError, ValueError):
+                    pass
+            if delay is not None:
+                try:
+                    val = float(delay)
+                    if math.isfinite(val):
+                        self.delay = max(0.0, min(30.0, val))
+                except (TypeError, ValueError):
+                    pass
+
+    def clear(self):
+        with self._lock:
+            self.comments.clear()
+            self.arrivals.clear()
+            self.pending.clear()
+
+    def has_active(self, now=None):
+        now = time.monotonic() if now is None else now
+        with self._lock:
+            return bool(self.pending) or any(now - c['at'] < c['duration'] for c in self.comments)
+
+    @staticmethod
+    def _logical_canvas(pixel_w, pixel_h):
+        if pixel_w <= 0 or pixel_h <= 0:
+            return 1920.0, 1080.0
+        return float(pixel_w) * 1080.0 / float(pixel_h), 1080.0
+
+    @staticmethod
+    def _estimate_width(text, font_size):
+        # CJK / wide glyphs ~1.0em, ASCII ~0.58em; slight safety margin prevents overlap.
+        units = 0.0
+        for ch in text:
+            units += 0.62 if ord(ch) < 128 else 1.02
+        return max(font_size, units * font_size)
+
+    def _active_duration_locked(self, now):
+        self.arrivals = [t for t in self.arrivals if t <= now and now - t <= 2.0]
+        pressure = max(len(self.comments), len(self.arrivals) * 2)
+        base = self.duration
+        min_dur = min(base, 3.2)
+        if pressure <= 4:
+            return base
+        scale = min(1.0, (pressure - 4) / 46.0)
+        return base - scale * (base - min_dur)
+
+    def add(self, text, pixel_w=1920, pixel_h=1080, now=None):
+        text = str(text or '').replace('\r', ' ').replace('\n', ' ').strip()[:300]
+        if not text:
+            return False
+        now = time.monotonic() if now is None else now
+        with self._lock:
+            if self.delay > 0.0:
+                self.pending.append((now + self.delay, text))
+                return True
+            return self._insert_locked(text, pixel_w, pixel_h, now)
+
+    def _insert_locked(self, text, pixel_w, pixel_h, now):
+        w, h = self._logical_canvas(pixel_w, pixel_h)
+        self.comments = [c for c in self.comments if now - c['at'] < c['duration']]
+        if len(self.arrivals) < 200:
+            self.arrivals.append(now)
+        cur_duration = self._active_duration_locked(now)
+        # Speed up active comments smoothly without jumping or cutting them off.
+        for c in self.comments:
+            if c['flow'] and c['duration'] > cur_duration:
+                progress = max(0.0, (now - c['at']) / c['duration'])
+                c['duration'] = cur_duration
+                c['at'] = now - progress * cur_duration
+        if len(self.comments) >= 100:
+            return False
+
+        # 1080p logical canvas: kick_comment_size maps 1:1 to pixels at 1080p.
+        font_size = float(self.size)
+        width = self._estimate_width(text, font_size)
+        natural_row_h = max(font_size + 14.0, 48.0)
+        max_row_h = max(32.0, (h - 36.0) / max(1, self.lanes))
+        row_h = min(natural_row_h, max_row_h)
+
+        if self.flow:
+            chosen = None
+            for lane in range(self.lanes):
+                y = 18.0 + lane * row_h
+                if y + font_size > h - 10.0:
+                    break
+                free = True
+                for c in self.comments:
+                    if not c['flow']:
+                        continue
+                    if abs(c['y'] - y) < max(c['size'], font_size) + 9.0:
+                        c_dur = c['duration']
+                        x = w - ((now - c['at']) / c_dur) * (w + c['width'])
+                        if x + c['width'] + 36.0 > w:
+                            free = False
+                            break
+                        new_speed = (w + width) / cur_duration
+                        old_speed = (w + c['width']) / c_dur
+                        if (new_speed > old_speed
+                                and (w - x - c['width']) / (new_speed - old_speed)
+                                < (x + c['width']) / old_speed):
+                            free = False
+                            break
+                if free:
+                    chosen = y
+                    break
+            if chosen is None:
+                best_lane = 0
+                best_score = float('inf')
+                for lane in range(self.lanes):
+                    y = 18.0 + lane * row_h
+                    if y + font_size > h - 10.0:
+                        break
+                    score = sum(1 for c in self.comments
+                                if c['flow'] and abs(c['y'] - y) < row_h * 0.6)
+                    if score < best_score:
+                        best_score = score
+                        best_lane = lane
+                chosen = 18.0 + best_lane * row_h
+            self.comments.append({
+                'text': text, 'at': now, 'duration': cur_duration,
+                'y': chosen, 'size': font_size, 'font': self.font,
+                'width': width, 'flow': True,
+                'opacity': self.opacity, 'outline': self.outline,
+            })
+        else:
+            used = {round(c['y']) for c in self.comments if not c['flow']}
+            chosen = h - 28.0 - font_size
+            for slot in range(min(self.lanes, 8)):
+                cand = h - 28.0 - font_size - slot * row_h
+                if cand < 18.0:
+                    break
+                if round(cand) not in used:
+                    chosen = cand
+                    break
+            self.comments.append({
+                'text': text, 'at': now, 'duration': self.duration,
+                'y': chosen, 'size': font_size, 'font': self.font,
+                'width': width, 'flow': False,
+                'opacity': self.opacity, 'outline': self.outline,
+            })
+        return True
+
+    def frame(self, pixel_w, pixel_h, now=None):
+        """Return list of draw commands in pixel coordinates for the current frame."""
+        now = time.monotonic() if now is None else now
+        if pixel_w <= 0 or pixel_h <= 0:
+            return []
+        w, h = self._logical_canvas(pixel_w, pixel_h)
+        scale = float(pixel_h) / 1080.0
+        result = []
+        with self._lock:
+            # Delay can change between arrivals, so pending is not
+            # necessarily sorted by ready time; scan all of it.
+            waiting = deque()
+            while self.pending:
+                ready_at, text = self.pending.popleft()
+                if ready_at <= now:
+                    if now - ready_at < 10.0:
+                        self._insert_locked(text, pixel_w, pixel_h, now)
+                else:
+                    waiting.append((ready_at, text))
+            self.pending = waiting
+            keep = []
+            for c in self.comments:
+                elapsed = now - c['at']
+                if elapsed < c['duration']:
+                    keep.append(c)
+                    if c['flow']:
+                        x_logical = w - (elapsed / c['duration']) * (w + c['width'])
+                        center = False
+                    else:
+                        x_logical = max(18.0, (w - c['width']) / 2.0)
+                        center = True
+                    result.append({
+                        'text': c['text'],
+                        'x': x_logical * scale,
+                        'y': c['y'] * scale,
+                        'size': max(10.0, c['size'] * scale),
+                        'font': c['font'],
+                        'opacity': c['opacity'],
+                        'outline': max(0.0, c['outline'] * scale),
+                        'center': center,
+                    })
+            self.comments = keep
+        return result
+
+
+# --- Win32 GDI+ layered click-through overlay ------------------------
+
+if os.name == 'nt':
+    _user32 = ctypes.WinDLL('user32', use_last_error=True)
+    _gdi32 = ctypes.WinDLL('gdi32', use_last_error=True)
+    _kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+
+    _LRESULT = ctypes.c_ssize_t
+    _WNDPROC = ctypes.WINFUNCTYPE(_LRESULT, W.HWND, W.UINT, W.WPARAM, W.LPARAM)
+    _WNDENUMPROC = ctypes.WINFUNCTYPE(W.BOOL, W.HWND, W.LPARAM)
+
+    _WS_POPUP = 0x80000000
+    _WS_EX_LAYERED = 0x00080000
+    _WS_EX_TRANSPARENT = 0x00000020
+    _WS_EX_NOACTIVATE = 0x08000000
+    _WS_EX_TOOLWINDOW = 0x00000080
+    _WS_EX_TOPMOST = 0x00000008
+
+    _SW_HIDE = 0
+    _SW_SHOWNOACTIVATE = 4
+    _SWP_NOACTIVATE = 0x0010
+    _SWP_SHOWWINDOW = 0x0040
+    _SWP_NOSIZE = 0x0001
+    _SWP_NOMOVE = 0x0002
+    _SWP_NOZORDER = 0x0004
+    _GWL_EXSTYLE = -20
+    _GW_HWNDPREV = 3
+    _HWND_TOP = W.HWND(0)
+    _HWND_TOPMOST = W.HWND(-1)
+    _HWND_NOTOPMOST = W.HWND(-2)
+    _ULW_ALPHA = 0x00000002
+    _AC_SRC_OVER = 0x00
+    _AC_SRC_ALPHA = 0x01
+    _DIB_RGB_COLORS = 0
+    _PM_REMOVE = 0x0001
+
+    class _WNDCLASSEXW(ctypes.Structure):
+        _fields_ = [
+            ('cbSize', W.UINT), ('style', W.UINT), ('lpfnWndProc', _WNDPROC),
+            ('cbClsExtra', ctypes.c_int), ('cbWndExtra', ctypes.c_int),
+            ('hInstance', W.HINSTANCE), ('hIcon', W.HICON),
+            ('hCursor', W.HANDLE), ('hbrBackground', W.HBRUSH),
+            ('lpszMenuName', W.LPCWSTR), ('lpszClassName', W.LPCWSTR),
+            ('hIconSm', W.HICON),
+        ]
+
+    class _BITMAPINFOHEADER(ctypes.Structure):
+        _fields_ = [
+            ('biSize', W.DWORD), ('biWidth', W.LONG), ('biHeight', W.LONG),
+            ('biPlanes', W.WORD), ('biBitCount', W.WORD),
+            ('biCompression', W.DWORD), ('biSizeImage', W.DWORD),
+            ('biXPelsPerMeter', W.LONG), ('biYPelsPerMeter', W.LONG),
+            ('biClrUsed', W.DWORD), ('biClrImportant', W.DWORD),
+        ]
+
+    class _BITMAPINFO(ctypes.Structure):
+        _fields_ = [('bmiHeader', _BITMAPINFOHEADER), ('bmiColors', W.DWORD * 3)]
+
+    class _BLENDFUNCTION(ctypes.Structure):
+        _fields_ = [('BlendOp', ctypes.c_ubyte), ('BlendFlags', ctypes.c_ubyte),
+                    ('SourceConstantAlpha', ctypes.c_ubyte), ('AlphaFormat', ctypes.c_ubyte)]
+
+    class _POINT(ctypes.Structure):
+        _fields_ = [('x', W.LONG), ('y', W.LONG)]
+
+    class _SIZE(ctypes.Structure):
+        _fields_ = [('cx', W.LONG), ('cy', W.LONG)]
+
+    class _RectF(ctypes.Structure):
+        _fields_ = [('X', ctypes.c_float), ('Y', ctypes.c_float),
+                    ('Width', ctypes.c_float), ('Height', ctypes.c_float)]
+
+    class _GdiplusStartupInput(ctypes.Structure):
+        _fields_ = [('GdiplusVersion', W.UINT), ('DebugEventCallback', ctypes.c_void_p),
+                    ('SuppressBackgroundThread', W.BOOL), ('SuppressExternalCodecs', W.BOOL)]
+
+    _user32.DefWindowProcW.argtypes = [W.HWND, W.UINT, W.WPARAM, W.LPARAM]
+    _user32.DefWindowProcW.restype = _LRESULT
+    _user32.RegisterClassExW.argtypes = [ctypes.POINTER(_WNDCLASSEXW)]
+    _user32.RegisterClassExW.restype = W.ATOM
+    _user32.CreateWindowExW.argtypes = [
+        W.DWORD, W.LPCWSTR, W.LPCWSTR, W.DWORD,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        W.HWND, W.HMENU, W.HINSTANCE, W.LPVOID,
+    ]
+    _user32.CreateWindowExW.restype = W.HWND
+    _user32.DestroyWindow.argtypes = [W.HWND]
+    _user32.ShowWindow.argtypes = [W.HWND, ctypes.c_int]
+    _user32.SetWindowPos.argtypes = [W.HWND, W.HWND, ctypes.c_int, ctypes.c_int,
+                                     ctypes.c_int, ctypes.c_int, W.UINT]
+    _user32.GetWindowLongPtrW.argtypes = [W.HWND, ctypes.c_int]
+    _user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+    _user32.GetWindow.argtypes = [W.HWND, W.UINT]
+    _user32.GetWindow.restype = W.HWND
+    _user32.IsWindow.argtypes = [W.HWND]
+    _user32.IsWindowVisible.argtypes = [W.HWND]
+    _user32.IsIconic.argtypes = [W.HWND]
+    _user32.GetWindowRect.argtypes = [W.HWND, ctypes.POINTER(W.RECT)]
+    _user32.GetClientRect.argtypes = [W.HWND, ctypes.POINTER(W.RECT)]
+    _user32.ClientToScreen.argtypes = [W.HWND, ctypes.POINTER(_POINT)]
+    _user32.GetDC.argtypes = [W.HWND]
+    _user32.GetDC.restype = W.HDC
+    _user32.ReleaseDC.argtypes = [W.HWND, W.HDC]
+    _user32.UpdateLayeredWindow.argtypes = [
+        W.HWND, W.HDC, ctypes.POINTER(_POINT), ctypes.POINTER(_SIZE),
+        W.HDC, ctypes.POINTER(_POINT), W.COLORREF,
+        ctypes.POINTER(_BLENDFUNCTION), W.DWORD,
+    ]
+    _user32.PeekMessageW.argtypes = [ctypes.POINTER(W.MSG), W.HWND, W.UINT, W.UINT, W.UINT]
+    _user32.TranslateMessage.argtypes = [ctypes.POINTER(W.MSG)]
+    _user32.DispatchMessageW.argtypes = [ctypes.POINTER(W.MSG)]
+    _gdi32.CreateCompatibleDC.argtypes = [W.HDC]
+    _gdi32.CreateCompatibleDC.restype = W.HDC
+    _gdi32.DeleteDC.argtypes = [W.HDC]
+    _gdi32.CreateDIBSection.argtypes = [W.HDC, ctypes.POINTER(_BITMAPINFO), W.UINT,
+                                        ctypes.POINTER(ctypes.c_void_p), W.HANDLE, W.DWORD]
+    _gdi32.CreateDIBSection.restype = W.HBITMAP
+    _gdi32.SelectObject.argtypes = [W.HDC, W.HGDIOBJ]
+    _gdi32.SelectObject.restype = W.HGDIOBJ
+    _gdi32.DeleteObject.argtypes = [W.HGDIOBJ]
+    _kernel32.GetModuleHandleW.argtypes = [W.LPCWSTR]
+    _kernel32.GetModuleHandleW.restype = W.HMODULE
+
+    _CLASS_NAME = 'NicoLiveKickCommentOverlay'
+    _CLASS_LOCK = threading.Lock()
+    _CLASS_REGISTERED = False
+    _WNDPROC_REF = None
+
+
+def find_mpc_be_windows(pid):
+    """Return (main_hwnd, video_rect) for a running MPC-BE process, or (None, None)."""
+    if os.name != 'nt' or not pid:
+        return None, None
+    found = []
+
+    def enum_top(hwnd, _lp):
+        proc_id = W.DWORD()
+        _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(proc_id))
+        if proc_id.value != pid or not _user32.IsWindowVisible(hwnd):
+            return True
+        cls = ctypes.create_unicode_buffer(256)
+        _user32.GetClassNameW(hwnd, cls, 256)
+        r = W.RECT()
+        _user32.GetWindowRect(hwnd, ctypes.byref(r))
+        area = max(0, r.right - r.left) * max(0, r.bottom - r.top)
+        if area > 0:
+            found.append((cls.value == 'MPC-BE', area, hwnd))
+        return True
+
+    _user32.EnumWindows(_WNDENUMPROC(enum_top), 0)
+    if not found:
+        return None, None
+    found.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    main_hwnd = found[0][2]
+    return main_hwnd, mpc_be_video_rect(main_hwnd)
+
+
+def mpc_be_video_rect(main_hwnd):
+    """Screen rectangle (left, top, width, height) of MPC-BE's video viewport."""
+    if os.name != 'nt' or not main_hwnd or not _user32.IsWindow(main_hwnd):
+        return None
+    if not _user32.IsWindowVisible(main_hwnd) or _user32.IsIconic(main_hwnd):
+        return None
+    candidates = []
+
+    def enum_child(hwnd, _lp):
+        if not _user32.IsWindowVisible(hwnd):
+            return True
+        cls = ctypes.create_unicode_buffer(256)
+        txt = ctypes.create_unicode_buffer(64)
+        _user32.GetClassNameW(hwnd, cls, 256)
+        _user32.GetWindowTextW(hwnd, txt, 64)
+        cname = cls.value
+        if cname in ('VRWindow', 'madVR') or (cname.startswith('Afx:') and not txt.value):
+            r = W.RECT()
+            _user32.GetWindowRect(hwnd, ctypes.byref(r))
+            w = r.right - r.left
+            h = r.bottom - r.top
+            if w >= 64 and h >= 64:
+                priority = 2 if cname in ('VRWindow', 'madVR') else 1
+                candidates.append((priority, w * h, (r.left, r.top, w, h)))
+        return True
+
+    _user32.EnumChildWindows(main_hwnd, _WNDENUMPROC(enum_child), 0)
+    if candidates:
+        candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return candidates[0][2]
+
+    cr = W.RECT()
+    if not _user32.GetClientRect(main_hwnd, ctypes.byref(cr)):
+        return None
+    w = cr.right - cr.left
+    h = cr.bottom - cr.top
+    if w < 64 or h < 64:
+        return None
+    pt = _POINT(0, 0)
+    _user32.ClientToScreen(main_hwnd, ctypes.byref(pt))
+    return (pt.x, pt.y, w, h)
+
+
+class _GdipCanvas:
+    """Reusable GDI+ premultiplied ARGB surface for UpdateLayeredWindow."""
+
+    _PIXEL_FORMAT_32BPP_PARGB = 0x000E200B
+
+    def __init__(self):
+        self.gdip = ctypes.WinDLL('gdiplus')
+        self._bind()
+        self.token = ctypes.c_void_p()
+        si = _GdiplusStartupInput(1, None, 0, 0)
+        if self.gdip.GdiplusStartup(ctypes.byref(self.token), ctypes.byref(si), None) != 0:
+            raise OSError('GdiplusStartup failed')
+        self.screen_dc = _user32.GetDC(None)
+        self.mem_dc = _gdi32.CreateCompatibleDC(self.screen_dc)
+        self.bitmap = None
+        self.old_bitmap = None
+        self.gp_bitmap = ctypes.c_void_p()
+        self.bits = ctypes.c_void_p()
+        self.width = 0
+        self.height = 0
+        self.families = {}
+        self.fmt = ctypes.c_void_p()
+        self.center_fmt = ctypes.c_void_p()
+        # 0x1000 = NoWrap, 0x0800 = MeasureTrailingSpaces
+        self.gdip.GdipCreateStringFormat(0x1800, 0, ctypes.byref(self.fmt))
+        self.gdip.GdipCreateStringFormat(0x1800, 0, ctypes.byref(self.center_fmt))
+        if self.center_fmt.value:
+            self.gdip.GdipSetStringFormatAlign(self.center_fmt, 1)  # Center
+
+    def _bind(self):
+        g = self.gdip
+        vp = ctypes.c_void_p
+        pvp = ctypes.POINTER(vp)
+        g.GdiplusStartup.argtypes = [pvp, ctypes.POINTER(_GdiplusStartupInput), vp]
+        g.GdiplusShutdown.argtypes = [vp]
+        g.GdipCreateBitmapFromScan0.argtypes = [
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, vp, pvp]
+        g.GdipDisposeImage.argtypes = [vp]
+        g.GdipGetImageGraphicsContext.argtypes = [vp, pvp]
+        g.GdipDeleteGraphics.argtypes = [vp]
+        g.GdipSetPageUnit.argtypes = [vp, ctypes.c_int]
+        g.GdipSetSmoothingMode.argtypes = [vp, ctypes.c_int]
+        g.GdipSetTextRenderingHint.argtypes = [vp, ctypes.c_int]
+        g.GdipCreateFontFamilyFromName.argtypes = [W.LPCWSTR, vp, pvp]
+        g.GdipGetGenericFontFamilySansSerif.argtypes = [pvp]
+        g.GdipDeleteFontFamily.argtypes = [vp]
+        g.GdipCreateStringFormat.argtypes = [ctypes.c_int, W.WORD, pvp]
+        g.GdipSetStringFormatAlign.argtypes = [vp, ctypes.c_int]
+        g.GdipDeleteStringFormat.argtypes = [vp]
+        g.GdipCreatePath.argtypes = [ctypes.c_int, pvp]
+        g.GdipDeletePath.argtypes = [vp]
+        g.GdipAddPathString.argtypes = [vp, W.LPCWSTR, ctypes.c_int, vp, ctypes.c_int,
+                                        ctypes.c_float, ctypes.POINTER(_RectF), vp]
+        g.GdipCreatePen1.argtypes = [W.DWORD, ctypes.c_float, ctypes.c_int, pvp]
+        g.GdipSetPenLineJoin.argtypes = [vp, ctypes.c_int]
+        g.GdipDeletePen.argtypes = [vp]
+        g.GdipCreateSolidFill.argtypes = [W.DWORD, pvp]
+        g.GdipDeleteBrush.argtypes = [vp]
+        g.GdipDrawPath.argtypes = [vp, vp, vp]
+        g.GdipFillPath.argtypes = [vp, vp, vp]
+
+    def _ensure_size(self, width, height):
+        if width == self.width and height == self.height and self.bitmap:
+            return
+        if self.gp_bitmap.value:
+            self.gdip.GdipDisposeImage(self.gp_bitmap)
+            self.gp_bitmap = ctypes.c_void_p()
+        if self.bitmap:
+            _gdi32.SelectObject(self.mem_dc, self.old_bitmap)
+            _gdi32.DeleteObject(self.bitmap)
+            self.bitmap = None
+        bmi = _BITMAPINFO()
+        bmi.bmiHeader.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+        bmi.bmiHeader.biWidth = width
+        bmi.bmiHeader.biHeight = -height  # top-down DIB
+        bmi.bmiHeader.biPlanes = 1
+        bmi.bmiHeader.biBitCount = 32
+        self.bits = ctypes.c_void_p()
+        self.bitmap = _gdi32.CreateDIBSection(
+            self.mem_dc, ctypes.byref(bmi), _DIB_RGB_COLORS,
+            ctypes.byref(self.bits), None, 0)
+        self.old_bitmap = _gdi32.SelectObject(self.mem_dc, self.bitmap)
+        if self.bits.value:
+            self.gdip.GdipCreateBitmapFromScan0(
+                width, height, width * 4, self._PIXEL_FORMAT_32BPP_PARGB,
+                self.bits, ctypes.byref(self.gp_bitmap))
+        self.width = width
+        self.height = height
+
+    def _font_family(self, name):
+        fam = self.families.get(name)
+        if fam:
+            return fam
+        fam = ctypes.c_void_p()
+        if self.gdip.GdipCreateFontFamilyFromName(name, None, ctypes.byref(fam)) != 0 or not fam.value:
+            self.gdip.GdipGetGenericFontFamilySansSerif(ctypes.byref(fam))
+        self.families[name] = fam
+        return fam
+
+    def render(self, hwnd, x, y, width, height, items, opacity=100):
+        self._ensure_size(width, height)
+        if not self.bits.value or not self.gp_bitmap.value:
+            return
+        ctypes.memset(self.bits.value, 0, width * height * 4)
+        if items:
+            graphics = ctypes.c_void_p()
+            if self.gdip.GdipGetImageGraphicsContext(self.gp_bitmap, ctypes.byref(graphics)) == 0:
+                try:
+                    self.gdip.GdipSetPageUnit(graphics, 2)           # UnitPixel (DPI-independent)
+                    self.gdip.GdipSetSmoothingMode(graphics, 4)      # AntiAlias
+                    self.gdip.GdipSetTextRenderingHint(graphics, 4)  # AntiAlias
+                    # Draw at full 0xFF alpha onto the PARGB buffer so white fill
+                    # cleanly replaces the inner half of the black outline; overall
+                    # translucency is applied uniformly via SourceConstantAlpha below.
+                    fill_argb = 0xFFFFFFFF
+                    out_argb = 0xFF000000
+                    for item in items:
+                        fam = self._font_family(item['font'])
+                        path = ctypes.c_void_p()
+                        if self.gdip.GdipCreatePath(0, ctypes.byref(path)) != 0:
+                            continue
+                        try:
+                            if item.get('center') and self.center_fmt.value:
+                                rect = _RectF(0.0, float(item['y']), float(width), 0.0)
+                                fmt = self.center_fmt
+                            else:
+                                rect = _RectF(float(item['x']), float(item['y']), 0.0, 0.0)
+                                fmt = self.fmt
+                            text = item['text']
+                            self.gdip.GdipAddPathString(
+                                path, text, len(text), fam, 1,  # 1 = Bold
+                                float(item['size']), ctypes.byref(rect), fmt)
+                            outline_w = float(item['outline']) * 2.0
+                            if outline_w >= 0.5:
+                                pen = ctypes.c_void_p()
+                                if self.gdip.GdipCreatePen1(out_argb, outline_w, 2, ctypes.byref(pen)) == 0:
+                                    try:
+                                        self.gdip.GdipSetPenLineJoin(pen, 2)  # Round
+                                        self.gdip.GdipDrawPath(graphics, pen, path)
+                                    finally:
+                                        self.gdip.GdipDeletePen(pen)
+                            brush = ctypes.c_void_p()
+                            if self.gdip.GdipCreateSolidFill(fill_argb, ctypes.byref(brush)) == 0:
+                                try:
+                                    self.gdip.GdipFillPath(graphics, brush, path)
+                                finally:
+                                    self.gdip.GdipDeleteBrush(brush)
+                        finally:
+                            self.gdip.GdipDeletePath(path)
+                finally:
+                    self.gdip.GdipDeleteGraphics(graphics)
+        sca = max(1, min(255, round(int(opacity) * 255 / 100)))
+        pt_dst = _POINT(int(x), int(y))
+        sz = _SIZE(int(width), int(height))
+        pt_src = _POINT(0, 0)
+        blend = _BLENDFUNCTION(_AC_SRC_OVER, 0, sca, _AC_SRC_ALPHA)
+        _user32.UpdateLayeredWindow(
+            hwnd, self.screen_dc, ctypes.byref(pt_dst), ctypes.byref(sz),
+            self.mem_dc, ctypes.byref(pt_src), 0, ctypes.byref(blend), _ULW_ALPHA)
+
+    def close(self):
+        for fam in self.families.values():
+            if fam.value:
+                self.gdip.GdipDeleteFontFamily(fam)
+        self.families.clear()
+        for fmt_attr in ('fmt', 'center_fmt'):
+            handle = getattr(self, fmt_attr, None)
+            if handle and handle.value:
+                self.gdip.GdipDeleteStringFormat(handle)
+                setattr(self, fmt_attr, ctypes.c_void_p())
+        if self.gp_bitmap.value:
+            self.gdip.GdipDisposeImage(self.gp_bitmap)
+            self.gp_bitmap = ctypes.c_void_p()
+        if self.bitmap:
+            _gdi32.SelectObject(self.mem_dc, self.old_bitmap)
+            _gdi32.DeleteObject(self.bitmap)
+            self.bitmap = None
+        if self.mem_dc:
+            _gdi32.DeleteDC(self.mem_dc)
+            self.mem_dc = None
+        if self.screen_dc:
+            _user32.ReleaseDC(None, self.screen_dc)
+            self.screen_dc = None
+        if self.token.value:
+            self.gdip.GdiplusShutdown(self.token)
+            self.token = ctypes.c_void_p()
+
+
+def _ensure_window_class():
+    global _CLASS_REGISTERED, _WNDPROC_REF
+    with _CLASS_LOCK:
+        if _CLASS_REGISTERED:
+            return
+        _WNDPROC_REF = _WNDPROC(lambda hwnd, msg, wp, lp: _user32.DefWindowProcW(hwnd, msg, wp, lp))
+        wc = _WNDCLASSEXW()
+        wc.cbSize = ctypes.sizeof(_WNDCLASSEXW)
+        wc.lpfnWndProc = _WNDPROC_REF
+        wc.hInstance = _kernel32.GetModuleHandleW(None)
+        wc.lpszClassName = _CLASS_NAME
+        _user32.RegisterClassExW(ctypes.byref(wc))
+        _CLASS_REGISTERED = True
+
+
+class Win32CommentOverlay:
+    """Click-through transparent comment overlay window tracking one MPC-BE process."""
+
+    def __init__(self, pid, settings=None, is_alive=None):
+        self.pid = int(pid or 0)
+        self.is_alive = is_alive
+        self.engine = CommentOverlayEngine(**self._engine_kwargs(settings))
+        self._stop = threading.Event()
+        self._rect = (0, 0, 1920, 1080)
+        self._thread = None
+
+    @staticmethod
+    def _engine_kwargs(settings):
+        if not isinstance(settings, dict):
+            return {}
+        return {
+            'flow': settings.get('kick_comment_mode', 'flow') != 'bottom',
+            'duration': settings.get('kick_comment_duration', 7.0),
+            'lanes': settings.get('kick_comment_lanes', 12),
+            'font': settings.get('kick_comment_font', 'Meiryo'),
+            'size': settings.get('kick_comment_size', 44),
+            'opacity': settings.get('kick_comment_opacity', 100),
+            'outline': settings.get('kick_comment_outline', 3),
+            'fps': settings.get('kick_comment_fps', 120),
+            'delay': settings.get('kick_comment_delay', 0.0),
+        }
+
+    def configure(self, settings):
+        self.engine.configure(**self._engine_kwargs(settings))
+
+    def add(self, text):
+        _, _, w, h = self._rect
+        self.engine.add(text, pixel_w=w, pixel_h=h)
+
+    def clear(self):
+        self.engine.clear()
+
+    def start(self):
+        if os.name != 'nt' or not self.pid:
+            return self
+        if self._thread and self._thread.is_alive():
+            return self
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, daemon=True, name='kick-overlay')
+        self._thread.start()
+        return self
+
+    def stop(self):
+        self._stop.set()
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=1.5)
+        self._thread = None
+
+    def _sync_zorder(self, overlay_hwnd, mpc_hwnd, rect, rect_changed=True, force_show=False):
+        x, y, w, h = rect
+        ex_style = _user32.GetWindowLongPtrW(mpc_hwnd, _GWL_EXSTYLE)
+        prev = _user32.GetWindow(mpc_hwnd, _GW_HWNDPREV)
+        if ex_style & _WS_EX_TOPMOST:
+            ov_ex = _user32.GetWindowLongPtrW(overlay_hwnd, _GWL_EXSTYLE)
+            if (ov_ex & _WS_EX_TOPMOST) and prev == overlay_hwnd and not rect_changed and not force_show:
+                return
+            _user32.SetWindowPos(overlay_hwnd, _HWND_TOPMOST, x, y, w, h,
+                                 _SWP_NOACTIVATE | _SWP_SHOWWINDOW)
+            return
+        ov_ex = _user32.GetWindowLongPtrW(overlay_hwnd, _GWL_EXSTYLE)
+        if ov_ex & _WS_EX_TOPMOST:
+            _user32.SetWindowPos(overlay_hwnd, _HWND_NOTOPMOST, 0, 0, 0, 0,
+                                 _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE)
+            prev = _user32.GetWindow(mpc_hwnd, _GW_HWNDPREV)
+        if prev == overlay_hwnd:
+            if rect_changed or force_show:
+                _user32.SetWindowPos(overlay_hwnd, None, x, y, w, h,
+                                     _SWP_NOZORDER | _SWP_NOACTIVATE | _SWP_SHOWWINDOW)
+            return
+        insert_after = prev if prev else _HWND_TOP
+        _user32.SetWindowPos(overlay_hwnd, insert_after, x, y, w, h,
+                             _SWP_NOACTIVATE | _SWP_SHOWWINDOW)
+
+    def _run(self):
+        _ensure_window_class()
+        ex = _WS_EX_LAYERED | _WS_EX_TRANSPARENT | _WS_EX_NOACTIVATE | _WS_EX_TOOLWINDOW
+        hwnd = _user32.CreateWindowExW(
+            ex, _CLASS_NAME, '', _WS_POPUP, 0, 0, 1, 1,
+            None, None, _kernel32.GetModuleHandleW(None), None)
+        if not hwnd:
+            return
+        try:
+            canvas = _GdipCanvas()
+        except OSError:
+            _user32.DestroyWindow(hwnd)
+            return
+
+        msg = W.MSG()
+        mpc_hwnd = None
+        visible = False
+        last_rect = None
+        last_probe = 0.0
+        drawn_nonempty = False
+        try:
+            while not self._stop.is_set():
+                if callable(self.is_alive) and not self.is_alive():
+                    break
+                while _user32.PeekMessageW(ctypes.byref(msg), hwnd, 0, 0, _PM_REMOVE):
+                    _user32.TranslateMessage(ctypes.byref(msg))
+                    _user32.DispatchMessageW(ctypes.byref(msg))
+
+                now = time.monotonic()
+                if not mpc_hwnd or not _user32.IsWindow(mpc_hwnd):
+                    if now - last_probe >= 0.2:
+                        last_probe = now
+                        mpc_hwnd, rect = find_mpc_be_windows(self.pid)
+                    else:
+                        rect = None
+                else:
+                    rect = mpc_be_video_rect(mpc_hwnd)
+
+                if not rect:
+                    if visible:
+                        _user32.ShowWindow(hwnd, _SW_HIDE)
+                        visible = False
+                    self._stop.wait(0.05)
+                    continue
+
+                self._rect = rect
+                x, y, w, h = rect
+                rect_changed = rect != last_rect
+                if not visible or rect_changed or now - last_probe >= 0.15:
+                    last_probe = now
+                    self._sync_zorder(hwnd, mpc_hwnd, rect,
+                                      rect_changed=rect_changed, force_show=not visible)
+                    visible = True
+                    last_rect = rect
+
+                items = self.engine.frame(w, h, now=now)
+                if items or drawn_nonempty:
+                    canvas.render(hwnd, x, y, w, h, items, opacity=self.engine.opacity)
+                    drawn_nonempty = bool(items)
+                    interval = 1.0 / max(1, self.engine.fps)
+                else:
+                    interval = 0.05
+                self._stop.wait(interval)
+        finally:
+            canvas.close()
+            _user32.DestroyWindow(hwnd)

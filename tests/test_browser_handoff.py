@@ -16,7 +16,7 @@ class BrowserHandoffTests(unittest.TestCase):
         def ready(_):
             (browser.profile / 'DevToolsActivePort').write_text('12345\n/devtools/browser/test')
             return False
-        with patch('nicoview.browser_login.find_edge', return_value='edge.exe'), \
+        with patch('nicoview.browser_login.find_browser', return_value='edge.exe'), \
              patch('nicoview.browser_login.subprocess.Popen', return_value=proc), \
              patch('nicoview.browser_login.Job', return_value=job), \
              patch.object(browser.stop, 'wait', side_effect=ready):
@@ -50,7 +50,7 @@ class BrowserHandoffTests(unittest.TestCase):
         browser = BrowserLogin(threading.Event())
         proc = MagicMock()
         proc.poll.return_value = 0
-        with patch('nicoview.browser_login.find_edge', return_value='edge.exe'), \
+        with patch('nicoview.browser_login.find_browser', return_value='edge.exe'), \
              patch('nicoview.browser_login.subprocess.Popen', return_value=proc) as launch, \
              patch('nicoview.browser_login.Job'):
             try:

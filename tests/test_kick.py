@@ -1,0 +1,719 @@
+import json
+import os
+import tempfile
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+from pathlib import Path
+
+from nicoview.desktop import toast_xml
+from nicoview import kick
+from nicoview.kick import (AssSubtitleWriter, KickClient, KickError,
+                           KickLoginRequired, clean_kick_cookies,
+                           filter_streams, has_kick_session, mpc_be_args,
+                           normalize_stream, parse_chat_message, parse_slug)
+from nicoview.settings import clean_settings
+
+
+def channel(**overrides):
+    data = {'id': 123, 'slug': 'someone', 'playback_url': 'https://example.com/live.m3u8',
+            'chatroom': {'id': 456},
+            'user': {'username': 'Someone', 'profile_pic': 'https://files.kick.com/a.png'},
+            'livestream': {'session_title': 'Hello', 'viewer_count': 42,
+                           'language': 'ja', 'is_live': True,
+                           'categories': [{'name': 'Just Chatting'}],
+                           'tags': [{'name': 'female'}],
+                           'thumbnail': {'url': 'https://images.kick.com/t.jpg'}}}
+    data.update(overrides)
+    return data
+
+
+class KickParseTests(unittest.TestCase):
+    def test_slug_from_name_and_url(self):
+        self.assertEqual(parse_slug('Someone'), 'someone')
+        self.assertEqual(parse_slug('https://kick.com/SomeOne'), 'someone')
+        self.assertEqual(parse_slug('https://example.com/someone'), '')
+        self.assertEqual(parse_slug('https://kick.com/a/b'), '')
+        self.assertEqual(parse_slug(''), '')
+
+    def test_normalize_channel_payload(self):
+        data = channel()
+        stream = normalize_stream(data['livestream'], data)
+        self.assertEqual(stream['slug'], 'someone')
+        self.assertEqual(stream['channel_id'], 123)
+        self.assertEqual(stream['chatroom_id'], 456)
+        self.assertEqual(stream['viewers'], 42)
+        self.assertEqual(stream['language'], 'ja')
+        self.assertIn('female', stream['tags'])
+        self.assertEqual(stream['thumbnail'], 'https://images.kick.com/t.jpg')
+        self.assertTrue(stream['playback_url'].endswith('.m3u8'))
+
+    def test_normalize_rejects_bad_urls(self):
+        data = channel(playback_url='http://example.com/x.m3u8')
+        stream = normalize_stream(data['livestream'], data)
+        self.assertEqual(stream['playback_url'], '')
+
+    def test_filter_language_gender_tag(self):
+        stream = normalize_stream(channel()['livestream'], channel())
+        self.assertEqual(filter_streams([stream], language='ja'), [stream])
+        self.assertEqual(filter_streams([stream], language='en'), [])
+        self.assertEqual(filter_streams([stream], gender='female'), [stream])
+        self.assertEqual(filter_streams([stream], gender='male'), [])
+        self.assertEqual(filter_streams([stream], query='some'), [stream])
+        self.assertEqual(filter_streams([stream], tag='chatting'), [stream])
+
+    def test_chat_message_emote(self):
+        comment = parse_chat_message(
+            {'content': 'hi [emote:1:KEKW]', 'sender': {'username': 'a'}})
+        self.assertEqual(comment['text'], 'hi :KEKW:')
+        self.assertIsNone(parse_chat_message({'content': ''}))
+
+
+
+class KickAutoStartTests(unittest.TestCase):
+    STREAMS = [{'slug': 'aa'}, {'slug': 'bb'}, {'slug': 'cc'}]
+
+    def test_watch_targets_notify_and_auto_start_are_independent(self):
+        # bb: notify off but auto-start on -> still watched.
+        # cc: notify on, auto-start off -> watched. aa: both off -> not.
+        targets = kick.kick_watch_targets(self.STREAMS, True, ['aa', 'bb'], ['bb'])
+        self.assertEqual([s['slug'] for s in targets], ['bb', 'cc'])
+        # Global notification off: only auto-start channels are watched.
+        targets = kick.kick_watch_targets(self.STREAMS, False, [], ['cc'])
+        self.assertEqual([s['slug'] for s in targets], ['cc'])
+
+    def test_live_actions_decided_independently(self):
+        self.assertEqual(kick.kick_live_actions('bb', True, ['bb'], ['bb']),
+                         (False, True))
+        self.assertEqual(kick.kick_live_actions('cc', False, [], ['cc']),
+                         (False, True))
+        self.assertEqual(kick.kick_live_actions('aa', True, [], []),
+                         (True, False))
+        self.assertEqual(kick.kick_live_actions('aa', True, ['aa'], []),
+                         (False, False))
+
+class KickSettingsTests(unittest.TestCase):
+    def test_kick_settings_round_trip(self):
+        values = clean_settings({
+            'kick_mpc_be_path': 'C:/MPC-BE/mpc-be64.exe',
+            'kick_notify': False,
+            'kick_follow_disabled': ['Someone', 'bad slug', 'someone'],
+            'kick_follow_auto_start': ['Auto', 'bad slug', 'auto'],
+            'kick_auto_reload_subtitles': False,
+            'kick_video_renderer': 'madvr',
+            'kick_svp_mode': 'first',
+            'kick_svp_filter': 'vapoursynth',
+            'kick_svp_auto_start': False,
+            'kick_svp_manager_path': 'C:/Program Files/SVP 4/SVPManager.exe',
+            'kick_comments_enabled': False,
+            'kick_comment_mode': 'bottom',
+            'kick_comment_font': 'Yu Gothic UI',
+            'kick_comment_size': 64,
+            'kick_comment_duration': 9.5,
+            'kick_comment_lanes': 16,
+            'kick_comment_opacity': 80,
+        })
+        self.assertEqual(values['kick_mpc_be_path'], 'C:/MPC-BE/mpc-be64.exe')
+        self.assertFalse(values['kick_notify'])
+        self.assertEqual(values['kick_follow_disabled'], ['someone'])
+        self.assertEqual(values['kick_follow_auto_start'], ['auto'])
+        self.assertFalse(values['kick_auto_reload_subtitles'])
+        self.assertEqual(values['kick_video_renderer'], 'madvr')
+        self.assertEqual(values['kick_svp_mode'], 'first')
+        self.assertEqual(values['kick_svp_filter'], 'vapoursynth')
+        self.assertFalse(values['kick_svp_auto_start'])
+        self.assertFalse(values['kick_comments_enabled'])
+        self.assertEqual(values['kick_comment_mode'], 'bottom')
+        self.assertEqual(values['kick_comment_font'], 'Yu Gothic UI')
+        self.assertEqual(values['kick_comment_size'], 64)
+        self.assertEqual(values['kick_comment_duration'], 9.5)
+        self.assertEqual(values['kick_comment_lanes'], 16)
+        self.assertEqual(values['kick_comment_opacity'], 80)
+
+    def test_kick_settings_reject_invalid_values_and_clamp_bounds(self):
+        values = clean_settings({
+            'kick_video_renderer': 'unknown',
+            'kick_svp_mode': 'invalid',
+            'kick_svp_filter': 'other',
+            'kick_comment_mode': 'diagonal',
+            'kick_comment_font': 'Bad,Font',
+            'kick_comment_size': 999,
+            'kick_comment_duration': 0.1,
+            'kick_comment_lanes': 99,
+            'kick_comment_opacity': -5,
+        })
+        self.assertEqual(values['kick_video_renderer'], 'madvr')
+        self.assertEqual(values['kick_svp_mode'], 'keep')
+        self.assertEqual(values['kick_svp_filter'], 'avisynth')
+        self.assertEqual(values['kick_comment_mode'], 'flow')
+        self.assertEqual(values['kick_comment_font'], 'Meiryo')
+        self.assertEqual(values['kick_comment_size'], 120)
+        self.assertEqual(values['kick_comment_duration'], 2.0)
+        self.assertEqual(values['kick_comment_lanes'], 24)
+        self.assertEqual(values['kick_comment_opacity'], 10)
+
+
+class KickCookieTests(unittest.TestCase):
+    def test_clean_cookies_whitelist(self):
+        cookies = clean_kick_cookies([
+            {'name': 'session_token', 'value': 'abc', 'domain': '.kick.com',
+             'expires': -1},
+            {'name': 'tracker', 'value': 'x', 'domain': '.kick.com', 'expires': -1},
+            {'name': 'session_token', 'value': 'abc', 'domain': '.example.com',
+             'expires': -1},
+        ])
+        self.assertEqual([c['name'] for c in cookies], ['session_token'])
+        self.assertTrue(has_kick_session(cookies))
+        self.assertFalse(has_kick_session([]))
+
+    def test_anonymous_cookies_are_not_a_login(self):
+        anonymous = [{'name': name, 'value': 'v', 'domain': 'kick.com', 'expires': -1}
+                     for name in ('kick_session', 'XSRF-TOKEN')]
+        self.assertFalse(has_kick_session(anonymous))
+
+
+class FakeResponse:
+    def __init__(self, status, data):
+        self.status_code = status
+        self.data = data
+
+    def json(self):
+        return self.data
+
+
+class FakeHttp:
+    def __init__(self, *responses):
+        self.responses = list(responses)
+        self.calls = []
+
+    def get(self, url, params=None, headers=None, **_):
+        self.calls.append((url + ('?' + '&'.join(f'{k}={v}' for k, v in params.items()) if params else ''), headers))
+        return self.responses.pop(0)
+
+    def close(self):
+        pass
+
+
+LOGGED_IN = [{'name': 'session_token', 'value': '123%7CAbC', 'domain': 'kick.com'},
+             {'name': 'XSRF-TOKEN', 'value': 'x%3Dy', 'domain': 'kick.com'},
+             {'name': 'kick_session', 'value': 's', 'domain': 'kick.com'}]
+
+
+class KickAuthTests(unittest.TestCase):
+    def test_authenticated_requests_use_bearer_session_token(self):
+        http = FakeHttp(FakeResponse(200, [channel()]))
+        KickClient(LOGGED_IN, session=http).followed()
+        url, headers = http.calls[0]
+        self.assertTrue(url.endswith('/api/v2/channels/followed'))
+        self.assertEqual(headers['Authorization'], 'Bearer 123|AbC')
+        self.assertEqual(headers['X-XSRF-TOKEN'], 'x=y')
+        self.assertEqual(headers['Origin'], 'https://kick.com')
+        self.assertIn('session_token=123%7CAbC', headers['Cookie'])
+
+    def test_public_requests_send_no_credentials(self):
+        http = FakeHttp(FakeResponse(200, channel()))
+        KickClient(LOGGED_IN, session=http).channel('someone')
+        headers = http.calls[0][1]
+        self.assertNotIn('Authorization', headers)
+        self.assertNotIn('Cookie', headers)
+
+    def test_401_is_login_required_but_403_is_not(self):
+        with self.assertRaises(KickLoginRequired):
+            KickClient(LOGGED_IN, session=FakeHttp(FakeResponse(401, {}))).followed()
+        with self.assertRaises(KickError) as caught:
+            KickClient(LOGGED_IN, session=FakeHttp(FakeResponse(403, {}))).followed()
+        self.assertNotIsInstance(caught.exception, KickLoginRequired)
+        with self.assertRaises(KickLoginRequired):
+            KickClient([], session=FakeHttp()).followed()
+
+    def test_followed_reads_flat_pages_until_cursor_ends(self):
+        def entry(slug, live, viewers):
+            return {'channel_id': len(slug), 'is_live': live, 'channel_slug': slug,
+                    'user_username': slug.title(), 'viewer_count': viewers,
+                    'session_title': 't-' + slug, 'category_name': 'Just Chatting',
+                    'profile_picture': 'https://files.kick.com/p.png'}
+        http = FakeHttp(
+            FakeResponse(200, {'nextCursor': 2, 'channels': [entry('aa', True, 5), entry('bbb', True, 50)]}),
+            FakeResponse(200, {'nextCursor': 4, 'channels': [entry('cccc', False, 0), entry('aa', True, 5)]}),
+            FakeResponse(200, {'nextCursor': None, 'channels': [entry('ddddd', False, 0)]}))
+        streams = KickClient(LOGGED_IN, session=http).followed()
+        self.assertEqual([s['slug'] for s in streams], ['bbb', 'aa', 'cccc', 'ddddd'])
+        self.assertEqual(len(http.calls), 3)
+        first = streams[0]
+        self.assertEqual((first['author'], first['title'], first['viewers'], first['category'],
+                          first['channel_id'], first['icon']),
+                         ('Bbb', 't-bbb', 50, 'Just Chatting', 3, 'https://files.kick.com/p.png'))
+        self.assertTrue(first['is_live'])
+        self.assertFalse(streams[2]['is_live'])
+
+    def test_followed_stops_on_non_advancing_cursor(self):
+        page = {'nextCursor': 0, 'channels': [{'channel_slug': 'aa', 'is_live': False}]}
+        http = FakeHttp(FakeResponse(200, page), FakeResponse(200, page))
+        self.assertEqual(len(KickClient(LOGGED_IN, session=http).followed()), 1)
+        self.assertEqual(len(http.calls), 1)
+
+    def test_popular_reads_nested_livestreams_sorted_by_viewers(self):
+        def live(slug, viewers):
+            return {'id': 'x', 'title': 'T ' + slug, 'viewer_count': viewers,
+                    'thumbnail': {'src': 'https://images.kick.com/t.jpg'},
+                    'channel': {'id': 7, 'slug': slug, 'username': slug.upper(),
+                                'profile_pic': 'https://files.kick.com/p.png'},
+                    'category': {'name': 'Slots'}, 'language': 'en'}
+        http = FakeHttp(FakeResponse(200, {'data': {'livestreams': [live('aa', 1), live('bb', 9)],
+                                                    'pagination': {}}}))
+        streams = KickClient(session=http).popular()
+        url, _ = http.calls[0]
+        self.assertTrue(url.startswith('https://web.kick.com/api/v1/livestreams'))
+        self.assertEqual([s['slug'] for s in streams], ['bb', 'aa'])
+        self.assertEqual((streams[0]['author'], streams[0]['category'], streams[0]['icon']),
+                         ('BB', 'Slots', 'https://files.kick.com/p.png'))
+        with self.assertRaises(KickError):
+            KickClient(session=FakeHttp(FakeResponse(200, {'data': {}}))).popular()
+
+    def test_current_user_reads_body_not_status(self):
+        user = KickClient(LOGGED_IN, session=FakeHttp(
+            FakeResponse(200, {'id': 9, 'username': 'me'}))).current_user()
+        self.assertEqual(user, {'id': 9, 'username': 'me'})
+        # Kick answers an anonymous /api/v1/user with 200 and {}.
+        self.assertIsNone(KickClient(LOGGED_IN, session=FakeHttp(
+            FakeResponse(200, {}))).current_user())
+        self.assertIsNone(KickClient(LOGGED_IN, session=FakeHttp(
+            FakeResponse(401, {}))).current_user())
+        http = FakeHttp()
+        self.assertIsNone(KickClient([], session=http).current_user())
+        self.assertEqual(http.calls, [])
+        with self.assertRaises(KickError):
+            KickClient(LOGGED_IN, session=FakeHttp(FakeResponse(403, {}))).current_user()
+
+
+class KickPlayerTests(unittest.TestCase):
+    def test_mpc_args_new_instance_with_subtitle(self):
+        args = mpc_be_args('mpc-be64.exe', 'https://example.com/live.m3u8', 'c.ass')
+        self.assertEqual(args[:2], ['mpc-be64.exe', 'https://example.com/live.m3u8'])
+        self.assertIn('/new', args)
+        self.assertIn('/sub', args)
+
+    def test_ass_flow_and_bottom(self):
+        with tempfile.TemporaryDirectory() as directory:
+            writer = AssSubtitleWriter(Path(directory) / 'c.ass')
+            writer.add({'text': 'hello {x}'})
+            text = writer.path.read_text(encoding='utf-8-sig')
+            self.assertIn('\\move(', text)
+            self.assertIn('hello ｛x｝', text)
+            bottom = AssSubtitleWriter(Path(directory) / 'b.ass', flow=False)
+            bottom.add({'text': 'hi'})
+            self.assertIn('Bottom', bottom.path.read_text(encoding='utf-8-sig'))
+
+    def test_toast_launch_protocol(self):
+        xml = toast_xml('title', 'body', launch='nicoview://kick/someone')
+        self.assertIn('launch="nicoview://kick/someone"', xml)
+        self.assertIn('activationType="protocol"', xml)
+        self.assertNotIn('launch=', toast_xml('title', 'body'))
+
+
+
+class KickSpecTests(unittest.TestCase):
+    def test_realtime_credentials_from_connection_response(self):
+        data = {'data': {'connections': [{'credentials': {'app_key': '34bf7a0ff419a2a775b9',
+                                                          'cluster': 'us2'},
+                                          'provider': 'pusher'}], 'mode': 'websocket'},
+                'message': 'success'}
+        self.assertEqual(kick.parse_pusher_connection(data),
+                         {'key': '34bf7a0ff419a2a775b9', 'cluster': 'us2'})
+        other = {'data': {'connections': [{'provider': 'centrifugo', 'credentials': {'url': 'x'}}]}}
+        self.assertIsNone(kick.parse_pusher_connection(other))
+        bad = {'data': {'connections': [{'provider': 'pusher',
+                                         'credentials': {'app_key': 'x"; rm', 'cluster': 'us2'}}]}}
+        self.assertIsNone(kick.parse_pusher_connection(bad))
+
+    def test_connection_request_declares_accepted_providers(self):
+        sent = {}
+
+        class Http:
+            def post(self, url, json=None, headers=None, timeout=None):
+                sent.update(url=url, body=json)
+                return FakeResponse(200, {'data': {'connections': [
+                    {'provider': 'pusher', 'credentials': {'app_key': 'abcdef0123', 'cluster': 'us2'}}]}})
+        client = KickClient(session=Http())
+        self.assertEqual(kick.pusher_connection(client, 668)['key'], 'abcdef0123')
+        self.assertTrue(sent['url'].endswith('/realtime/channels/668/chat/connection'))
+        self.assertEqual(sent['body']['capabilities'], {'accepted_providers': [{'provider': 'pusher'}]})
+        kick.pusher_connection(client)
+        self.assertTrue(sent['url'].endswith('/api/v1/realtime/connection'))
+
+    def test_best_variant_is_highest_bandwidth(self):
+        master = '\n'.join([
+            '#EXTM3U',
+            '#EXT-X-STREAM-INF:BANDWIDTH=3422999,RESOLUTION=1280x720',
+            '720p/playlist.m3u8',
+            '#EXT-X-STREAM-INF:BANDWIDTH=8227286,RESOLUTION=1920x1080',
+            'https://cdn.example.com/1080/playlist.m3u8',
+            '#EXT-X-STREAM-INF:BANDWIDTH=230000,RESOLUTION=284x160',
+            '160p/playlist.m3u8'])
+
+        class Http:
+            def __init__(self, status, text):
+                self.status, self.text = status, text
+
+            def get(self, url, **_):
+                return SimpleNamespace(status_code=self.status, text=self.text)
+        url = 'https://stream.example.com/hls/master.m3u8'
+        self.assertEqual(kick.best_variant_url(url, Http(200, master)),
+                         'https://cdn.example.com/1080/playlist.m3u8')
+        self.assertEqual(kick.best_variant_url(url, Http(200, master.replace(
+            'https://cdn.example.com/1080/playlist.m3u8', 'hd/playlist.m3u8'))),
+            'https://stream.example.com/hls/hd/playlist.m3u8')
+        self.assertEqual(kick.best_variant_url(url, Http(403, '')), url)
+
+    def test_mpc_be_beside_the_app_wins_and_mpc_hc_is_never_used(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            hc = root / 'pf' / 'MPC-HC' / 'mpc-hc64.exe'
+            hc.parent.mkdir(parents=True)
+            hc.write_bytes(b'')
+            env = {'ProgramFiles': str(root / 'pf'), 'ProgramFiles(x86)': str(root / 'pf86')}
+            with patch.dict(os.environ, env), patch.object(kick, '_bundled_roots', return_value=[root]):
+                self.assertEqual(kick.find_mpc_be(), '')
+                bundled = root / 'MPC-BE' / 'mpc-be64.exe'
+                bundled.parent.mkdir()
+                bundled.write_bytes(b'')
+                installed = root / 'pf' / 'MPC-BE x64' / 'mpc-be64.exe'
+                installed.parent.mkdir(parents=True)
+                installed.write_bytes(b'')
+                self.assertEqual(kick.find_mpc_be(), str(bundled))
+
+
+class KickMpcAndDialogTests(unittest.TestCase):
+    def test_ass_custom_style_and_disabled_comments_skip_sub_and_chat(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            writer = AssSubtitleWriter(root / 'custom.ass', flow=True, duration=10.0,
+                                       lanes=8, font='Yu Gothic,Bad', size=60, opacity=50)
+            self.assertEqual(writer.font, 'Yu GothicBad')
+            writer.add({'text': 'コメント'})
+            text = writer.path.read_text(encoding='utf-8-sig')
+            self.assertIn('Style: Flow,Yu GothicBad,60,&H80FFFFFF,', text)
+
+            fake_mpc = root / 'mpc-be64.exe'
+            fake_mpc.write_bytes(b'')
+            stream = {'slug': 'someone', 'playback_url': 'https://example.com/live.m3u8',
+                      'chatroom_id': 999, 'channel_id': 123}
+            settings = clean_settings({'kick_comments_enabled': False,
+                                       'kick_auto_reload_subtitles': False})
+            launched = []
+
+            class DummyProc:
+                def poll(self):
+                    return None
+
+                def terminate(self):
+                    pass
+
+            def fake_popen(args, **kwargs):
+                launched.append((args, kwargs))
+                return DummyProc()
+
+            with patch('nicoview.kick.subprocess.Popen', fake_popen), \
+                 patch('nicoview.kick.configure_mpc_be', return_value=[]), \
+                 patch('nicoview.kick.KickChat') as chat_cls:
+                player = kick.KickPlayer(stream, str(fake_mpc), root, settings=settings)
+                player.start()
+                # The empty ASS file stays attached so comments can be
+                # enabled / switched to ASS mid-playback; chat stays off.
+                self.assertIn('/sub', launched[0][0])
+                chat_cls.assert_not_called()
+                player.stop()
+
+    def test_svp_clean_environment_strips_python_vars_and_adds_mpv64(self):
+        with tempfile.TemporaryDirectory() as directory:
+            svp_dir = Path(directory) / 'SVP 4'
+            mpv64 = svp_dir / 'mpv64'
+            mpv64.mkdir(parents=True)
+            mgr = svp_dir / 'SVPManager.exe'
+            mgr.write_bytes(b'')
+            with patch.dict(os.environ, {'PYTHONPATH': 'x', 'PYTHONHOME': 'y', 'PATH': 'C:\\Windows'}):
+                env = kick.svp_clean_environment(str(mgr))
+            self.assertNotIn('PYTHONPATH', env)
+            self.assertNotIn('PYTHONHOME', env)
+            self.assertTrue(env['PATH'].startswith(str(mpv64) + os.pathsep))
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows INI profile API required')
+    def test_configure_mpc_be_ini_handles_madvr_and_first_stream_svp(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            mpc = root / 'mpc-be64.exe'
+            ini = root / 'mpc-be64.ini'
+            mpc.write_bytes(b'')
+            ini.write_text('[Settings]\r\n', encoding='utf-16')
+            svp_dir = root / 'SVP 4'
+            avsf = svp_dir / 'avsf'
+            avsf.mkdir(parents=True)
+            avs_ax = avsf / 'avisynth_filter_64.ax'
+            vps_ax = avsf / 'vapoursynth_filter_64.ax'
+            avs_ax.write_bytes(b'')
+            vps_ax.write_bytes(b'')
+            mgr = svp_dir / 'SVPManager.exe'
+            mgr.write_bytes(b'')
+
+            settings = clean_settings({
+                'kick_mpc_be_path': str(mpc),
+                'kick_svp_manager_path': str(mgr),
+                'kick_auto_reload_subtitles': True,
+                'kick_video_renderer': 'madvr',
+                'kick_svp_mode': 'first',
+                'kick_svp_filter': 'avisynth',
+            })
+            with patch.object(kick, 'is_madvr_registered', return_value=False), \
+                 patch.object(kick, '_ensure_avsf_remote_control'):
+                warnings = kick.configure_mpc_be(settings, str(mpc), is_first_stream=True)
+            self.assertEqual(len(warnings), 1)
+            state = kick.read_mpc_be_state(str(mpc))
+            self.assertIsNone(state['video_renderer'])
+            self.assertTrue(state['auto_reload_subtitles'])
+            self.assertEqual(state['svp_filters'],
+                             [{'name': 'AviSynth Filter', 'enabled': True,
+                               'clsid': kick.AVISYNTH_FILTER_CLSID}])
+
+            # Second concurrent stream disables the SVP filter; registered madVR sets VideoRenderer=7.
+            with patch.object(kick, 'is_madvr_registered', return_value=True), \
+                 patch.object(kick, '_ensure_avsf_remote_control'):
+                warnings = kick.configure_mpc_be(settings, str(mpc), is_first_stream=False)
+            self.assertEqual(warnings, [])
+            state = kick.read_mpc_be_state(str(mpc))
+            self.assertEqual(state['video_renderer'], kick.MPC_RENDERER_MADVR)
+            self.assertEqual(state['svp_filters'],
+                             [{'name': 'AviSynth Filter', 'enabled': False,
+                               'clsid': kick.AVISYNTH_FILTER_CLSID}])
+
+            # Switching to VapourSynth Filter enables VapourSynth and keeps AviSynth disabled.
+            settings['kick_svp_filter'] = 'vapoursynth'
+            with patch.object(kick, 'is_madvr_registered', return_value=True), \
+                 patch.object(kick, '_ensure_avsf_remote_control'):
+                kick.configure_mpc_be(settings, str(mpc), is_first_stream=True)
+            state = kick.read_mpc_be_state(str(mpc))
+            by_name = {f['name']: f['enabled'] for f in state['svp_filters']}
+            self.assertEqual(by_name, {'AviSynth Filter': False, 'VapourSynth Filter': True})
+
+    def test_settings_dialog_has_no_kick_tab_and_kick_dialog_saves_all(self):
+        import tkinter as tk
+        from nicoview.settings_ui import KickSettingsDialog, SettingsDialog
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f'Tk unavailable: {exc}')
+        root.withdraw()
+        self.addCleanup(root.destroy)
+
+        general = SettingsDialog(root, {}, lambda v: None)
+        general.withdraw()
+        gen_nb = next(w for w in general.winfo_children() if w.winfo_class() == 'TNotebook')
+        self.assertNotIn('Kick', [gen_nb.tab(t, 'text') for t in gen_nb.tabs()])
+        general.destroy()
+
+        saved = []
+        dialog = KickSettingsDialog(root, {}, saved.append)
+        dialog.withdraw()
+        notebook = next(w for w in dialog.winfo_children() if w.winfo_class() == 'TNotebook')
+        tabs = [notebook.tab(t, 'text') for t in notebook.tabs()]
+        self.assertEqual(tabs, ['プレイヤー・madVR・SVP', 'コメント・NG', '通知・一覧'])
+        dialog.variables['kick_video_renderer'].set('madVR（高画質レンダラー）')
+        dialog.variables['kick_svp_mode'].set('最初の 1 本だけ SVP を使う（推奨）')
+        dialog.variables['kick_svp_filter'].set('VapourSynth Filter（RIFE AI対応）')
+        dialog.variables['kick_fullscreen'].set(True)
+        dialog.variables['kick_monitor'].set(2)
+        dialog.variables['kick_comment_mode'].set('画面下に表示')
+        dialog.variables['kick_comment_size'].set(52)
+        dialog.variables['kick_comment_outline'].set(5)
+        dialog.variables['kick_comment_show_author'].set(True)
+        dialog.variables['kick_comment_show_emotes'].set(False)
+        dialog.variables['kick_popular_refresh_minutes'].set(10)
+        dialog.variables['kick_default_language'].set('ja')
+        dialog.texts['kick_ng_words'].insert('1.0', 'spam\nspam\n')
+        dialog.texts['kick_ng_users'].insert('1.0', 'TrollUser\n')
+        dialog.save()
+        self.assertEqual(saved[0]['kick_video_renderer'], 'madvr')
+        self.assertEqual(saved[0]['kick_svp_mode'], 'first')
+        self.assertEqual(saved[0]['kick_svp_filter'], 'vapoursynth')
+        self.assertTrue(saved[0]['kick_fullscreen'])
+        self.assertEqual(saved[0]['kick_monitor'], 2)
+        self.assertEqual(saved[0]['kick_comment_mode'], 'bottom')
+        self.assertEqual(saved[0]['kick_comment_size'], 52)
+        self.assertEqual(saved[0]['kick_comment_outline'], 5)
+        self.assertTrue(saved[0]['kick_comment_show_author'])
+        self.assertFalse(saved[0]['kick_comment_show_emotes'])
+        self.assertEqual(saved[0]['kick_popular_refresh_minutes'], 10)
+        self.assertEqual(saved[0]['kick_default_language'], 'ja')
+        self.assertEqual(saved[0]['kick_ng_words'], ['spam'])
+        self.assertEqual(saved[0]['kick_ng_users'], ['TrollUser'])
+
+    def test_kick_player_args_and_comment_filters(self):
+        args = mpc_be_args('mpc-be64.exe', 'https://example.com/live.m3u8', 'c.ass',
+                           fullscreen=True, monitor=2)
+        self.assertIn('/fullscreen', args)
+        self.assertEqual(args[args.index('/monitor') + 1], '2')
+        with tempfile.TemporaryDirectory() as directory:
+            settings = clean_settings({
+                'ng_words': ['sharedbad'],
+                'kick_ng_words': ['kickbad'],
+                'kick_ng_users': ['BadUser'],
+                'kick_use_shared_ng_words': True,
+                'kick_comment_show_author': True,
+                'kick_comment_show_emotes': False,
+                'kick_comment_outline': 5,
+            })
+            player = kick.KickPlayer({'slug': 'x', 'playback_url': 'https://example.com/a.m3u8'},
+                                     'mpc-be64.exe', directory, settings=settings)
+            self.assertEqual(player._format_comment({'author': 'baduser', 'text': 'hi'}), '')
+            self.assertEqual(player._format_comment({'author': 'ok', 'text': 'say sharedbad'}), '')
+            self.assertEqual(player._format_comment({'author': 'ok', 'text': 'say kickbad'}), '')
+            self.assertEqual(player._format_comment({'author': 'ok', 'text': ':KEKW:'}), '')
+            self.assertEqual(player._format_comment({'author': 'ok', 'text': 'hello :KEKW:'}), 'ok: hello')
+            player.subtitle.add('test')
+            self.assertIn(',1,5,0,7,', player.subtitle.path.read_text(encoding='utf-8-sig'))
+
+    def test_overlay_engine_never_cuts_off_and_avoids_lane_collision(self):
+        from nicoview.kick_overlay import CommentOverlayEngine
+        engine = CommentOverlayEngine(flow=True, duration=8.0, lanes=10, size=44)
+        self.assertTrue(engine.add('最初のコメント', 1920, 1080, now=10.0))
+        self.assertTrue(engine.add('次のコメント', 1920, 1080, now=10.2))
+        f1 = engine.frame(1920, 1080, now=10.5)
+        self.assertEqual(len(f1), 2)
+        # Second comment placed in a different lane so it does not overlap the first.
+        self.assertNotEqual(round(f1[0]['y']), round(f1[1]['y']))
+        # Adding many more comments speeds up smoothly without cutting off existing ones mid-screen.
+        for i in range(15):
+            engine.add(f'コメント{i}', 1920, 1080, now=11.0 + i * 0.05)
+        f2 = engine.frame(1920, 1080, now=11.8)
+        self.assertTrue(any(item['text'] == '最初のコメント' for item in f2))
+        # After full duration, first comment exits off-screen cleanly.
+        f3 = engine.frame(1920, 1080, now=25.0)
+        self.assertEqual(f3, [])
+
+        # Bottom mode centers comments from bottom upward.
+        bottom = CommentOverlayEngine(flow=False, duration=5.0, lanes=6, size=40)
+        bottom.add('下のコメント1', 1280, 720, now=1.0)
+        bottom.add('下のコメント2', 1280, 720, now=1.1)
+        bf = bottom.frame(1280, 720, now=1.5)
+        self.assertEqual(len(bf), 2)
+        self.assertTrue(all(item['center'] for item in bf))
+        self.assertLess(bf[1]['y'], bf[0]['y'])
+
+        # Comment receive delay holds comments until delay seconds have elapsed.
+        delayed = CommentOverlayEngine(flow=True, duration=6.0, lanes=8, size=44, delay=3.5)
+        delayed.add('遅延コメント', 1920, 1080, now=10.0)
+        self.assertEqual(delayed.frame(1920, 1080, now=12.0), [])
+        df = delayed.frame(1920, 1080, now=13.5)
+        self.assertEqual([item['text'] for item in df], ['遅延コメント'])
+        self.assertAlmostEqual(df[0]['size'], 44.0)
+
+    def test_search_camelcase_live_icon_and_popular_language_param(self):
+        search_payload = {'channels': [
+            {'id': 10, 'slug': 'off', 'isLive': False, 'is_banned': False,
+             'user': {'username': 'Off', 'profilePic': 'https://files.kick.com/off.webp'}},
+            {'id': 20, 'slug': 'banned', 'isLive': True, 'is_banned': True,
+             'user': {'username': 'Ban', 'profilePic': 'https://files.kick.com/ban.webp'}},
+            {'id': 30, 'slug': 'liveone', 'isLive': True, 'is_banned': False,
+             'recentCategories': [{'name': 'IRL'}],
+             'user': {'username': 'LiveOne', 'profilePic': 'https://files.kick.com/live.webp'}},
+        ], 'livestreams': {'tags': []}}
+        http = FakeHttp(FakeResponse(200, search_payload),
+                        FakeResponse(200, {'data': {'livestreams': []}}))
+        client = KickClient(session=http)
+        results = client.search('live')
+        self.assertEqual([r['slug'] for r in results], ['liveone', 'off'])
+        self.assertTrue(results[0]['is_live'])
+        self.assertFalse(results[1]['is_live'])
+        self.assertEqual(results[0]['icon'], 'https://files.kick.com/live.webp')
+        self.assertEqual(results[0]['category'], 'IRL')
+
+        client.popular(limit=50, language='ja')
+        self.assertIn('language=ja', http.calls[1][0])
+
+    def test_live_watcher_handles_stop_stream_broadcast_and_second_stream(self):
+        packets = [
+            json.dumps({'event': 'App\\Events\\StreamerIsLive', 'channel': 'channel.42',
+                        'data': json.dumps({'livestream': {'id': 1001, 'session_title': '1枠目'}})}),
+            json.dumps({'event': 'App\\Events\\StopStreamBroadcast', 'channel': 'channel.42',
+                        'data': '{}'}),
+            json.dumps({'event': 'App\\Events\\StreamerIsLive', 'channel': 'channel.42',
+                        'data': json.dumps({'livestream': {'id': 1002, 'session_title': '2枠目'}})}),
+        ]
+        live_events = []
+        offline_events = []
+        watcher = kick.KickLiveWatcher(
+            [{'slug': 'alice', 'channel_id': 42, 'is_live': False, 'title': 'alice'}],
+            live_events.append, on_offline=offline_events.append)
+
+        class FakeSocket:
+            def __init__(self):
+                self.sent = []
+
+            def settimeout(self, _t):
+                pass
+
+            def send(self, msg):
+                self.sent.append(msg)
+
+            def recv(self):
+                if packets:
+                    return packets.pop(0)
+                watcher.stop()
+                return ''
+
+            def close(self):
+                pass
+
+        with patch.object(kick, 'pusher_connection', return_value={'key': 'abcdef01', 'cluster': 'us2'}), \
+             patch('nicoview.kick.websocket.create_connection', return_value=FakeSocket()):
+            watcher._session()
+
+        self.assertEqual([e['live_id'] for e in live_events], ['1001', '1002'])
+        self.assertEqual([e['title'] for e in live_events], ['1枠目', '2枠目'])
+        self.assertEqual(offline_events, ['alice'])
+
+
+    def test_malformed_payloads_do_not_crash(self):
+        # Invalid port in a thumbnail/playback URL must be rejected, not raise.
+        stream = normalize_stream({'slug': 'aa', 'thumbnail': 'https://kick.com:bad/t.jpg',
+                                   'channel': {'slug': 'aa',
+                                               'playback_url': 'https://kick.com:99999/x.m3u8'}})
+        self.assertEqual(stream['thumbnail'], '')
+        self.assertEqual(stream['playback_url'], '')
+        # Search payload with a list under "data" must not raise.
+        http = FakeHttp(FakeResponse(200, {'data': [{'slug': 'aa'}]}))
+        self.assertEqual(KickClient(session=http).search('aa'), [])
+        # ASS timestamps round across the minute boundary.
+        self.assertEqual(AssSubtitleWriter._stamp(59.999), '0:01:00.00')
+        self.assertEqual(AssSubtitleWriter._stamp(3599.999), '1:00:00.00')
+
+    def test_followed_string_cursor_and_duplicate_page(self):
+        def entry(slug):
+            return {'channel_slug': slug, 'is_live': False}
+        http = FakeHttp(
+            FakeResponse(200, {'nextCursor': '2', 'channels': [entry('aa')]}),
+            FakeResponse(200, {'nextCursor': 4, 'channels': [entry('aa')]}),
+            FakeResponse(200, {'nextCursor': None, 'channels': [entry('bb')]}))
+        streams = KickClient(LOGGED_IN, session=http).followed()
+        self.assertEqual([s['slug'] for s in streams], ['aa', 'bb'])
+        self.assertEqual(len(http.calls), 3)
+
+    def test_best_variant_skips_comment_lines(self):
+        master = '\n'.join([
+            '#EXTM3U',
+            '#EXT-X-STREAM-INF:BANDWIDTH=1000',
+            '# a comment between the tag and its URI',
+            '',
+            'low/playlist.m3u8',
+            '#EXT-X-STREAM-INF:RESOLUTION=1920x1080',
+            'hd/playlist.m3u8'])
+
+        class Http:
+            def get(self, url, **_):
+                return SimpleNamespace(status_code=200, text=master)
+        self.assertEqual(
+            kick.best_variant_url('https://stream.example.com/hls/master.m3u8', Http()),
+            'https://stream.example.com/hls/low/playlist.m3u8')
+
+
+if __name__ == '__main__':
+    unittest.main()

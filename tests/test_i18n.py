@@ -81,7 +81,7 @@ class TranslationTests(unittest.TestCase):
 
     def test_gui_catalog_covers_literals_and_preserves_placeholders(self):
         package = Path(__file__).resolve().parents[1] / 'src/nicoview'
-        for name in ('studio_ui', 'settings_ui', 'ui', 'discovery_ui', 'library_ui', 'post_window', 'web_sync'):
+        for name in ('studio_ui', 'settings_ui', 'ui', 'discovery_ui', 'library_ui', 'post_window', 'web_sync', 'kick_ui'):
             tree = ast.parse((package / (name + '.py')).read_text(encoding='utf-8'))
             for node in ast.walk(tree):
                 if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
@@ -111,9 +111,10 @@ class TranslationTests(unittest.TestCase):
                 self.assertTrue(app.launch(program, 'play'))
                 ident = next(iter(app.jobs))
                 values = app.tree.item(ident, 'values')
-                self.assertEqual(values[:2], ('Play', '日本語の番組名'))
+                # Columns: platform badge, mode, title, state.
+                self.assertEqual(values[:3], ('Niconico', 'Play', '日本語の番組名'))
                 app.handle_event(ident, {'type': 'status', 'text': '番組に接続しています…'})
-                self.assertEqual(app.tree.item(ident, 'values')[2], 'Connecting to the program…')
+                self.assertEqual(app.tree.item(ident, 'values')[3], 'Connecting to the program…')
                 app.apply_settings({**app.settings, 'language': 'ja'})
                 self.assertEqual(store.load_settings()['language'], 'ja')
                 self.assertEqual(get_language(), 'en')

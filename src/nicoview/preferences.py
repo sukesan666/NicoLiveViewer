@@ -94,7 +94,7 @@ class PreferenceStore:
         self.directory.mkdir(parents=True,exist_ok=True)
         if not self.settings_path.exists() and (legacy/'settings.json').is_file():
             self.save_settings(self._load(legacy/'settings.json',{}))
-        for name in ('session.dat','session.bin','credentials.dat'):
+        for name in ('session.dat','session.bin','credentials.dat','kick-session.dat'):
             old=legacy/name; new=self.directory/name
             if old.is_file() and not new.exists() and old.stat().st_size<1024*1024: shutil.copy2(old,new)
     def export_diagnostics(self,path,details=None):

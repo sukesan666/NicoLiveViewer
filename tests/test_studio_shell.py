@@ -328,3 +328,31 @@ class ShellTests(unittest.TestCase):
         self.assertFalse(self.app.settings['hide_anytime'])
 
 if __name__=='__main__':unittest.main()
+
+
+class PlatformTabTests(unittest.TestCase):
+    """The 全部/ニコ生/Kick tab headers stay in view on every tab, also zoomed."""
+
+    def test_platform_tabs_stay_visible_when_switching_tabs(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        store = PreferenceStore(temp.name)
+        store.save_settings({**store.load_settings(), 'ui_scale': 150})
+        root = tk.Tk()
+        app = StudioApp(root, store, FakeController, background=False)
+        self.addCleanup(app.shutdown)
+        root.deiconify()
+        root.geometry('1000x480')
+        book = app.platform_book
+        for index in range(book.index('end')):
+            book.select(index)
+            page = root.nametowidget(book.select())
+            page.focus_set()
+            for child in page.winfo_children():
+                if isinstance(child, (ttk.Entry, ttk.Frame)):
+                    child.focus_set()
+            root.update()
+            self.assertGreaterEqual(book.winfo_rooty(), root.winfo_rooty(),
+                                    book.tab(index, 'text'))
+            self.assertLess(book.winfo_rooty(), root.winfo_rooty() + 60,
+                            book.tab(index, 'text'))

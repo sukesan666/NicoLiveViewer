@@ -99,6 +99,354 @@ class NotificationSound:
         threading.Thread(target=play,daemon=True,name='notification-sound').start()
         return True
 
+def balloon_text(title,body):
+    """Fit title/body into NOTIFYICONDATA szInfoTitle (64) / szInfo (256).
+
+    The fields count UTF-16 code units, so astral characters (surrogate
+    pairs) must be measured encoded, not by Python character count.
+    """
+    def fit(value,limit):
+        text=str(value or '').strip()
+        encoded=text.encode('utf-16-le','ignore')
+        if len(encoded)<=limit*2: return text
+        return encoded[:limit*2].decode('utf-16-le','ignore')
+    return fit(title,63),fit(body,255)
+
+TOAST_APP_ID='jp.nicoliveviewer.studio'
+
+def toast_xml(title,body,image_path=None,hero=False,launch=None):
+    """ToastGeneric XML; image becomes the app logo (and hero for thumbnails)."""
+    from xml.sax.saxutils import escape,quoteattr
+    # Control characters (possible in program titles) are not valid XML and
+    # would make LoadXml fail, silently dropping the toast to the balloon.
+    def clean(value):
+        return ''.join(ch for ch in str(value or '') if ch in '\t\n\r' or ord(ch)>=0x20)
+    lines=[clean(title).strip()]+[line for line in clean(body).splitlines() if line.strip()]
+    texts=''.join(f'<text>{escape(line)}</text>' for line in lines if line)
+    image=''
+    if image_path:
+        src=quoteattr(Path(image_path).resolve().as_uri())
+        image=f'<image placement="appLogoOverride" hint-crop="none" src={src}/>'
+        if hero:image+=f'<image placement="hero" src={src}/>'
+    activation=''
+    if launch:
+        activation=f' launch={quoteattr(str(launch))} activationType="protocol"'
+    return (f'<toast{activation}><visual><binding template="ToastGeneric">'
+            f'{image}{texts}</binding></visual></toast>')
+
+def _app_icon_path():
+    try:
+        from .playback import asset_path
+        icon=asset_path('studio.ico')
+        return icon if icon.is_file() else None
+    except Exception:
+        return None
+
+def _thumbnail_file(url):
+    """Download (or reuse the disk cache) and return a local image path."""
+    try:
+        from .catalog import thumbnail_bytes,thumbnail_dir
+        raw=thumbnail_bytes(url)
+        if not raw:return None,None
+        suffix='.png' if raw.startswith(b'\x89PNG') else '.gif' if raw.startswith(b'GIF') else '.webp' if raw[8:12]==b'WEBP' else '.jpg'
+        import hashlib
+        folder=thumbnail_dir();folder.mkdir(parents=True,exist_ok=True)
+        path=folder/('toast-'+hashlib.sha256(str(url).encode()).hexdigest()[:16]+suffix)
+        if not path.is_file() or path.stat().st_size!=len(raw):
+            # Write via a temp file so a concurrent toast never reads a
+            # half-written image.
+            tmp=path.with_name(path.name+f'.{os.getpid()}.{threading.get_ident()}.tmp')
+            try:
+                tmp.write_bytes(raw);tmp.replace(path)
+            finally:
+                tmp.unlink(missing_ok=True)
+        else:
+            # Refresh mtime so the 30-day thumbnail prune cannot delete the
+            # image between writing the toast XML and Windows reading it.
+            os.utime(path)
+        return path,raw
+    except Exception:
+        return None,None
+
+class _GUID(ctypes.Structure):
+    _fields_=[('Data1',ctypes.c_ulong),('Data2',ctypes.c_ushort),('Data3',ctypes.c_ushort),('Data4',ctypes.c_ubyte*8)]
+    def __init__(self,text):
+        parts=text.strip('{}').split('-')
+        super().__init__(int(parts[0],16),int(parts[1],16),int(parts[2],16),
+                         (ctypes.c_ubyte*8)(*bytes.fromhex(parts[3]+parts[4])))
+
+def _com_method(ptr,index,restype,argtypes):
+    vtbl=ctypes.cast(ptr,ctypes.POINTER(ctypes.c_void_p))[0]
+    address=ctypes.cast(vtbl,ctypes.POINTER(ctypes.c_void_p))[index]
+    return ctypes.WINFUNCTYPE(restype,ctypes.c_void_p,*argtypes)(address)
+
+def _com_release(ptr):
+    if ptr:
+        try:_com_method(ptr,2,ctypes.c_ulong,[])(ptr)
+        except Exception:pass
+
+def _hstring(text):
+    combase=ctypes.windll.combase
+    combase.WindowsCreateString.argtypes=[ctypes.c_wchar_p,ctypes.c_uint32,ctypes.POINTER(ctypes.c_void_p)]
+    handle=ctypes.c_void_p()
+    if combase.WindowsCreateString(text,len(text),ctypes.byref(handle))<0:raise OSError('WindowsCreateString failed')
+    return handle
+
+def _delete_hstring(handle):
+    if handle:
+        try:ctypes.windll.combase.WindowsDeleteString(handle)
+        except Exception:pass
+
+def _ensure_toast_shortcut():
+    """Unpackaged toasts need a Start Menu shortcut carrying the AUMID."""
+    appdata=os.getenv('APPDATA')
+    if not appdata:return False
+    folder=Path(appdata)/'Microsoft'/'Windows'/'Start Menu'/'Programs'
+    shortcut=folder/'NicoLive Studio.lnk'
+    if shortcut.is_file():return True
+    ole32=ctypes.windll.ole32
+    ole32.CoInitializeEx.argtypes=[ctypes.c_void_p,ctypes.c_ulong]
+    ole32.CoCreateInstance.argtypes=[ctypes.POINTER(_GUID),ctypes.c_void_p,ctypes.c_ulong,
+                                     ctypes.POINTER(_GUID),ctypes.POINTER(ctypes.c_void_p)]
+    initialized=ole32.CoInitializeEx(None,0x2)>=0  # COINIT_APARTMENTTHREADED
+    link=None;store=None;persist=None
+    try:
+        link=ctypes.c_void_p()
+        hr=ole32.CoCreateInstance(ctypes.byref(_GUID('{00021401-0000-0000-C000-000000000046}')),None,0x1,
+                                  ctypes.byref(_GUID('{000214F9-0000-0000-C000-000000000046}')),ctypes.byref(link))
+        if hr<0 or not link:return False
+        set_path=_com_method(link,20,ctypes.c_long,[ctypes.c_wchar_p])
+        if set_path(link,sys.executable)<0:return False
+        if not getattr(sys,'frozen',False):
+            set_args=_com_method(link,11,ctypes.c_long,[ctypes.c_wchar_p])
+            set_args(link,'-m nicoview')
+        icon=_app_icon_path()
+        if icon:
+            set_icon=_com_method(link,17,ctypes.c_long,[ctypes.c_wchar_p,ctypes.c_int])
+            set_icon(link,str(icon),0)
+        query=_com_method(link,0,ctypes.c_long,[ctypes.POINTER(_GUID),ctypes.POINTER(ctypes.c_void_p)])
+        store=ctypes.c_void_p()
+        if query(link,ctypes.byref(_GUID('{886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99}')),ctypes.byref(store))<0:return False
+        class PROPERTYKEY(ctypes.Structure):
+            _fields_=[('fmtid',_GUID),('pid',ctypes.c_ulong)]
+        class PROPVARIANT(ctypes.Structure):
+            _fields_=[('vt',ctypes.c_ushort),('reserved1',ctypes.c_ushort),('reserved2',ctypes.c_ushort),
+                      ('reserved3',ctypes.c_ushort),('value',ctypes.c_wchar_p),('padding',ctypes.c_void_p)]
+        key=PROPERTYKEY(_GUID('{9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}'),5)  # PKEY_AppUserModel_ID
+        variant=PROPVARIANT(31,0,0,0,TOAST_APP_ID,None)  # VT_LPWSTR
+        set_value=_com_method(store,6,ctypes.c_long,[ctypes.POINTER(PROPERTYKEY),ctypes.POINTER(PROPVARIANT)])
+        if set_value(store,ctypes.byref(key),ctypes.byref(variant))<0:return False
+        commit=_com_method(store,7,ctypes.c_long,[])
+        if commit(store)<0:return False
+        persist=ctypes.c_void_p()
+        if query(link,ctypes.byref(_GUID('{0000010B-0000-0000-C000-000000000046}')),ctypes.byref(persist))<0:return False
+        folder.mkdir(parents=True,exist_ok=True)
+        save=_com_method(persist,6,ctypes.c_long,[ctypes.c_wchar_p,ctypes.c_int])
+        return save(persist,str(shortcut),1)>=0
+    except Exception:
+        return False
+    finally:
+        _com_release(persist);_com_release(store);_com_release(link)
+        if initialized:
+            try:ole32.CoUninitialize()
+            except Exception:pass
+
+def _show_winrt_toast(title,body,image_path=None,hero=False,launch=None):
+    """Show a real Windows toast via WinRT COM (ctypes, no dependency)."""
+    if not _ensure_toast_shortcut():return False
+    try:ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(TOAST_APP_ID)
+    except Exception:pass
+    combase=ctypes.windll.combase
+    combase.RoInitialize.argtypes=[ctypes.c_int]
+    hr=combase.RoInitialize(1)  # RO_INIT_MULTITHREADED
+    initialized=hr>=0
+    if hr<0 and hr!=-2147417850:return False  # RPC_E_CHANGED_MODE: already STA, still usable
+    strings=[];objects=[]
+    try:
+        def hstring(text):
+            handle=_hstring(text);strings.append(handle);return handle
+        def factory(class_name,iid):
+            combase.RoGetActivationFactory.argtypes=[ctypes.c_void_p,ctypes.POINTER(_GUID),ctypes.POINTER(ctypes.c_void_p)]
+            result=ctypes.c_void_p()
+            if combase.RoGetActivationFactory(hstring(class_name),ctypes.byref(_GUID(iid)),ctypes.byref(result))<0 or not result:
+                raise OSError('RoGetActivationFactory failed: '+class_name)
+            objects.append(result);return result
+        # XmlDocument + LoadXml
+        combase.RoActivateInstance.argtypes=[ctypes.c_void_p,ctypes.POINTER(ctypes.c_void_p)]
+        document=ctypes.c_void_p()
+        if combase.RoActivateInstance(hstring('Windows.Data.Xml.Dom.XmlDocument'),ctypes.byref(document))<0 or not document:
+            return False
+        objects.append(document)
+        query=_com_method(document,0,ctypes.c_long,[ctypes.POINTER(_GUID),ctypes.POINTER(ctypes.c_void_p)])
+        document_io=ctypes.c_void_p()
+        if query(document,ctypes.byref(_GUID('{6F0E874E-535C-43D6-BBFB-B8C8B43BBA65}')),ctypes.byref(document_io))<0:
+            return False
+        objects.append(document_io)
+        load_xml=_com_method(document_io,6,ctypes.c_long,[ctypes.c_void_p])
+        if load_xml(document_io,hstring(toast_xml(title,body,image_path,hero,launch)))<0:return False
+        # ToastNotification via its factory
+        toast_factory=factory('Windows.UI.Notifications.ToastNotification',
+                              '{04124B20-82C6-4229-B109-FD9ED4662B53}')
+        create=_com_method(toast_factory,6,ctypes.c_long,[ctypes.c_void_p,ctypes.POINTER(ctypes.c_void_p)])
+        toast=ctypes.c_void_p()
+        if create(toast_factory,document,ctypes.byref(toast))<0 or not toast:return False
+        objects.append(toast)
+        # ToastNotificationManager.CreateToastNotifierWithId(AUMID), then Show
+        manager=factory('Windows.UI.Notifications.ToastNotificationManager',
+                        '{50AC103F-D235-4598-BB1F-98FE4D1A3AD4}')
+        create_notifier=_com_method(manager,7,ctypes.c_long,[ctypes.c_void_p,ctypes.POINTER(ctypes.c_void_p)])
+        notifier=ctypes.c_void_p()
+        if create_notifier(manager,hstring(TOAST_APP_ID),ctypes.byref(notifier))<0 or not notifier:return False
+        objects.append(notifier)
+        show=_com_method(notifier,6,ctypes.c_long,[ctypes.c_void_p])
+        return show(notifier,toast)>=0
+    except Exception:
+        return False
+    finally:
+        for obj in reversed(objects):_com_release(obj)
+        for handle in strings:_delete_hstring(handle)
+        if initialized:
+            try:combase.RoUninitialize()
+            except Exception:pass
+
+def _icon_from_image_bytes(raw):
+    """HICON from JPEG/PNG bytes via GDI+; caller destroys it."""
+    try:
+        gdiplus=ctypes.windll.gdiplus;ole32=ctypes.windll.ole32
+        class StartupInput(ctypes.Structure):
+            _fields_=[('version',ctypes.c_ulong),('callback',ctypes.c_void_p),
+                      ('suppress_background',ctypes.c_int),('suppress_external',ctypes.c_int)]
+        token=ctypes.c_size_t();startup=StartupInput(1,None,0,0)
+        if gdiplus.GdiplusStartup(ctypes.byref(token),ctypes.byref(startup),None)!=0:return None
+        stream=None;bitmap=None
+        try:
+            buffer=ctypes.create_string_buffer(raw,len(raw))
+            ole32.CreateStreamOnHGlobal.argtypes=[ctypes.c_void_p,ctypes.c_int,ctypes.POINTER(ctypes.c_void_p)]
+            stream=ctypes.c_void_p()
+            # Copy the bytes into an HGLOBAL so the stream owns its memory.
+            kernel=ctypes.windll.kernel32
+            kernel.GlobalAlloc.argtypes=[ctypes.c_uint,ctypes.c_size_t];kernel.GlobalAlloc.restype=ctypes.c_void_p
+            kernel.GlobalLock.argtypes=[ctypes.c_void_p];kernel.GlobalLock.restype=ctypes.c_void_p
+            kernel.GlobalUnlock.argtypes=[ctypes.c_void_p]
+            handle=kernel.GlobalAlloc(0x2,len(raw))  # GMEM_MOVEABLE
+            if not handle:return None
+            locked=kernel.GlobalLock(handle)
+            if not locked:
+                kernel.GlobalFree(ctypes.c_void_p(handle));return None
+            ctypes.memmove(locked,buffer,len(raw));kernel.GlobalUnlock(handle)
+            if ole32.CreateStreamOnHGlobal(handle,1,ctypes.byref(stream))<0 or not stream:
+                # fDeleteOnRelease only transfers ownership on success.
+                kernel.GlobalFree(ctypes.c_void_p(handle));return None
+            bitmap=ctypes.c_void_p()
+            if gdiplus.GdipCreateBitmapFromStream(stream,ctypes.byref(bitmap))!=0 or not bitmap:return None
+            icon=ctypes.c_void_p()
+            if gdiplus.GdipCreateHICONFromBitmap(bitmap,ctypes.byref(icon))!=0 or not icon:return None
+            return icon
+        finally:
+            if bitmap:gdiplus.GdipDisposeImage(bitmap)
+            _com_release(stream)
+            gdiplus.GdiplusShutdown(token)
+    except Exception:
+        return None
+
+class WindowsNotification:
+    """Windows standard notification with an optional program thumbnail.
+
+    Primary path is a real WinRT toast (ctypes COM, no extra dependency):
+    playback/recording notifications carry the program thumbnail as the
+    toast image, everything else carries the app icon. If WinRT or the
+    AUMID shortcut is unavailable, it falls back to a Shell_NotifyIcon
+    balloon with the same image as the balloon icon, which Windows 10/11
+    surfaces as a standard toast and keeps in the notification center.
+    Failures never propagate to the caller.
+    """
+    def __init__(self): self._last=None; self._lock=threading.Lock()
+    def notify(self,title,body,settings=None,image_url=None,launch=None):
+        try:
+            settings=settings or {}
+            if not settings.get('windows_notifications',True): return False
+            if sys.platform!='win32': return False
+            title=str(title or '').strip();body=str(body or '').strip()
+            if not title and not body: return False
+            try: group=float(settings.get('notification_group_seconds',5) or 0)
+            except (TypeError,ValueError): group=0
+            with self._lock:
+                current=time.monotonic()
+                if group>0 and self._last is not None:
+                    last_title,last_body,last_image,last_at,last_launch=(self._last+(None,))[:5]
+                    if (title,body,image_url,launch)==(last_title,last_body,last_image,last_launch) and current-last_at<group: return False
+                self._last=(title,body,image_url,current,launch)
+            args=(title,body,image_url,launch) if launch else (title,body,image_url)
+            threading.Thread(target=self._deliver,args=args,daemon=True,name='windows-notification').start()
+            return True
+        except Exception:
+            return False
+    @staticmethod
+    def _deliver(title,body,image_url=None,launch=None):
+        image_path=None;image_bytes=None
+        if image_url:
+            image_path,image_bytes=_thumbnail_file(image_url)
+        if image_path is not None:
+            if _show_winrt_toast(title,body,image_path,hero=True,launch=launch):return True
+        elif _show_winrt_toast(title,body,_app_icon_path(),launch=launch):
+            return True
+        return WindowsNotification._show(title,body,image_bytes)
+    @staticmethod
+    def _show(title,body,image_bytes=None):
+        title,body=balloon_text(title,body)
+        hwnd=None; owned_icon=None; balloon_icon=None; added=False; data=None
+        try:
+            user=ctypes.windll.user32; shell=ctypes.windll.shell32
+            user.CreateWindowExW.argtypes=[wintypes.DWORD,wintypes.LPCWSTR,wintypes.LPCWSTR,wintypes.DWORD,
+                ctypes.c_int,ctypes.c_int,ctypes.c_int,ctypes.c_int,wintypes.HWND,wintypes.HMENU,
+                wintypes.HINSTANCE,ctypes.c_void_p]
+            user.CreateWindowExW.restype=wintypes.HWND
+            # HWND_MESSAGE parent: a message-only window, never visible.
+            hwnd=user.CreateWindowExW(0,'Static',None,0,0,0,0,0,wintypes.HWND(-3),None,None,None)
+            if not hwnd: return False
+            class NOTIFYICONDATA(ctypes.Structure):
+                _fields_=[('cbSize',wintypes.DWORD),('hWnd',wintypes.HWND),('uID',wintypes.UINT),('uFlags',wintypes.UINT),('uCallbackMessage',wintypes.UINT),('hIcon',wintypes.HICON),('szTip',wintypes.WCHAR*128),('dwState',wintypes.DWORD),('dwStateMask',wintypes.DWORD),('szInfo',wintypes.WCHAR*256),('uTimeoutOrVersion',wintypes.UINT),('szInfoTitle',wintypes.WCHAR*64),('dwInfoFlags',wintypes.DWORD),('guidItem',ctypes.c_byte*16),('hBalloonIcon',wintypes.HICON)]
+            data=NOTIFYICONDATA(); data.cbSize=ctypes.sizeof(data); data.hWnd=hwnd; data.uID=2
+            user.LoadIconW.argtypes=[wintypes.HINSTANCE,ctypes.c_void_p]; user.LoadIconW.restype=wintypes.HICON
+            data.hIcon=user.LoadIconW(None,ctypes.c_void_p(32512)); data.szTip='NicoLive Studio'
+            icon=_app_icon_path()
+            if icon:
+                user.LoadImageW.argtypes=[wintypes.HINSTANCE,wintypes.LPCWSTR,wintypes.UINT,ctypes.c_int,ctypes.c_int,wintypes.UINT]
+                user.LoadImageW.restype=wintypes.HANDLE
+                owned_icon=user.LoadImageW(None,str(icon),1,32,32,0x10)
+                if owned_icon: data.hIcon=owned_icon
+            if image_bytes:
+                balloon_icon=_icon_from_image_bytes(image_bytes)
+            if balloon_icon:
+                data.hBalloonIcon=balloon_icon
+            elif owned_icon:
+                data.hBalloonIcon=owned_icon
+            # NIF_ICON|NIF_TIP, then NIM_MODIFY with NIF_INFO to show the balloon.
+            data.uFlags=0x02|0x04
+            if not shell.Shell_NotifyIconW(0,ctypes.byref(data)): return False
+            added=True
+            data.uFlags=0x02|0x04|0x10; data.szInfo=body; data.szInfoTitle=title
+            # NIIF_USER|NIIF_LARGE_ICON shows the thumbnail / app icon.
+            data.dwInfoFlags=0x04|0x20 if data.hBalloonIcon else 0x01
+            if not shell.Shell_NotifyIconW(1,ctypes.byref(data)): return False
+            time.sleep(6)
+            return True
+        except Exception:
+            return False
+        finally:
+            try:
+                if added and data is not None: ctypes.windll.shell32.Shell_NotifyIconW(2,ctypes.byref(data))
+            except Exception: pass
+            try:
+                user=ctypes.windll.user32
+                user.DestroyIcon.argtypes=[wintypes.HICON]
+                if balloon_icon: user.DestroyIcon(balloon_icon)
+                if owned_icon: user.DestroyIcon(owned_icon)
+            except Exception: pass
+            try:
+                if hwnd: ctypes.windll.user32.DestroyWindow(hwnd)
+            except Exception: pass
+
 class SleepInhibitor:
     def __init__(self): self.active=False; self._proc=None
     def set_active(self,active):

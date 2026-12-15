@@ -42,6 +42,20 @@ def next_official_search(now, inclusive=False):
     return (candidate+timedelta(days=1)).timestamp()
 
 
+def _thumbnail_url(value):
+    """Keep only https thumbnails on NicoNico image hosts (for toasts)."""
+    from urllib.parse import urlparse
+    text=str(value or '')[:1000]
+    try:
+        parsed=urlparse(text);host=parsed.hostname or ''
+        # .port raises ValueError for a non-numeric / out-of-range port.
+        port=parsed.port
+    except ValueError:
+        return ''
+    if parsed.scheme!='https' or parsed.username or parsed.password or port not in (None,443):
+        return ''
+    return text if any(host==d or host.endswith('.'+d) for d in ('nimg.jp','nicovideo.jp')) else ''
+
 class Scheduler:
     def __init__(self,records=None):
         self.lock=threading.RLock();self.records=[];self.pending_push={}
@@ -105,7 +119,8 @@ class Scheduler:
               'channel_id':channel_id,
               'title':str(program.get('title') or program.get('author') or channel_id or url or user)[:300],
               'start':start,'mode':mode,'state':'waiting','seen':[],'message':'待機中','retry_at':0,
-              'source':str(program.get('source') or '')[:300] if url else ''}
+              'source':str(program.get('source') or '')[:300] if url else '',
+              'thumbnail':_thumbnail_url(program.get('thumbnail'))}
         notify_user=str(program.get('notify_user_id') or user)
         item['notify_user_id']=notify_user if re.fullmatch(r'[0-9]{1,20}',notify_user) else ''
         notify_channel=str(program.get('notify_channel_id') or channel_id)
@@ -222,9 +237,10 @@ class Scheduler:
                     rule['message']='公式検索に失敗しました。1時間後に再試行します。'
 
     def expand_rules(self,catalog,now):
+        """Auto-register matching programs; returns the added reservations."""
         rules=[r for r in self.snapshot() if (r.get('keyword') or r.get('official_tag'))
                and r['state']=='waiting' and r['search_next_at']<=now]
-        fetched={}
+        fetched={};added_programs=[]
         for saved in rules:
             # Share a single timetable/tag request between rules due in this run.
             # A failed search is cached too; successful searches are not retried.
@@ -267,10 +283,14 @@ class Scheduler:
                             # Already reserved under another key: not a cap
                             # problem. The seen-mark below stops the rule
                             # from retrying (and misreporting) it daily.
-                        else:added+=1
+                        else:
+                            added+=1
+                            added_programs.append({'title':str(program.get('title') or url)[:300],
+                                                   'mode':mode,'thumbnail':_thumbnail_url(program.get('thumbnail'))})
                     rule['seen']=(rule['seen']+[url])[-2000:]
                 rule['search_next_at']=next_official_search(now)
                 rule['message']='予約が上限です。不要な予約を削除してください。' if full else f'定期検索完了・今回{added}件を追加'
+        return added_programs
 
     def expand_keywords(self,catalog,now):
         self.expand_rules(catalog,now)
@@ -312,7 +332,8 @@ class Scheduler:
                 'start': program_data.get('start',now),
                 'user_id': user_id,
                 'channel_id': channel_id,
-                'author': program_data.get('author') or program_data.get('user_name') or ''
+                'author': program_data.get('author') or program_data.get('user_name') or '',
+                'thumbnail': _thumbnail_url(program_data.get('thumbnail')) or r.get('thumbnail') or ''
             }
             with self.lock:
                 if p['start']<r.get('last_push_at',0):continue
