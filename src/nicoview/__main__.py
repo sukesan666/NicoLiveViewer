@@ -7,6 +7,11 @@ def main():
             if stream:stream.reconfigure(encoding='utf-8')
         from nicoview.worker import main as worker_main
         worker_main()
+    elif '--game-window' in sys.argv:
+        for stream in (sys.stdin,sys.stdout):
+            if stream:stream.reconfigure(encoding='utf-8')
+        from nicoview.game_window import helper_main
+        sys.exit(helper_main())
     elif '--self-test' in sys.argv:
         import json
         from nicoview.auth import AuthSession

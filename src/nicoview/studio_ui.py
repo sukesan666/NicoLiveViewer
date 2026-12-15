@@ -18,6 +18,7 @@ import webbrowser
 from .controller import Controller
 from .desktop import SleepInhibitor, TrayIcon, NotificationSound, WindowsNotification, set_startup
 from .post_window import PostWindow
+from .game_window import GameWindowHost, login_url, program_id, supported as game_supported, watch_url
 from .preferences import PreferenceStore
 from .scheduler import Scheduler, reservation_key, JST
 from .settings import clean_settings
@@ -86,7 +87,7 @@ class StudioApp:
         self.push_reset_requested=False;self.force_push_registration=False;self.push_follow_cancel=threading.Event()
         self.follow_subscriptions=FollowSubscriptions(self.store.directory/'push-follows.json')
         self.live_start_tracker=LiveStartTracker()
-        self.kick_panel=None;self.kick_players={};self.kick_watcher=None;self.kick_discovery=None
+        self.kick_panel=None;self.kick_players={};self.game_windows={};self.kick_watcher=None;self.kick_discovery=None
         self.kick_followed=[];self.kick_tracker=LiveStartTracker();self._kick_connecting=set()
         self.settings_dialog=None;self.kick_settings_dialog=None
         self.kick_session_store=None  # set after store is known below
@@ -179,7 +180,7 @@ class StudioApp:
         self.menu_bar=MenuBar(self.root)
         def menu(name,items):self.menu_bar.add(name,items)
         menu(tr('ファイル'),[(tr('番組URLを入力  Ctrl+L'),lambda:self.url_entry.focus_set()),(tr('録画ファイルを開く  Ctrl+O'),self.open_local),(tr('録画一覧'),self.open_library),(tr('視聴履歴'),self.open_history),(None,None),(tr('設定を書き出す'),self.export_settings),(tr('設定を読み込む'),self.import_settings),(tr('設定のバックアップを復元'),self.restore_settings),(None,None),(tr('終了'),self.quit_requested)])
-        menu(tr('再生'),[(tr('一時停止・再開'),lambda:self.selected_control('pause')),(tr('再接続  F5'),self.reconnect_selected),(tr('コメント投稿'),self.open_post),(tr('選択した番組を停止'),self.stop_selected),(tr('コメントのテスト'),self.preview)])
+        menu(tr('再生'),[(tr('一時停止・再開'),lambda:self.selected_control('pause')),(tr('再接続  F5'),self.reconnect_selected),(tr('コメント投稿'),self.open_post),(tr('ニコ生ゲームを開く'),self.open_game),(tr('ゲーム画面でログイン'),self.open_game_login),(tr('選択した番組を停止'),self.stop_selected),(tr('コメントのテスト'),self.preview)])
         menu(tr('録画・予約'),[(tr('予約'),self.open_schedule_picker),(tr('予約と実行履歴'),self.open_reservations),(tr('入力したURLを録画'),lambda:self.launch_url('record')),(tr('入力したURLを再生＋録画'),lambda:self.launch_url('both'))])
         menu(tr('表示'),[(tr('番組を探す'),self.open_discovery),(tr('ダーク／ライト切り替え'),self.toggle_theme),(tr('録画一覧'),self.open_library)])
         menu(tr('設定'),[(tr('設定  Ctrl+,'),self.open_settings),(tr('Kick専用設定'),self.open_kick_settings),(tr('ログイン・アカウント'),self.show_account)])
@@ -234,6 +235,7 @@ class StudioApp:
             menu=tk.Menu(self.tree,tearoff=False)
             if url:
                 menu.add_command(label=tr('既定のブラウザで表示する'),command=lambda u=url:webbrowser.open(u))
+                menu.add_command(label=tr('ニコ生ゲームを開く'),command=self.open_game)
                 menu.add_separator()
             menu.add_command(label=tr('選択した番組を停止'),command=self.stop_selected)
             try:menu.tk_popup(event.x_root,event.y_root)
@@ -247,7 +249,7 @@ class StudioApp:
         self.seek.bind('<ButtonRelease-1>',self.seek_released)
         ttk.Label(timeline,textvariable=self.time_label,width=20).pack(side='right')
         controls=ttk.Frame(footer);controls.pack(fill='x',pady=10)
-        for label,command in [(tr('一時停止／再開'),lambda:self.selected_control('pause')),(tr('停止'),self.stop_selected),(tr('コメント投稿'),self.open_post)]:
+        for label,command in [(tr('一時停止／再開'),lambda:self.selected_control('pause')),(tr('停止'),self.stop_selected),(tr('コメント投稿'),self.open_post),(tr('ゲーム'),self.open_game)]:
             ttk.Button(controls,text=label,command=command).pack(side='left',padx=(0,7))
         ttk.Checkbutton(controls,text=tr('コメント'),variable=self.comments_enabled,command=self.toggle_comments).pack(side='left',padx=8)
         ttk.Checkbutton(controls,text=tr('消音'),variable=self.muted,command=lambda:self.selected_control('mute',self.muted.get())).pack(side='right')
@@ -465,6 +467,7 @@ class StudioApp:
         if not job:return
         self.remember(job);job['controller'].close()
         if job['post']:job['post'].stop()
+        self.close_game(ident)
         if self.tree.exists(ident):self.tree.delete(ident)
         job['auth_snapshot']=None
         self.refresh_selection();self.update_sleep()
@@ -485,6 +488,68 @@ class StudioApp:
         if not self.launch(job['program'],job['mode'],job['local_path'],job['position'] if job['seekable'] else 0,job['preview'],job['schedule_id'],replace_ident=ident):
             self.finish_job_reservation(job,tr('終了'))
             self.remove_job(ident)
+
+    # --- Niconico live games (Akashic) in their own window ---------------
+
+    def game_target(self):
+        """(ident, job, lvNNN) of the selected live program, else None
+        after telling the user why."""
+        selection=self.tree.selection()
+        ident=selection[0] if selection else ''
+        job=self.jobs.get(ident)
+        lv=program_id(job.get('url','')) if job and not job.get('local_path') and not job.get('preview') else ''
+        if not lv:
+            self.status.set(tr('ニコ生ゲームは、再生中の生放送を選んでから開いてください。'));return None
+        if job.get('seekable'):
+            self.status.set(tr('タイムシフトのニコ生ゲームには対応していません。'));return None
+        return ident,job,lv
+
+    def open_game(self,login=False):
+        target=self.game_target()
+        if not target:return
+        ident,job,lv=target
+        host=self.game_windows.get(ident)
+        if host and host.running and not login:
+            self.status.set(tr('ニコ生ゲームの画面はすでに開いています。'));return
+        reason=game_supported()
+        if reason:
+            webbrowser.open(watch_url(lv))
+            self.status.set((tr(reason)+' '+tr('既定のブラウザで番組を開きました。'))[:300]);return
+        if host:self.close_game(ident)
+        holder=[]
+        def on_event(message):
+            if holder:self.events.put(('game',(ident,holder[0],message)))
+        host=GameWindowHost(on_event);holder.append(host)
+        title=tr('ニコ生ゲーム — {0}').format(job.get('title') or lv)
+        try:
+            host.open(login_url(lv) if login else watch_url(lv),title,self.store.directory/'game-webview',
+                      topmost=self.settings.get('game_topmost',True))
+        except (OSError,ValueError):
+            self.status.set(tr('ニコ生ゲームの画面を開けませんでした。'));return
+        self.game_windows[ident]=host
+        self.status.set(tr('ゲーム画面でニコニコにログインしてください。ログインが終わると番組のゲームが表示されます。') if login
+                        else tr('ニコ生ゲームの画面を開いています…'))
+
+    def open_game_login(self):
+        self.open_game(login=True)
+
+    def close_game(self,ident):
+        host=self.game_windows.pop(ident,None)
+        if host:host.close()
+
+    def game_event(self,ident,host,message):
+        if self.closed or self.game_windows.get(ident) is not host:return
+        kind=message.get('type')
+        title=(self.jobs.get(ident) or {}).get('title','')
+        if kind=='game':
+            self.status.set((tr('ニコ生ゲームが始まりました: {0}') if message.get('running')
+                             else tr('ニコ生ゲームは動いていません: {0}')).format(title)[:300])
+        elif kind=='login' and message.get('logged_in') is False:
+            self.status.set(tr('ゲーム画面はログインしていません。見るだけならこのままで大丈夫です。参加するには「再生」メニューの「ゲーム画面でログイン」を使ってください。'))
+        elif kind=='error':
+            self.status.set(tr(str(message.get('text') or ''))[:300])
+        elif kind=='closed':
+            self.game_windows.pop(ident,None)
 
     def open_post(self):
         job=self.selected()
@@ -700,6 +765,8 @@ class StudioApp:
                 self.status.set(data[:200])
             elif kind=='kick_player':
                 self.kick_player_event(*data)
+            elif kind=='game':
+                self.game_event(*data)
             elif kind=='kick_play_ready':
                 slug,stream,error=data
                 self._kick_connecting.discard(slug)
@@ -1722,6 +1789,7 @@ class StudioApp:
         if self.kick_discovery:self.kick_discovery.close();self.kick_discovery=None
         if self.kick_panel:self.kick_panel.close()
         self.sleep.close()
+        for ident in list(self.game_windows):self.close_game(ident)
         for job in self.jobs.values():job['controller'].close()
         if self.account:self.account.close()
         instance_event=getattr(self.root,'_instance_event',None)
