@@ -41,6 +41,15 @@ from .kick_ui import KickDiscoveryWindow, KickPanel, kick_state_label, render_fo
 MODE={'play':'再生','record':'録画','both':'再生＋録画'}
 STATE={'waiting':'待機','queued':'起動待ち','started':'実行済み','ended':'終了','disabled':'無効'}
 
+def protocol_command(frozen,executable,base_dir):
+    """Command line registered for nicoview:// links ('' when it cannot be built)."""
+    if frozen:return f'"{executable}" "%1"'
+    launcher=Path(base_dir)/'launch.py'
+    if not launcher.is_file():return ''
+    pythonw=Path(executable).with_name('pythonw.exe')
+    runner=str(pythonw if pythonw.is_file() else Path(executable))
+    return subprocess.list2cmdline([runner,str(launcher)])+' "%1"'
+
 _FONT_FAMILY=None
 def ui_font_family(root):
     """UI font: prefer Noto Sans JP when installed, else Yu Gothic UI."""
@@ -1404,11 +1413,8 @@ class StudioApp:
         if os.name!='nt':return
         try:
             import winreg
-            if getattr(sys,'frozen',False):
-                command=f'"{sys.executable}" "%1"'
-            else:
-                command=subprocess.list2cmdline(
-                    [sys.executable,'-m','nicoview'])+' "%1"'
+            command=protocol_command(getattr(sys,'frozen',False),sys.executable,app_dir())
+            if not command:return
             with winreg.CreateKey(winreg.HKEY_CURRENT_USER,
                                   r'Software\Classes\nicoview') as key:
                 winreg.SetValueEx(key,None,0,winreg.REG_SZ,'URL:NicoLive Studio')

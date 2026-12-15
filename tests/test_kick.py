@@ -1061,3 +1061,21 @@ class KickEmoteWorkerTests(unittest.TestCase):
                 while store._thread is not None and time.time() < deadline:
                     time.sleep(0.01)
                 self.assertIsNone(store._thread)  # the worker exited cleanly
+
+
+class ProtocolCommandTests(unittest.TestCase):
+    def test_frozen_and_source_commands(self):
+        from nicoview.studio_ui import protocol_command
+        self.assertEqual(protocol_command(True, 'C:/App/NicoLive.exe', 'C:/App'), '"C:/App/NicoLive.exe" "%1"')
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder) / 'app'
+            base.mkdir()
+            self.assertEqual(protocol_command(False, str(Path(folder) / 'python.exe'), base), '')
+            (base / 'launch.py').write_text('', encoding='utf-8')
+            py = Path(folder) / 'python.exe'
+            command = protocol_command(False, str(py), base)
+            self.assertTrue(command.endswith(' "%1"'))
+            self.assertIn('launch.py', command)
+            self.assertIn('python.exe', command)
+            (Path(folder) / 'pythonw.exe').write_text('', encoding='utf-8')
+            self.assertIn('pythonw.exe', protocol_command(False, str(py), base))
