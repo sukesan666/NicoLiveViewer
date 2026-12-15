@@ -511,6 +511,10 @@ class StudioApp:
         ident,job,lv=target
         host=self.game_windows.get(ident)
         if host and host.running and not login:
+            if getattr(host,'overlay',False):
+                # The overlay has no frame to close it by: the button toggles it.
+                job.pop('game_reopen',None);self.close_game(ident)
+                self.status.set(tr('映像に重ねたニコ生ゲームを閉じました。'));return
             self.status.set(tr('ニコ生ゲームの画面はすでに開いています。'));return
         reason=game_supported()
         if reason:
@@ -531,6 +535,7 @@ class StudioApp:
                       follow_pid=follow)
         except (OSError,ValueError):
             self.status.set(tr('ニコ生ゲームの画面を開けませんでした。'));return
+        host.overlay=bool(follow)
         self.game_windows[ident]=host
         self.status.set(tr('ゲーム画面でニコニコにログインしてください。ログインが終わると番組のゲームが表示されます。') if login
                         else tr('ニコ生ゲームを映像の上に重ねています…ゲームが動いている間だけ表示されます。') if follow
@@ -569,6 +574,11 @@ class StudioApp:
             self.status.set(tr(str(message.get('text') or ''))[:300])
         elif kind=='closed':
             self.game_windows.pop(ident,None)
+            job=self.jobs.get(ident)
+            if getattr(host,'overlay',False) and job and not job.get('manual_stop'):
+                # The overlay ends with its mpv; a reconnect starts a new
+                # one, so lay the game over that once it is ready.
+                job['game_reopen']=True
 
     def open_post(self):
         job=self.selected()
@@ -645,6 +655,8 @@ class StudioApp:
             pid=event.get('player_pid')
             # mpv's process, for the game window to lie over its video.
             job['player_pid']=pid if isinstance(pid,int) and pid>0 else 0
+            if job.pop('game_reopen',False) and job['player_pid'] and self.settings.get('game_overlay',False):
+                self.root.after_idle(lambda ident=ident:ident in self.jobs and self.open_game(ident=ident))
             job['ready']=True;job['ever_ready']=True;job['retries']=0;job['disconnect_notified']=False;job['error_notified']=False
             if not job['preview']:
                 # Reservation playback/recording reaches job_ready the same
@@ -1655,6 +1667,8 @@ class StudioApp:
             job['settings']=new;job['controller'].configure(new)
         for player in list(self.kick_players.values()):
             player.apply_settings(self.settings)
+        for host in list(self.game_windows.values()):
+            if not getattr(host,'overlay',False):host.set_topmost(self.settings.get('game_topmost',True))
         if kick_mpc_changed and not is_mpc_be_running():
             configure_mpc_be(self.settings,self.kick_mpc_path(),is_first_stream=True)
         self.apply_theme();self.update_sleep();self.kick_restart_watcher()

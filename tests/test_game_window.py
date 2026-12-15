@@ -179,6 +179,9 @@ class StudioGameTests(unittest.TestCase):
 
             def close(host):
                 host.running, host.closed = False, True
+
+            def set_topmost(host, on):
+                host.topmost = on
         self.Host = Host
 
     def tearDown(self):
@@ -246,6 +249,46 @@ class StudioGameTests(unittest.TestCase):
             self.assertIn('重ね', self.app.status.get())
             self.app.open_game_login()  # the login page always gets its own window
             self.assertEqual(self.opened[-1][3].follow_pid, 0)
+
+    @unittest.skipUnless(game_window.os.name == 'nt', 'overlay is Windows only')
+    def test_the_game_button_closes_an_overlay_it_cannot_otherwise_close(self):
+        self.add_job(player_pid=4321)
+        self.app.settings['game_overlay'] = True
+        with patch('nicoview.studio_ui.GameWindowHost', self.Host), \
+                patch('nicoview.studio_ui.game_supported', lambda: ''):
+            self.app.open_game()
+            host = self.opened[-1][3]
+            self.app.open_game()
+        self.assertTrue(host.closed)
+        self.assertNotIn('j1', self.app.game_windows)
+        self.assertEqual(len(self.opened), 1)
+        self.assertIn('閉じました', self.app.status.get())
+
+    @unittest.skipUnless(game_window.os.name == 'nt', 'overlay is Windows only')
+    def test_an_overlay_lost_with_its_player_comes_back_on_the_new_player(self):
+        job = self.add_job(player_pid=4321)
+        self.app.settings['game_overlay'] = True
+        with patch('nicoview.studio_ui.GameWindowHost', self.Host), \
+                patch('nicoview.studio_ui.game_supported', lambda: ''):
+            self.app.open_game()
+            host = self.opened[-1][3]
+            host.running = False
+            self.app.game_event('j1', host, {'type': 'closed'})  # mpv went away
+            self.assertTrue(job['game_reopen'])
+            self.app.handle_event('j1', {'type': 'job_ready', 'mode': 'play', 'player_pid': 5555})
+            self.root.update()
+        self.assertEqual(len(self.opened), 2)
+        self.assertEqual(self.opened[-1][3].follow_pid, 5555)
+
+    def test_a_topmost_change_reaches_open_game_windows(self):
+        self.add_job(settings={'volume': 50, 'muted': False, 'svp_enabled': False})
+        with patch('nicoview.studio_ui.GameWindowHost', self.Host), \
+                patch('nicoview.studio_ui.game_supported', lambda: ''):
+            self.app.open_game()
+        host = self.opened[-1][3]
+        values = dict(self.app.settings, game_topmost=False)
+        self.app.apply_settings(values)
+        self.assertIs(host.topmost, False)
 
     def test_login_reopens_on_the_login_page(self):
         self.add_job()

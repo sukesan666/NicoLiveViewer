@@ -440,7 +440,7 @@ def helper_main(stdin=None, stdout=None):
                 continue
             if message['type'] == 'close':
                 break
-            if message['type'] == 'topmost':
+            if message['type'] == 'topmost' and not overlay:  # the overlay rides on the player
                 try:
                     window.on_top = bool(message.get('on'))
                 except Exception:
