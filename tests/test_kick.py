@@ -528,7 +528,6 @@ class KickMpcAndDialogTests(unittest.TestCase):
         dialog.variables['kick_comment_outline'].set(5)
         dialog.variables['kick_comment_show_author'].set(True)
         dialog.variables['kick_comment_show_emotes'].set(False)
-        dialog.variables['kick_popular_refresh_minutes'].set(10)
         dialog.variables['kick_default_language'].set('ja')
         dialog.texts['kick_ng_words'].insert('1.0', 'spam\nspam\n')
         dialog.texts['kick_ng_users'].insert('1.0', 'TrollUser\n')
@@ -543,7 +542,7 @@ class KickMpcAndDialogTests(unittest.TestCase):
         self.assertEqual(saved[0]['kick_comment_outline'], 5)
         self.assertTrue(saved[0]['kick_comment_show_author'])
         self.assertFalse(saved[0]['kick_comment_show_emotes'])
-        self.assertEqual(saved[0]['kick_popular_refresh_minutes'], 10)
+        self.assertNotIn('kick_popular_refresh_minutes', saved[0])
         self.assertEqual(saved[0]['kick_default_language'], 'ja')
         self.assertEqual(saved[0]['kick_ng_words'], ['spam'])
         self.assertEqual(saved[0]['kick_ng_users'], ['TrollUser'])
@@ -1386,6 +1385,45 @@ class KickCollectiblesAndViewerTests(unittest.TestCase):
         self.assertEqual(ev, {'name': 'tracking.user.watch.livestream',
                               'channel_id': 77, 'livestream_id': 88, 'vod_id': 'vod-1'})
 
+
+    def test_viewer_session_gives_up_after_failures_in_a_row(self):
+        tries = []
+
+        class FakeClient:
+            def __init__(self, _cookies):
+                pass
+
+            def channel_watch_info(self, _slug):
+                tries.append(1)
+                raise RuntimeError('refused')
+
+            def close(self):
+                pass
+        session = kick.KickViewerSession('someone', LOGGED_IN, lambda: True,
+                                         client_factory=FakeClient, clock=lambda: 0.0)
+        session.stop_event.wait = lambda _delay: False  # no real waiting
+        session.run()
+        self.assertEqual(len(tries), kick.KickViewerSession.MAX_FAILURES)
+
+    def test_a_drop_after_a_long_healthy_connection_does_not_count(self):
+        now = [0.0]
+        results = iter([False, False, False, False, 'long', False, False, False, False, 'stop'])
+        session = kick.KickViewerSession('someone', LOGGED_IN, lambda: True, clock=lambda: now[0])
+        calls = []
+
+        def fake_session():
+            result = next(results)
+            calls.append(result)
+            if result == 'long':
+                now[0] += 600  # connected ten minutes, then dropped
+                return False
+            if result == 'stop':
+                session.stop_event.set()
+            return False
+        session._session = fake_session
+        session.stop_event.wait = lambda _delay: session.stop_event.is_set()
+        session.run()
+        self.assertEqual(calls[-1], 'stop')  # still trying after 8 short failures split by a long session
 
 class KickGamificationTests(unittest.TestCase):
     class Http:

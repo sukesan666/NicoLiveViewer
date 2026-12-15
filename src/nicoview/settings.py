@@ -19,7 +19,7 @@ DEFAULTS = {'font':'Meiryo','size':28,'delay':0.0,'enabled':True,'player_path':'
  'kick_comment_lanes':12,'kick_comment_opacity':100,'kick_comment_outline':3,
  'kick_comment_fps':120,'kick_comment_show_author':False,'kick_comment_show_emotes':True,
  'kick_ng_words':[],'kick_ng_users':[],'kick_use_shared_ng_words':True,
- 'kick_popular_refresh_minutes':5,'kick_default_language':'',
+ 'kick_default_language':'',
  'kick_watch_tracking':True,'kick_auto_claim_rewards':True,
  'first_run_complete':False,'hide_anytime':False}
 
@@ -46,15 +46,14 @@ def clean_settings(values, fonts=None):
                       ('kick_monitor',0,8),('kick_comment_delay',0.0,30.0),
                       ('kick_comment_size',12,120),('kick_comment_duration',2.0,20.0),
                       ('kick_comment_lanes',4,24),('kick_comment_opacity',10,100),
-                      ('kick_comment_outline',0,8),('kick_comment_fps',1,240),
-                      ('kick_popular_refresh_minutes',1,60)]:
+                      ('kick_comment_outline',0,8),('kick_comment_fps',1,240)]:
         try:
             v=float(values.get(key,result[key]))
             if math.isfinite(v): result[key]=max(lo,min(hi,v))
         except (TypeError,ValueError,OverflowError): pass
     for key in ('size','fps','volume','max_jobs','sound_volume','notification_group_seconds',
                 'kick_monitor','kick_comment_size','kick_comment_lanes','kick_comment_opacity',
-                'kick_comment_outline','kick_comment_fps','kick_popular_refresh_minutes'):
+                'kick_comment_outline','kick_comment_fps'):
         result[key]=int(result[key])
     for key in ('enabled','svp_enabled','muted','reconnect','inhibit_sleep','startup','tray','quiet_enabled','first_run_complete','hide_anytime','windows_notifications',
                         'live_notify_official','live_notify_channels','live_notify_users','kick_notify',

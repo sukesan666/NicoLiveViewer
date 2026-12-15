@@ -84,6 +84,7 @@ def check_resources(settings,mode,active_count=0,player_count=0,local_path=''):
     return True,''
 
 class StudioApp:
+    KICK_GAMIFICATION_SECONDS=3600
     def __init__(self,root,store=None,controller_factory=Controller,background=True):
         self.root=root;self.store=store or PreferenceStore();self.controller_factory=controller_factory
         self.closed=False;self.closing=False;self.jobs={};self.events=queue.Queue();self.stop_event=threading.Event()
@@ -789,6 +790,7 @@ class StudioApp:
                     render_followed(self)
                     self.kick_restart_watcher();self.refresh_all_list()
             elif kind=='kick_live':
+                self._kick_mark_live(data)
                 self.kick_handle_live_started(data)
             elif kind=='kick_live_toast':
                 if (not self.closed and not self.closing
@@ -799,8 +801,9 @@ class StudioApp:
                         f"{data.get('author','')}\n{data.get('title','')}",
                         image_url=data.get('thumbnail') or data.get('icon') or None,
                         launch='nicoview://kick/'+data['slug'])
-                if not self.closed and not self.closing:
-                    self.kick_refresh_followed()
+                # Only this streamer changed: update its row instead of
+                # re-reading every followed page and reconnecting the watcher.
+                self._kick_mark_live(data)
             elif kind=='kick_updated':
                 self._apply_kick_stream_update(*data)
             elif kind=='kick_offline':
@@ -888,11 +891,11 @@ class StudioApp:
                     self.scheduling=False;self.events.put(('schedule_done',None))
             threading.Thread(target=run,daemon=True,name='official-search').start()
         if not self._kick_gamification_busy and self.kick_session_store.load():
+            # Hourly while playing or while the rewards window is open; the
+            # window's 更新 button, opening it and a claim still read at once.
             playing_kick=any(p.running for p in self.kick_players.values())
             rewards_open=bool(self.kick_rewards_window and self.kick_rewards_window.alive)
-            if playing_kick and now-self._kick_last_gamification_at>=60:
-                self.kick_refresh_gamification()
-            elif rewards_open and now-self._kick_last_gamification_at>=180:
+            if (playing_kick or rewards_open) and now-self._kick_last_gamification_at>=self.KICK_GAMIFICATION_SECONDS:
                 self.kick_refresh_gamification()
         self.root.after(1000,self.schedule_tick)
 
@@ -1283,6 +1286,20 @@ class StudioApp:
         self.kick_running()
         if self.kick_panel:self.kick_panel.refresh()
         self.refresh_all_list()
+
+    def _kick_mark_live(self,stream):
+        """Show a followed streamer as live from the push itself (no Kick requests)."""
+        if self.closed or self.closing or not isinstance(stream,dict):return
+        changed=False
+        for s in self.kick_followed:
+            if s.get('slug')!=stream.get('slug'):continue
+            if not s.get('is_live'):s['is_live']=True;changed=True
+            for key in ('title','thumbnail','icon','category'):
+                if stream.get(key) and s.get(key)!=stream[key]:s[key]=stream[key];changed=True
+        if changed:
+            self.kick_followed.sort(key=lambda s:(not s.get('is_live'),-int(s.get('viewers') or 0),
+                                                  str(s.get('author') or s.get('slug') or '').casefold()))
+            render_followed(self);self.refresh_all_list()
 
     def _apply_kick_stream_update(self,slug,info):
         """Live title/category change pushed by Kick for a followed or playing stream."""

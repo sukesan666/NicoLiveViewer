@@ -177,7 +177,7 @@ class KickDiscoveryWindowTests(KickUiTestCase):
         view.deliver(view._generation - 1, view._popular_loaded, POPULAR, '')
         self.assertEqual(view.tree.get_children(), ())
 
-    def test_search_results_preserve_empty_language_and_survive_auto_refresh(self):
+    def test_search_results_preserve_empty_language_and_the_list_never_refreshes_itself(self):
         view = self.open_window().popular_view
         view.language.set('ja')
         view.query.set('someone')
@@ -186,9 +186,12 @@ class KickDiscoveryWindowTests(KickUiTestCase):
                               'tags': [], 'is_live': True, 'icon': ''}])
         self.assertEqual(len(view.tree.get_children()), 1)
         self.assertIn('検索結果 1件', view.status.get())
+        self.assertFalse(hasattr(view, '_auto_refresh'))
         with patch.object(view, 'load_popular') as load:
-            view._auto_refresh()
+            view.after(50)  # a timed refresh would have been due at once with a 0 interval
+            view.update()
         load.assert_not_called()
+        self.assertEqual(len(view.tree.get_children()), 1)
 
 
 def _png():

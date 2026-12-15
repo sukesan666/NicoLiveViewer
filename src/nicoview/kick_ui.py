@@ -302,17 +302,7 @@ class KickPopularView(ttk.Frame):
             self._popular_loaded(list(streams))
         else:
             self._later(300, self.load_popular)
-        self._later(self._refresh_interval_ms(), self._auto_refresh)
-
-    def _refresh_minutes(self):
-        try:
-            mins = int((getattr(self.app, 'settings', {}) or {}).get('kick_popular_refresh_minutes', 5))
-        except (TypeError, ValueError):
-            mins = 5
-        return max(1, min(60, mins))
-
-    def _refresh_interval_ms(self):
-        return self._refresh_minutes() * 60000
+        # No timed refresh: the list is read on opening and with the 更新 button.
 
     def _later(self, delay, callback):
         def run():
@@ -321,11 +311,6 @@ class KickPopularView(ttk.Frame):
                 callback()
         timer = self.after(delay, run)
         self._timers.add(timer)
-
-    def _auto_refresh(self):
-        if not (self._is_search and self.query.get().strip()):
-            self.load_popular()
-        self._later(self._refresh_interval_ms(), self._auto_refresh)
 
     def close(self):
         self._closed = True
@@ -383,11 +368,7 @@ class KickPopularView(ttk.Frame):
         self._is_search = False
         self.popular = streams or []
         self.show_popular()
-        mins = self._refresh_minutes()
-        if mins == 5:
-            self.status.set(tr('Kickの人気配信 {0}件（5分ごとに自動更新）').format(len(self.popular)))
-        else:
-            self.status.set(tr('Kickの人気配信 {0}件（{1}分ごとに自動更新）').format(len(self.popular), mins))
+        self.status.set(tr('Kickの人気配信 {0}件（「更新」で最新にします）').format(len(self.popular)))
 
     def _search_loaded(self, streams):
         self._is_search = True

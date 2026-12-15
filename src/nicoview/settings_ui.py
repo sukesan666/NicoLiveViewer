@@ -268,7 +268,6 @@ class KickSettingsDialog(_SettingsBase):
         self._check(page,'kick_notify',tr('フォロー中の配信開始を通知（クリックで再生）'))
         self._check(page,'kick_watch_tracking',tr('MPC-BEでの再生中にKickの視聴時間（レベル・スタンプ報酬）を進める（要ログイン）'))
         self._check(page,'kick_auto_claim_rewards',tr('スタンプ報酬の視聴条件を達成したら自動で受け取って通知する'))
-        self._slider(page,'kick_popular_refresh_minutes',tr('人気配信一覧の自動更新間隔（分）'),1,60)
         lang_map={'':tr('すべて（指定なし）')}
         for code in KICK_LANGUAGES: lang_map[code]=code
         self._mapped_choice(page,'kick_default_language',tr('人気配信の既定の言語フィルタ'),lang_map)
@@ -370,8 +369,7 @@ class KickSettingsDialog(_SettingsBase):
         values=self._current_values()
         try:
             for key in ('kick_monitor','kick_comment_size','kick_comment_lanes',
-                        'kick_comment_opacity','kick_comment_outline','kick_comment_fps',
-                        'kick_popular_refresh_minutes'):
+                        'kick_comment_opacity','kick_comment_outline','kick_comment_fps'):
                 int(values[key])
             float(values['kick_comment_duration']); float(values['kick_comment_delay'])
             self.on_save(clean_settings(values))

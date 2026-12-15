@@ -464,3 +464,47 @@ class KickGamificationRefreshTests(unittest.TestCase):
                 import time
                 time.sleep(0.02)
         self.assertFalse(self.app._kick_gamification_busy)
+
+    def test_levels_and_rewards_are_read_again_only_once_an_hour(self):
+        class Player:
+            running = True
+        self.app.kick_players = {'someone': Player()}
+        calls = []
+        self.app.kick_refresh_gamification = lambda manual=False: calls.append(manual)
+        with patch('nicoview.studio_ui.time.time', return_value=10000.0):
+            self.app._kick_last_gamification_at = 10000.0 - 3599
+            self.app.schedule_tick()
+            self.assertEqual(calls, [])
+            self.app._kick_last_gamification_at = 10000.0 - 3600
+            self.app.schedule_tick()
+        self.assertEqual(calls, [False])
+        self.app.kick_players = {}
+
+
+class KickLiveStartTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = tk.Tk()
+        self.root.withdraw()
+        self.app = StudioApp(self.root, PreferenceStore(self.temp.name), FakeController, background=False)
+
+    def tearDown(self):
+        self.app.shutdown()
+        self.temp.cleanup()
+
+    def test_a_live_start_updates_that_row_without_reading_kick_again(self):
+        self.app.kick_followed = [
+            {'slug': 'a', 'author': 'A', 'title': 'old', 'is_live': True, 'viewers': 5},
+            {'slug': 'b', 'author': 'B', 'title': 'b', 'is_live': False, 'viewers': 0}]
+        refreshed, restarted = [], []
+        self.app.kick_refresh_followed = lambda: refreshed.append(1)
+        self.app.kick_restart_watcher = lambda: restarted.append(1)
+        self.app.notify_windows = lambda *a, **k: None
+        self.app.events.put(('kick_live_toast', {'slug': 'b', 'author': 'B', 'title': 'new title',
+                                                 'thumbnail': 'https://files.kick.com/t.jpg'}))
+        self.app.poll()
+        self.assertEqual(refreshed, [])
+        self.assertEqual(restarted, [])
+        b = next(s for s in self.app.kick_followed if s['slug'] == 'b')
+        self.assertTrue(b['is_live'])
+        self.assertEqual(b['title'], 'new title')

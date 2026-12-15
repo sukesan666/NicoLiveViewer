@@ -31,7 +31,6 @@ SLUG_RE = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_-]{0,63}')
 HEADERS = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
            'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36',
            'Accept': 'application/json'}
-POPULAR_REFRESH_SECONDS = 300
 
 # Kick's web player reports watch time over this websocket; the client
 # token is the public one shipped in kick.com's own scripts.
@@ -2401,6 +2400,11 @@ class KickViewerSession(threading.Thread):
 
     HANDSHAKE_SECONDS = 15
     PING_SECONDS = 30
+    # Failures in a row (each retried 5 s, 10 s, ... 60 s apart) before the
+    # session gives up for this playback. A connection that stayed up for
+    # HEALTHY_SECONDS was working, so its drop does not count.
+    MAX_FAILURES = 5
+    HEALTHY_SECONDS = 120
 
     def __init__(self, slug, cookies, is_watching, client_factory=None,
                  ws_factory=None, clock=time.monotonic):
@@ -2424,7 +2428,7 @@ class KickViewerSession(threading.Thread):
                 pass
 
     def run(self):
-        delay = 5
+        delay, failures = 5, 0
         while not self.stop_event.is_set():
             if not has_kick_session(self.cookies):
                 return
@@ -2432,14 +2436,21 @@ class KickViewerSession(threading.Thread):
                 if self.stop_event.wait(1.0):
                     return
                 continue
+            started = self.clock()
             try:
                 if self._session():
-                    delay = 5
+                    delay, failures = 5, 0
                     continue
             except KickLoginRequired:
                 return
             except Exception:
                 pass
+            if self.clock() - started >= self.HEALTHY_SECONDS:
+                delay, failures = 5, 0  # it worked for a while: not a failure
+            else:
+                failures += 1
+            if failures >= self.MAX_FAILURES:
+                return  # Kick keeps refusing: stop asking until the next playback
             if self.stop_event.wait(delay):
                 return
             delay = min(60, delay * 2)
