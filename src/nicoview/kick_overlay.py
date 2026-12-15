@@ -44,6 +44,7 @@ class EmoteStore:
     path(id) returns the cached file once it exists; request(id) queues a
     download. Failed ids are not retried during this run."""
 
+    IDLE_SECONDS = 30
     _shared = {}
     _shared_lock = threading.Lock()
 
@@ -84,7 +85,9 @@ class EmoteStore:
                 return
             self._pending.add(emote_id)
             self._queue.put(emote_id)
-            if not self._thread or not self._thread.is_alive():
+            # _run clears _thread under this lock before it exits, so an id
+            # queued here is always picked up by a running worker.
+            if self._thread is None:
                 self._thread = threading.Thread(target=self._run, daemon=True,
                                                 name='kick-emotes')
                 self._thread.start()
@@ -95,9 +98,13 @@ class EmoteStore:
     def _run(self):
         while True:
             try:
-                emote_id = self._queue.get(timeout=30)
+                emote_id = self._queue.get(timeout=self.IDLE_SECONDS)
             except queue.Empty:
-                return
+                with self._lock:
+                    if self._queue.empty():
+                        self._thread = None
+                        return
+                continue
             ok = False
             try:
                 data = self.fetch(emote_id)
@@ -777,8 +784,6 @@ class _GdipCanvas:
             self.gdip.GdipDisposeImage(image)
             self.images[emote_id] = None
             return None
-        if len(self.images) > 400:
-            self._dispose_images()
         self.images[emote_id] = (image, w.value, h.value)
         return self.images[emote_id]
 
@@ -822,6 +827,10 @@ class _GdipCanvas:
         if not self.bits.value or not self.gp_bitmap.value:
             return
         ctypes.memset(self.bits.value, 0, width * height * 4)
+        # Trim the stamp cache between frames, never while a line is being
+        # laid out: its runs may hold images that would be freed.
+        if len(self.images) > 400:
+            self._dispose_images()
         if items:
             graphics = ctypes.c_void_p()
             if self.gdip.GdipGetImageGraphicsContext(self.gp_bitmap, ctypes.byref(graphics)) == 0:

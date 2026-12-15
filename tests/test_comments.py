@@ -89,3 +89,28 @@ class ColorTests(unittest.TestCase):
         c=self.decode(field(4,b'\x08'+vi(256)))
         self.assertEqual((c.text,c.color),('color','FFFFFF'))
         self.assertEqual(self.decode(field(4,b'\xff')).color,'FFFFFF')
+
+
+class GiftTests(unittest.TestCase):
+    def wrap(self, kind, body):
+        return field(1,field(1,b'G1'))+field(2,field(kind,body))
+
+    def test_gift_becomes_a_flowing_line(self):
+        gift=(field(1,b'item1')+vi(2*8)+vi(12345)+field(3,'かかし'.encode())+vi(4*8)+vi(500)
+              +field(5,'がんばれ'.encode())+field(6,'たこ焼き'.encode()))
+        comment=decode_comment(self.wrap(8,gift))
+        self.assertEqual(comment.id,'G1')
+        self.assertEqual(comment.text,'【ギフト】かかしさんがたこ焼き（500pt）を贈りました「がんばれ」')
+        self.assertEqual(comment.color,'FFC000')
+        minimal=decode_comment(self.wrap(8,vi(4*8)+vi(0)))
+        self.assertEqual(minimal.text,'【ギフト】名無しさんがギフトを贈りました')
+
+    def test_nicoad_uses_its_own_message(self):
+        line='【ニコニ広告】かかしさんが800ptニコニ広告しました'
+        nicoad=field(2,vi(1*8)+vi(426000)+field(2,line.encode()))
+        comment=decode_comment(self.wrap(9,nicoad))
+        self.assertEqual((comment.text,comment.color),(line,'FF9900'))
+        self.assertIsNone(decode_comment(self.wrap(9,b'')))
+
+    def test_other_messages_are_still_ignored(self):
+        self.assertIsNone(decode_comment(self.wrap(13,field(1,b'game'))))

@@ -1090,6 +1090,9 @@ class StudioApp:
         self.kick_running()
         slug=stream['slug']
         existing=self.kick_players.get(slug)
+        if existing and existing.running and existing.state=='ended':
+            # Ended but left open (close on end is off): replace it.
+            self.kick_players.pop(slug,None);existing.stop();existing=None
         if existing and existing.running:
             self.status.set(tr('このKick配信は再生中です。'));return
         is_first=len(self.kick_players)==0

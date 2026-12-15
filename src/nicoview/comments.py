@@ -100,16 +100,68 @@ def decode_color(modifier):
         return 'FFFFFF'
 
 
+GIFT_COLOR='FFC000'
+NICOAD_COLOR='FF9900'
+
+
+def _string(value):
+    if not isinstance(value,bytes):return ''
+    try:text=value.decode('utf-8')
+    except UnicodeDecodeError:return ''
+    return text.strip() if text.isprintable() else ''
+
+
+def _first_string(message,depth=0):
+    """The first readable text in a protobuf message (nested once)."""
+    for value in message.values():
+        text=_string(value)
+        if text:return text
+    if depth<1:
+        for value in message.values():
+            if isinstance(value,bytes):
+                try:text=_first_string(fields(value),depth+1)
+                except ValueError:continue
+                if text:return text
+    return ''
+
+
+def gift_text(gift):
+    """NDGR Gift: 3 advertiser_name, 4 point, 5 message, 6 item_name."""
+    name=_string(gift.get(3)) or '名無し'
+    item=_string(gift.get(6)) or 'ギフト'
+    point=gift.get(4)
+    text=f'【ギフト】{name}さんが{item}'+(f'（{point}pt）' if isinstance(point,int) and point>0 else '')+'を贈りました'
+    extra=_string(gift.get(5))
+    return text+(f'「{extra}」' if extra else '')
+
+
+def nicoad_text(nicoad):
+    """NDGR Nicoad carries a ready-made line such as
+    【ニコニ広告】〇〇さんが800ptニコニ広告しました."""
+    text=_first_string(nicoad)
+    if not text:return ''
+    return text if text.startswith('【') else '【ニコニ広告】'+text
+
+
 def decode_comment(data):
     f=fields(data)
     if 2 not in f: return None
     if not isinstance(f[2],bytes): return None
     message=fields(f[2]); chat=message.get(1, message.get(20))
-    if not isinstance(chat,bytes): return None
+    special=''
+    if not isinstance(chat,bytes):
+        # Gifts (8) and Nico ads (9) are flowed as one line of text: the
+        # official animations cannot be reproduced in the player.
+        try:
+            if isinstance(message.get(8),bytes):special=gift_text(fields(message[8]));color=GIFT_COLOR
+            elif isinstance(message.get(9),bytes):special=nicoad_text(fields(message[9]));color=NICOAD_COLOR
+        except ValueError:special=''
+        if not special:return None
+        chat=b''
     chat_fields=fields(chat)
     content=chat_fields.get(1,b'')
     if not isinstance(content,bytes): return None
-    text=content.decode('utf-8',errors='replace')[:1000]
+    text=(special or content.decode('utf-8',errors='replace'))[:1000]
     if not text: return None
     raw_meta=f.get(1,b'')
     meta=fields(raw_meta) if isinstance(raw_meta,bytes) else {}
@@ -127,7 +179,7 @@ def decode_comment(data):
     stamp=fields(raw_stamp) if isinstance(raw_stamp,bytes) else {}
     sec,nsec=stamp.get(1,0),stamp.get(2,0)
     timestamp=sec+nsec/1e9 if stamp and isinstance(sec,int) and isinstance(nsec,int) else None
-    return Comment(ident,text,time.monotonic(),decode_color(chat_fields.get(7,b'')),user,position,timestamp)
+    return Comment(ident,text,time.monotonic(),color if special else decode_color(chat_fields.get(7,b'')),user,position,timestamp)
 
 
 class RecentIDs:

@@ -1042,3 +1042,22 @@ class KickPostTests(unittest.TestCase):
             {'name': 'Global', 'emotes': [{'id': '37226', 'name': 'KEKW', 'subscribers_only': False}]}])
         self.assertEqual(kick.expand_emote_names('lol :KEKW: :nope: 12:30:00', {'KEKW': '37226'}),
                          'lol [emote:37226:KEKW] :nope: 12:30:00')
+
+
+class KickEmoteWorkerTests(unittest.TestCase):
+    def test_ids_requested_after_the_worker_idles_out_are_still_downloaded(self):
+        import tempfile
+        from nicoview import kick_overlay
+        png = solid_png(1, 1, (0, 0, 0))
+        with tempfile.TemporaryDirectory() as temp:
+            store = kick_overlay.EmoteStore(temp, fetch=lambda emote_id: png)
+            store.IDLE_SECONDS = 0.05
+            for emote_id in ('1', '2'):
+                store.request(emote_id)
+                deadline = time.time() + 5
+                while not store.path(emote_id) and time.time() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(store.path(emote_id))
+                while store._thread is not None and time.time() < deadline:
+                    time.sleep(0.01)
+                self.assertIsNone(store._thread)  # the worker exited cleanly

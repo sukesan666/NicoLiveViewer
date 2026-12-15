@@ -388,6 +388,29 @@ class KickPlayerEventTests(unittest.TestCase):
         self.assertIn('再接続', self.app.status.get())
         self.assertEqual(self.app.kick_running()[0][1]['state'], 'reconnecting')
 
+    def test_an_ended_stream_left_open_can_be_played_again(self):
+        old = self.player(state='ended')
+        self.app.kick_players['someone'] = old
+        started = []
+
+        class Player:
+            def __init__(self, stream, *args, **kwargs):
+                self.stream, self.running, self.state, self.warnings = stream, False, 'playing', []
+
+            def start(self):
+                self.running = True
+                started.append(self)
+                return self
+
+            def stop(self):
+                self.running = False
+        with patch('nicoview.studio_ui.KickPlayer', Player), \
+                patch.object(self.app, 'notify_windows', lambda *a, **k: None):
+            self.app.kick_start_player({'slug': 'someone', 'author': 'Someone'})
+        self.assertFalse(old.running)
+        self.assertEqual(len(started), 1)
+        self.assertIs(self.app.kick_players['someone'], started[0])
+
     def test_ended_message_survives_cleanup_and_stale_players_are_ignored(self):
         player = self.player(running=False, state='ended')
         self.app.kick_players['someone'] = player
