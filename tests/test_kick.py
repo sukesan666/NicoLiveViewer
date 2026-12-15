@@ -672,6 +672,34 @@ class KickMpcAndDialogTests(unittest.TestCase):
         self.assertEqual([e['title'] for e in live_events], ['1枠目', '2枠目'])
         self.assertEqual(offline_events, ['alice'])
 
+    def test_live_watcher_reports_reconnects_but_not_the_first_connection(self):
+        reconnects = []
+        watcher = kick.KickLiveWatcher(
+            [{'slug': 'alice', 'channel_id': 42, 'is_live': False, 'title': 'alice'}],
+            lambda _s: None, on_reconnect=lambda: reconnects.append(1))
+
+        class FakeSocket:
+            def settimeout(self, _t):
+                pass
+
+            def send(self, _msg):
+                pass
+
+            def recv(self):
+                raise kick.websocket.WebSocketConnectionClosedException()
+
+            def close(self):
+                pass
+
+        with patch.object(kick, 'pusher_connection', return_value={'key': 'abcdef01', 'cluster': 'us2'}), \
+             patch('nicoview.kick.websocket.create_connection', side_effect=lambda *a, **k: FakeSocket()):
+            for _ in range(3):
+                try:
+                    watcher._session()
+                except Exception:
+                    pass
+        self.assertEqual(len(reconnects), 2)
+
 
     def test_malformed_payloads_do_not_crash(self):
         # Invalid port in a thumbnail/playback URL must be rejected, not raise.

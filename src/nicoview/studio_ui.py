@@ -85,6 +85,7 @@ def check_resources(settings,mode,active_count=0,player_count=0,local_path=''):
 
 class StudioApp:
     KICK_GAMIFICATION_SECONDS=3600
+    KICK_CATCHUP_SECONDS=300  # at most one followed re-read per 5 minutes after reconnects
     def __init__(self,root,store=None,controller_factory=Controller,background=True):
         self.root=root;self.store=store or PreferenceStore();self.controller_factory=controller_factory
         self.closed=False;self.closing=False;self.jobs={};self.events=queue.Queue();self.stop_event=threading.Event()
@@ -102,6 +103,7 @@ class StudioApp:
         self.kick_followed=[];self.kick_tracker=LiveStartTracker();self._kick_connecting=set()
         self.kick_gamification=None;self.kick_rewards_window=None;self._kick_known_level=0
         self._kick_claiming_ids=set();self._kick_auto_claim_tried=set();self._kick_notified_claimable=set()
+        self._kick_catchup_due=0.0;self._kick_last_catchup_at=0.0;self._kick_catchup_busy=False
         self._kick_last_gamification_at=0.0;self._kick_gamification_busy=False;self._kick_gamification_again=False
         self.settings_dialog=None;self.kick_settings_dialog=None
         self.kick_session_store=None  # set after store is known below
@@ -806,6 +808,15 @@ class StudioApp:
                 self._kick_mark_live(data)
             elif kind=='kick_updated':
                 self._apply_kick_stream_update(*data)
+            elif kind=='kick_watch_reconnected':
+                # Starts during the gap were not pushed: re-read the list once
+                # (spaced out so a flapping connection cannot repeat it).
+                now=time.time()
+                if not self._kick_catchup_due:
+                    self._kick_catchup_due=max(now,self._kick_last_catchup_at+self.KICK_CATCHUP_SECONDS)
+                if now>=self._kick_catchup_due:self.kick_catch_up()
+            elif kind=='kick_catchup':
+                self._handle_kick_catch_up(*data)
             elif kind=='kick_offline':
                 changed=False
                 for s in self.kick_followed:
@@ -890,6 +901,7 @@ class StudioApp:
                     if catalog:catalog.close()
                     self.scheduling=False;self.events.put(('schedule_done',None))
             threading.Thread(target=run,daemon=True,name='official-search').start()
+        if self._kick_catchup_due and now>=self._kick_catchup_due:self.kick_catch_up()
         if not self._kick_gamification_busy and self.kick_session_store.load():
             # Hourly while playing or while the rewards window is open; the
             # window's 更新 button, opening it and a claim still read at once.
@@ -1530,6 +1542,37 @@ class StudioApp:
                 client.close()
         threading.Thread(target=work,daemon=True,name='kick-followed').start()
 
+    def kick_catch_up(self):
+        """After the live watcher reconnected: one followed read to pick up starts missed meanwhile."""
+        self._kick_catchup_due=0.0
+        cookies=self.kick_session_store.load()
+        if not cookies or self._kick_catchup_busy or self.closed or self.closing:return
+        self._kick_catchup_busy=True;self._kick_last_catchup_at=time.time()
+        def work():
+            client=None
+            try:
+                client=KickClient(cookies)
+                self.events.put(('kick_catchup',(client.followed(),'')))
+            except Exception as exc:
+                self.events.put(('kick_catchup',(None,str(exc))))
+            finally:
+                if client:client.close()
+        threading.Thread(target=work,daemon=True,name='kick-catch-up').start()
+
+    def _handle_kick_catch_up(self,streams,error):
+        self._kick_catchup_busy=False
+        if self.closed or self.closing or error or streams is None:return
+        before={s.get('slug'):bool(s.get('is_live')) for s in self.kick_followed}
+        # Only streamers known as offline before: an empty old list (never
+        # read) must not toast everyone who is live right now.
+        started=[s for s in streams if s.get('is_live') and before.get(s.get('slug')) is False]
+        self.kick_followed=list(streams)
+        render_followed(self)
+        # The new watcher starts from this list, so its live set is current.
+        self.kick_restart_watcher();self.refresh_all_list()
+        for stream in started:
+            self.kick_handle_live_started(stream)
+
     def kick_toggle_notify(self,slug):
         disabled=set(self.settings.get('kick_follow_disabled',[]))
         if slug in disabled:disabled.discard(slug)
@@ -1560,7 +1603,8 @@ class StudioApp:
             targets,
             lambda stream:self.events.put(('kick_live',stream)),
             on_offline=lambda slug:self.events.put(('kick_offline',slug)),
-            on_update=lambda slug,info:self.events.put(('kick_updated',(slug,info))))
+            on_update=lambda slug,info:self.events.put(('kick_updated',(slug,info))),
+            on_reconnect=lambda:self.events.put(('kick_watch_reconnected',None)))
         self.kick_watcher.start()
 
     def kick_handle_live_started(self,stream):

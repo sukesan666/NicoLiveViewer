@@ -2549,7 +2549,8 @@ class KickLiveWatcher(threading.Thread):
     and/or auto-start, decided by the caller). This replaces
     polling, which Kick's terms and rate limits make risky."""
 
-    def __init__(self, streams, on_live, client=None, on_offline=None, on_update=None):
+    def __init__(self, streams, on_live, client=None, on_offline=None, on_update=None,
+                 on_reconnect=None):
         super().__init__(daemon=True, name='kick-live-watch')
         seen = set()
         self.streams = []
@@ -2561,6 +2562,10 @@ class KickLiveWatcher(threading.Thread):
         self.on_live = on_live
         self.on_offline = on_offline
         self.on_update = on_update
+        # Pusher does not replay events missed while disconnected: tell the
+        # caller when a later connection is up so it can catch up once.
+        self.on_reconnect = on_reconnect
+        self._connections = 0
         self._owns_client = client is None
         self.client = client or KickClient()
         self.stop_event = threading.Event()
@@ -2610,6 +2615,9 @@ class KickLiveWatcher(threading.Thread):
                     by_channel[name] = stream
                     socket.send(json.dumps({'event': 'pusher:subscribe',
                                             'data': {'channel': name}}))
+            self._connections += 1
+            if self._connections > 1 and self.on_reconnect and not self.stop_event.is_set():
+                self.on_reconnect()
             while not self.stop_event.is_set():
                 try:
                     raw_msg = socket.recv()

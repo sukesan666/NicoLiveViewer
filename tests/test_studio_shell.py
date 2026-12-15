@@ -508,3 +508,34 @@ class KickLiveStartTests(unittest.TestCase):
         b = next(s for s in self.app.kick_followed if s['slug'] == 'b')
         self.assertTrue(b['is_live'])
         self.assertEqual(b['title'], 'new title')
+
+    def test_after_a_reconnect_the_list_is_read_once_and_missed_starts_are_picked_up(self):
+        self.app.kick_followed = [
+            {'slug': 'a', 'author': 'A', 'title': 'a', 'is_live': True, 'viewers': 5},
+            {'slug': 'b', 'author': 'B', 'title': 'b', 'is_live': False, 'viewers': 0}]
+        reads, restarted, started = [], [], []
+        self.app.kick_catch_up = lambda: (reads.append(1), setattr(self.app, '_kick_catchup_due', 0.0),
+                                          setattr(self.app, '_kick_last_catchup_at', 1000.0))
+        self.app.kick_restart_watcher = lambda: restarted.append(1)
+        self.app.kick_handle_live_started = lambda s: started.append(s['slug'])
+        with patch('nicoview.studio_ui.time.time', return_value=1000.0):
+            self.app.events.put(('kick_watch_reconnected', None))
+            self.app.events.put(('kick_watch_reconnected', None))  # flapping: no second read now
+            self.app.poll()
+        self.assertEqual(reads, [1])
+        self.assertTrue(self.app._kick_catchup_due >= 1300.0)
+        self.app._handle_kick_catch_up([
+            {'slug': 'a', 'author': 'A', 'title': 'a', 'is_live': True, 'viewers': 5},
+            {'slug': 'b', 'author': 'B', 'title': 'b2', 'is_live': True, 'viewers': 1},
+            {'slug': 'c', 'author': 'C', 'title': 'c', 'is_live': True, 'viewers': 1}], '')
+        self.assertEqual(started, ['b'])  # a was already live; c was not known before
+        self.assertEqual(restarted, [1])
+        self.assertTrue(next(s for s in self.app.kick_followed if s['slug'] == 'b')['is_live'])
+
+    def test_a_catch_up_with_no_earlier_list_does_not_toast_everyone(self):
+        started = []
+        self.app.kick_followed = []
+        self.app.kick_restart_watcher = lambda: None
+        self.app.kick_handle_live_started = lambda s: started.append(s['slug'])
+        self.app._handle_kick_catch_up([{'slug': 'a', 'author': 'A', 'title': 'a', 'is_live': True, 'viewers': 1}], '')
+        self.assertEqual(started, [])
