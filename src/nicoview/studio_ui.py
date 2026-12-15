@@ -1095,7 +1095,7 @@ class StudioApp:
                 if player.running:
                     active_kick.add(slug)
                     state=tr(kick_state_label(player.state))
-                    if not player.comments_visible:state+='（'+tr('コメント非表示')+'）'
+                    if not getattr(player,'comments_visible',True):state+='（'+tr('コメント非表示')+'）'
                     tree.insert('','end',iid='kickplay:'+slug,values=(
                         'Kick',player.stream.get('author',''),
                         kick_stream_title(player.stream),state))
@@ -1135,7 +1135,7 @@ class StudioApp:
         elif row.startswith('kickplay:'):
             slug=row[9:]
             player=self.kick_players.get(slug)
-            menu.add_command(label=tr('コメントを隠す') if not player or player.comments_visible else tr('コメントを表示'),command=lambda s=slug:self.kick_toggle_stream_comments(s))
+            menu.add_command(label=tr('コメントを隠す') if not player or getattr(player,'comments_visible',True) else tr('コメントを表示'),command=lambda s=slug:self.kick_toggle_stream_comments(s))
             menu.add_command(label=tr('既定のブラウザで表示する'),command=lambda s=slug:webbrowser.open('https://kick.com/'+s))
             menu.add_separator()
             menu.add_command(label=tr('停止'),command=lambda s=slug:self.kick_stop(s))
@@ -1289,7 +1289,7 @@ class StudioApp:
         if ended:
             self._kick_restore_svp_after_all_stopped()
             self.update_sleep();self.refresh_all_list()
-        return [(slug,dict(player.stream,state=player.state,comments_visible=player.comments_visible))
+        return [(slug,dict(player.stream,state=player.state,comments_visible=getattr(player,'comments_visible',True)))
                 for slug,player in self.kick_players.items()]
 
     def kick_toggle_stream_comments(self,slug):
