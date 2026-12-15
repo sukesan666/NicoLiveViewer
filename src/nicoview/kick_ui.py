@@ -617,9 +617,14 @@ class KickPanel(ttk.Frame):
         nav.pack(fill='x', pady=(12, 20))
         ttk.Button(nav, text=tr('番組を探す'),
                    command=app.open_kick_discovery).pack(side='left', padx=(0, 8))
+        ttk.Button(nav, text=tr('スタンプ報酬・レベル'),
+                   command=getattr(app, 'open_kick_rewards', lambda: None)).pack(side='left', padx=(0, 8))
         ttk.Button(nav, text=tr('Kick専用設定'),
                    command=getattr(app, 'open_kick_settings', lambda: None)).pack(side='left', padx=(0, 8))
         ttk.Button(nav, text=tr('Kickにログイン'), command=app.kick_login).pack(side='right')
+        self.gamification_var = tk.StringVar(self, value='')
+        ttk.Label(self, textvariable=self.gamification_var, style='Muted.TLabel',
+                  wraplength=920).pack(anchor='w', pady=(0, 6))
         ttk.Label(self, text=tr('再生中'), font=(family, 13, 'bold')).pack(anchor='w', pady=(0, 8))
 
         footer = ttk.Frame(self)
@@ -643,8 +648,18 @@ class KickPanel(ttk.Frame):
                   wraplength=950).pack(anchor='w', pady=(6, 0))
         self._shown = None
         self._closed = False
+        if getattr(app, 'kick_gamification', None):
+            self.set_gamification(app.kick_gamification)
         self.bind('<Destroy>', lambda e: self.close() if e.widget is self else None, add='+')
         self._timer = self.after(0, self._tick)
+
+    def set_gamification(self, overview):
+        if self._closed:
+            return
+        try:
+            self.gamification_var.set(format_gamification_summary(overview))
+        except tk.TclError:
+            pass
 
     def play_url(self):
         slug = parse_slug(self.url.get())
@@ -1069,6 +1084,299 @@ class KickDiscoveryWindow:
     def close(self):
         self.popular_view.close()
         self.followed_view.icons.close()
+        try:
+            self.window.destroy()
+        except tk.TclError:
+            pass
+
+
+def format_gamification_summary(overview):
+    """Concise level / streak / stamp reward line for KickPanel."""
+    if not isinstance(overview, dict) or not isinstance(overview.get('level'), dict):
+        return ''
+    lvl = overview['level']
+    streak = overview.get('streak') if isinstance(overview.get('streak'), dict) else {}
+    head = tr('Lv.{0}（{1}%）・連続 {2}日').format(
+        lvl.get('level', 0), lvl.get('level_percent', 0), streak.get('current_streak', 0))
+    challenges = overview.get('challenges') or []
+    claimable = [c for c in challenges if c.get('status') == 'claimable']
+    in_progress = [c for c in challenges if c.get('status') == 'in_progress']
+    if claimable:
+        tail = tr('受け取れるスタンプ報酬 {0}件！').format(len(claimable))
+    elif in_progress:
+        rem = min(max(1, int(c.get('threshold', 1)) - int(c.get('progress', 0))) for c in in_progress)
+        tail = tr('次のスタンプ報酬まであと {0}分').format(rem)
+    elif challenges:
+        tail = tr('現在のスタンプ報酬はすべて受取済')
+    else:
+        return head
+    return f'{head} ｜ {tail}'
+
+
+class KickRewardsWindow:
+    """Kick global level, streak, and daily / weekly / event stamp rewards."""
+
+    SIZE = (780, 600)
+
+    def __init__(self, root, app):
+        self.app = app
+        self.closed = False
+        self._images = {}
+        self._targets = {}
+        self._results = queue.Queue()
+        self._cancel = threading.Event()
+        self._timers = set()
+        self.window = tk.Toplevel(root)
+        self.window.title(tr('Kick — スタンプ報酬・レベル'))
+        self.window.geometry('{0}x{1}'.format(*self.SIZE))
+        self.window.minsize(640, 440)
+        self.window.protocol('WM_DELETE_WINDOW', self.close)
+
+        content = ttk.Frame(self.window, padding=12)
+        content.pack(fill='both', expand=True)
+
+        bar = ttk.Frame(content)
+        bar.pack(fill='x', pady=(0, 8))
+        ttk.Button(bar, text=tr('更新'),
+                   command=lambda: getattr(app, 'kick_refresh_gamification', lambda **_: None)(manual=True)
+                   ).pack(side='left', padx=(0, 10))
+        auto_val = bool((getattr(app, 'settings', {}) or {}).get('kick_auto_claim_rewards', True))
+        self.auto_claim_var = tk.BooleanVar(self.window, value=auto_val)
+        ttk.Checkbutton(bar, text=tr('達成時に自動で受け取って通知する'),
+                        variable=self.auto_claim_var,
+                        command=self._toggle_auto_claim).pack(side='left')
+        ttk.Button(bar, text=tr('ブラウザでKickを開く'),
+                   command=lambda: webbrowser.open('https://kick.com/')).pack(side='right')
+
+        self.status = tk.StringVar(self.window, value=tr('スタンプ報酬を読み込んでいます…'))
+        ttk.Label(content, textvariable=self.status, style='Muted.TLabel',
+                  wraplength=720).pack(anchor='w', pady=(0, 8))
+
+        family = tkfont.nametofont('TkDefaultFont').actual('family')
+        header = ttk.LabelFrame(content, text=tr('レベル・連続視聴'), padding=10)
+        header.pack(fill='x', pady=(0, 10))
+        hrow = ttk.Frame(header)
+        hrow.pack(fill='x')
+        self.badge_label = ttk.Label(hrow, text='')
+        self.badge_label.pack(side='left', padx=(0, 10))
+        hinfo = ttk.Frame(hrow)
+        hinfo.pack(side='left', fill='x', expand=True)
+        self.level_var = tk.StringVar(self.window, value=tr('未ログイン'))
+        ttk.Label(hinfo, textvariable=self.level_var, font=(family, 14, 'bold')).pack(anchor='w')
+        self.xp_bar = ttk.Progressbar(hinfo, maximum=100, value=0)
+        self.xp_bar.pack(fill='x', pady=(4, 4))
+        self.xp_var = tk.StringVar(self.window, value='')
+        ttk.Label(hinfo, textvariable=self.xp_var, style='Muted.TLabel').pack(anchor='w')
+
+        self.page = ScrollPage(content)
+        self.page.pack(fill='both', expand=True)
+        fit_window(self.window, *self.SIZE, flex=self.page)
+        self._later(120, self._deliver_images)
+        if getattr(app, 'kick_gamification', None):
+            self.set_overview(app.kick_gamification)
+
+    def _later(self, ms, cb):
+        if self.closed:
+            return
+        def run():
+            self._timers.discard(timer)
+            if not self.closed:
+                cb()
+        try:
+            timer = self.window.after(ms, run)
+        except tk.TclError:
+            self.closed = True
+            return
+        self._timers.add(timer)
+
+    def _toggle_auto_claim(self):
+        setter = getattr(self.app, 'kick_set_auto_claim', None)
+        if setter:
+            setter(bool(self.auto_claim_var.get()))
+
+    def _claim(self, challenge_id, challenge):
+        claimer = getattr(self.app, 'kick_claim_reward', None)
+        if claimer:
+            claimer(challenge_id, challenge=challenge, auto=False)
+
+    def set_error(self, text):
+        if self.closed:
+            return
+        try:
+            self.status.set(tr(text)[:300])
+        except tk.TclError:
+            pass
+
+    def _request_images(self, pairs):
+        self._cancel.set()
+        self._cancel = cancel = threading.Event()
+        self._targets = {}
+        wanted = []
+        for widget, url in pairs:
+            if not url:
+                continue
+            self._targets.setdefault(url, []).append(widget)
+            if url in self._images:
+                try:
+                    widget.configure(image=self._images[url])
+                except tk.TclError:
+                    pass
+            elif url not in wanted:
+                wanted.append(url)
+        if not wanted:
+            return
+        ffmpeg = (getattr(self.app, 'settings', {}) or {}).get('ffmpeg_path', '')
+        size = max(24, int(44 * zoom_factor(self.window)))
+
+        def work():
+            for url in wanted:
+                if cancel.is_set():
+                    return
+                try:
+                    raw = thumbnail_bytes(url, cancel=cancel)
+                except Exception:
+                    raw = None
+                if not raw or cancel.is_set():
+                    continue
+                png = icon_png(raw, ffmpeg, size) if ffmpeg else None
+                if not png and raw.startswith((b'\x89PNG\r\n\x1a\n', b'GIF87a', b'GIF89a')):
+                    png = raw
+                if png:
+                    self._results.put((url, png, size))
+        threading.Thread(target=work, daemon=True, name='kick-reward-imgs').start()
+
+    def _deliver_images(self):
+        if self.closed:
+            return
+        for _ in range(20):
+            try:
+                url, raw, size = self._results.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                photo = self._images.get(url) or tk.PhotoImage(data=raw, master=self.window)
+                factor = max(1, -(-max(photo.width(), photo.height()) // size))
+                if factor > 1:
+                    photo = photo.subsample(factor)
+            except tk.TclError:
+                continue
+            self._images[url] = photo
+            for widget in self._targets.get(url, ()):
+                try:
+                    if widget.winfo_exists():
+                        widget.configure(image=photo)
+                except tk.TclError:
+                    pass
+        self._later(150, self._deliver_images)
+
+    def set_overview(self, overview, claiming_ids=None):
+        if self.closed:
+            return
+        claiming_ids = set(claiming_ids or ())
+        for child in list(self.page.inner.winfo_children()):
+            child.destroy()
+        if not isinstance(overview, dict) or not isinstance(overview.get('level'), dict):
+            self.level_var.set(tr('未ログイン'))
+            self.xp_bar.configure(value=0)
+            self.xp_var.set('')
+            self.status.set(tr('Kickにログインするとレベルとスタンプ報酬を確認・受け取りできます。'))
+            self.page.refresh()
+            return
+        lvl = overview['level']
+        streak = overview.get('streak') if isinstance(overview.get('streak'), dict) else {}
+        prog = int(lvl.get('progress_xp', 0))
+        rem = int(lvl.get('xp_to_next_level', 0))
+        self.level_var.set(f"Lv.{lvl.get('level', 0)}   " + tr('連続 {0}日').format(streak.get('current_streak', 0)))
+        self.xp_bar.configure(maximum=100, value=int(lvl.get('level_percent', 0)))
+        self.xp_var.set(tr('現在 {0} / {1} XP（次のレベルまであと {2} XP）').format(prog, prog + rem, rem))
+        self.status.set(format_gamification_summary(overview))
+
+        image_pairs = [(self.badge_label, lvl.get('badge_url', ''))]
+        challenges = overview.get('challenges') or []
+        if not challenges:
+            ttk.Label(self.page.inner, text=tr('表示できるスタンプ報酬はありません。'),
+                      padding=12).pack(anchor='w')
+        for ch in challenges:
+            if ch.get('featured'):
+                kind = tr('イベント限定')
+            elif ch.get('recurrence') == 'daily':
+                kind = tr('毎日')
+            elif ch.get('recurrence') == 'weekly':
+                kind = tr('毎週')
+            else:
+                kind = tr('報酬')
+            card = ttk.LabelFrame(self.page.inner, text=f'[{kind}] {ch["name"]}', padding=8)
+            card.pack(fill='x', pady=(0, 8))
+            row = ttk.Frame(card)
+            row.pack(fill='x')
+            left = ttk.Frame(row)
+            left.pack(side='left', fill='x', expand=True, padx=(0, 10))
+            p, t = int(ch.get('progress', 0)), max(1, int(ch.get('threshold', 1)))
+            ttk.Progressbar(left, maximum=t, value=min(p, t)).pack(fill='x', pady=(0, 4))
+            if ch.get('status') == 'in_progress':
+                ptxt = tr('{0} / {1} 分（あと {2} 分）').format(p, t, max(0, t - p))
+            else:
+                ptxt = tr('{0} / {1} 分').format(p, t)
+            ttk.Label(left, text=ptxt, style='Muted.TLabel').pack(anchor='w')
+
+            right = ttk.Frame(row)
+            right.pack(side='right')
+            st = ch.get('status', '')
+            if st == 'claimable':
+                busy = ch['id'] in claiming_ids
+                btn = ttk.Button(
+                    right,
+                    text=tr('受取中…') if busy else tr('受け取る'),
+                    style='Accent.TButton',
+                    state='disabled' if busy else 'normal',
+                    command=lambda cid=ch['id'], c=ch: self._claim(cid, c))
+                btn.pack(side='right')
+            elif st == 'claimed':
+                thumb = ttk.Label(right, text='')
+                thumb.pack(side='left', padx=(0, 6))
+                if ch.get('winner_thumbnail'):
+                    image_pairs.append((thumb, ch['winner_thumbnail']))
+                rarity = (ch.get('winner_rarity') or '').upper()
+                bonus = int(ch.get('bonus_minutes') or 0)
+                if rarity and bonus:
+                    label = tr('受取済（{0}・重複ボーナス +{1}分 XP）').format(rarity, bonus)
+                elif bonus:
+                    label = tr('受取済（重複ボーナス +{0}分 XP）').format(bonus)
+                elif rarity:
+                    label = tr('受取済（{0}）').format(rarity)
+                else:
+                    label = tr('受取済')
+                ttk.Label(right, text=label).pack(side='left')
+            else:
+                ttk.Label(right, text=tr('視聴中'), style='Muted.TLabel').pack(side='right')
+        self.page.refresh()
+        self._request_images(image_pairs)
+
+    @property
+    def alive(self):
+        if self.closed:
+            return False
+        try:
+            return bool(self.window.winfo_exists())
+        except tk.TclError:
+            return False
+
+    def show(self):
+        self.window.deiconify()
+        self.window.lift()
+        self.window.focus_force()
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        self._cancel.set()
+        for timer in list(self._timers):
+            try:
+                self.window.after_cancel(timer)
+            except tk.TclError:
+                pass
+        self._timers.clear()
         try:
             self.window.destroy()
         except tk.TclError:

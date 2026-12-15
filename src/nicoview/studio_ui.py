@@ -36,7 +36,8 @@ from .push_registration import FollowSubscriptions, session_fingerprint
 from .kick import (KickClient, KickError, KickLiveWatcher, KickLoginRequired, KickPlayer, best_variant_url,
                    KickSessionStore, configure_mpc_be, find_mpc_be, is_mpc_be_running, kick_live_actions,
                    kick_watch_targets, parse_slug, start_svp_manager)
-from .kick_ui import KickDiscoveryWindow, KickPanel, kick_state_label, kick_stream_title, render_followed, show_followed_error
+from .kick_ui import (KickDiscoveryWindow, KickPanel, KickRewardsWindow, kick_state_label,
+                      kick_stream_title, render_followed, show_followed_error)
 
 MODE={'play':'再生','record':'録画','both':'再生＋録画'}
 STATE={'waiting':'待機','queued':'起動待ち','started':'実行済み','ended':'終了','disabled':'無効'}
@@ -98,6 +99,9 @@ class StudioApp:
         self.live_start_tracker=LiveStartTracker()
         self.kick_panel=None;self.kick_players={};self.game_windows={};self.kick_watcher=None;self.kick_discovery=None
         self.kick_followed=[];self.kick_tracker=LiveStartTracker();self._kick_connecting=set()
+        self.kick_gamification=None;self.kick_rewards_window=None;self._kick_known_level=0
+        self._kick_claiming_ids=set();self._kick_auto_claim_tried=set();self._kick_notified_claimable=set()
+        self._kick_last_gamification_at=0.0;self._kick_gamification_busy=False
         self.settings_dialog=None;self.kick_settings_dialog=None
         self.kick_session_store=None  # set after store is known below
         if background:self.store.migrate(app_dir())
@@ -154,7 +158,9 @@ class StudioApp:
             self.expire_recording_reservations()
             root.after(100,self.poll);root.after(1000,self.schedule_tick)
             self.kick_register_protocol()
-            if self.kick_session_store.load():root.after(1500,self.kick_refresh_followed)
+            if self.kick_session_store.load():
+                root.after(1500,self.kick_refresh_followed)
+                root.after(2500,self.kick_refresh_gamification)
             pending=getattr(root,'_kick_play_slug','')
             if pending:root.after(800,lambda:self.kick_play_slug(pending))
             if not self.settings['first_run_complete']:
@@ -808,6 +814,11 @@ class StudioApp:
                 if data:
                     self.status.set(tr('Kickにログインしました: {0}').format(data)[:200])
                 self.kick_refresh_followed()
+                self.kick_refresh_gamification()
+            elif kind=='kick_gamification':
+                self._handle_kick_gamification(*data)
+            elif kind=='kick_reward_claimed':
+                self._handle_kick_reward_claimed(*data)
             elif kind=='kick_status':
                 self.status.set(data[:200])
             elif kind=='kick_player':
@@ -876,6 +887,13 @@ class StudioApp:
                     if catalog:catalog.close()
                     self.scheduling=False;self.events.put(('schedule_done',None))
             threading.Thread(target=run,daemon=True,name='official-search').start()
+        if not self._kick_gamification_busy and self.kick_session_store.load():
+            playing_kick=any(p.running for p in self.kick_players.values())
+            rewards_open=bool(self.kick_rewards_window and self.kick_rewards_window.alive)
+            if playing_kick and now-self._kick_last_gamification_at>=60:
+                self.kick_refresh_gamification()
+            elif rewards_open and now-self._kick_last_gamification_at>=180:
+                self.kick_refresh_gamification()
         self.root.after(1000,self.schedule_tick)
 
     def maybe_notify_live_started(self,generation,program):
@@ -1345,6 +1363,11 @@ class StudioApp:
         if self.kick_watcher:
             self.kick_watcher.stop();self.kick_watcher=None
         self.kick_followed=[]
+        self.kick_gamification=None;self._kick_known_level=0
+        self._kick_auto_claim_tried.clear();self._kick_notified_claimable.clear()
+        if self.kick_panel:self.kick_panel.set_gamification(None)
+        if self.kick_rewards_window and self.kick_rewards_window.alive:
+            self.kick_rewards_window.set_overview(None)
         render_followed(self);self.refresh_all_list()
         self.status.set(tr('Kickからログアウトしました。'))
 
@@ -1352,6 +1375,115 @@ class StudioApp:
         if self.kick_discovery and self.kick_discovery.alive:
             self.kick_discovery.show();return
         self.kick_discovery=KickDiscoveryWindow(self.root,self)
+
+    def open_kick_rewards(self):
+        if self.kick_rewards_window and self.kick_rewards_window.alive:
+            self.kick_rewards_window.show()
+        else:
+            self.kick_rewards_window=KickRewardsWindow(self.root,self)
+        self.kick_refresh_gamification(manual=True)
+
+    def kick_set_auto_claim(self,enabled):
+        values=dict(self.settings);values['kick_auto_claim_rewards']=bool(enabled)
+        self.settings=self.store.save_settings(values)
+
+    def kick_refresh_gamification(self,manual=False):
+        cookies=self.kick_session_store.load()
+        if not cookies:
+            self.kick_gamification=None
+            if self.kick_panel:self.kick_panel.set_gamification(None)
+            if self.kick_rewards_window and self.kick_rewards_window.alive:
+                self.kick_rewards_window.set_overview(None)
+            return
+        if self._kick_gamification_busy:
+            return
+        self._kick_gamification_busy=True
+        self._kick_last_gamification_at=time.time()
+        def work():
+            client=KickClient(cookies)
+            try:
+                self.events.put(('kick_gamification',(client.gamification_overview(),'',manual)))
+            except Exception as exc:
+                self.events.put(('kick_gamification',(None,str(exc),manual)))
+            finally:
+                client.close()
+        threading.Thread(target=work,daemon=True,name='kick-gamification').start()
+
+    def _handle_kick_gamification(self,overview,error,manual):
+        self._kick_gamification_busy=False
+        if self.closed or self.closing:return
+        if error or not isinstance(overview,dict):
+            if manual and self.kick_rewards_window and self.kick_rewards_window.alive:
+                self.kick_rewards_window.set_error(tr('スタンプ報酬を取得できませんでした: {0}').format(tr(error)))
+            return
+        self.kick_gamification=overview
+        if self.kick_panel:self.kick_panel.set_gamification(overview)
+        if self.kick_rewards_window and self.kick_rewards_window.alive:
+            self.kick_rewards_window.set_overview(overview,claiming_ids=self._kick_claiming_ids)
+        lvl=int((overview.get('level') or {}).get('level') or 0)
+        if self._kick_known_level>0 and lvl>self._kick_known_level:
+            prev=self._kick_known_level
+            self.status.set(tr('Kickのレベルが上がりました！ Lv.{0} → Lv.{1}').format(prev,lvl))
+            if self.settings.get('windows_notifications',True) and self.settings.get('kick_notify',True):
+                self.notify_windows(tr('Kickのレベルが上がりました！'),f'Lv.{prev} → Lv.{lvl}',
+                                    image_url=(overview.get('level') or {}).get('badge_url') or None)
+        if lvl>0:self._kick_known_level=lvl
+        auto_claim=bool(self.settings.get('kick_auto_claim_rewards',True))
+        for ch in overview.get('challenges') or []:
+            if ch.get('status')!='claimable':continue
+            key=f"{ch['id']}:{ch.get('window_starts_at','')}"
+            if auto_claim:
+                if key not in self._kick_auto_claim_tried and ch['id'] not in self._kick_claiming_ids:
+                    self._kick_auto_claim_tried.add(key)
+                    self.kick_claim_reward(ch['id'],challenge=ch,auto=True)
+            elif key not in self._kick_notified_claimable:
+                self._kick_notified_claimable.add(key)
+                if self.settings.get('windows_notifications',True) and self.settings.get('kick_notify',True):
+                    self.notify_windows(tr('Kickのスタンプ報酬を受け取れます'),ch.get('name',''))
+
+    def kick_claim_reward(self,challenge_id,challenge=None,auto=False):
+        cookies=self.kick_session_store.load()
+        if not cookies or not challenge_id or challenge_id in self._kick_claiming_ids:
+            return
+        self._kick_claiming_ids.add(challenge_id)
+        if self.kick_rewards_window and self.kick_rewards_window.alive and self.kick_gamification:
+            self.kick_rewards_window.set_overview(self.kick_gamification,claiming_ids=self._kick_claiming_ids)
+        def work():
+            client=KickClient(cookies)
+            try:
+                claimed=client.claim_challenge(challenge_id)
+                self.events.put(('kick_reward_claimed',(challenge_id,challenge,claimed,'',auto)))
+            except Exception as exc:
+                self.events.put(('kick_reward_claimed',(challenge_id,challenge,None,str(exc),auto)))
+            finally:
+                client.close()
+        threading.Thread(target=work,daemon=True,name='kick-claim').start()
+
+    def _handle_kick_reward_claimed(self,challenge_id,challenge,claimed,error,auto):
+        self._kick_claiming_ids.discard(challenge_id)
+        if self.closed or self.closing:return
+        if error or not isinstance(claimed,dict):
+            msg=(tr('スタンプ報酬の自動受取に失敗しました。「スタンプ報酬・レベル」から確認してください。')
+                 if auto else tr('スタンプ報酬を受け取れませんでした: {0}').format(tr(error)))
+            self.status.set(msg[:300])
+            if self.kick_rewards_window and self.kick_rewards_window.alive:
+                if self.kick_gamification:
+                    self.kick_rewards_window.set_overview(self.kick_gamification,claiming_ids=self._kick_claiming_ids)
+                self.kick_rewards_window.set_error(msg)
+            return
+        name=(challenge or {}).get('name') or claimed.get('name') or challenge_id
+        rarity=(claimed.get('winner_rarity') or '').upper()
+        bonus=int(claimed.get('bonus_minutes') or 0)
+        parts=[p for p in (rarity,tr('重複ボーナス +{0}分').format(bonus) if bonus else '') if p]
+        detail=f"{name}（{'・'.join(parts)}）" if parts else name
+        self.status.set(tr('Kickのスタンプ報酬を受け取りました: {0}').format(detail)[:300])
+        if self.settings.get('windows_notifications',True):
+            self.notify_windows(tr('Kickのスタンプ報酬を受け取りました'),detail,
+                                image_url=claimed.get('winner_thumbnail') or None)
+        if self.kick_panel:
+            for post in list(self.kick_panel.posts.values()):
+                if not post.closed:post.reload_emotes()
+        self.kick_refresh_gamification()
 
     def kick_refresh_followed(self):
         cookies=self.kick_session_store.load()
@@ -1706,6 +1838,8 @@ class StudioApp:
             job['settings']=new;job['controller'].configure(new)
         for player in list(self.kick_players.values()):
             player.apply_settings(self.settings)
+        if self.kick_rewards_window and self.kick_rewards_window.alive:
+            self.kick_rewards_window.auto_claim_var.set(bool(self.settings.get('kick_auto_claim_rewards',True)))
         for host in list(self.game_windows.values()):
             if not getattr(host,'overlay',False):host.set_topmost(self.settings.get('game_topmost',True))
         if kick_mpc_changed and not is_mpc_be_running():
@@ -1864,6 +1998,7 @@ class StudioApp:
         if self.kick_watcher:self.kick_watcher.stop()
         for player in list(self.kick_players.values()):player.stop()
         if self.kick_discovery:self.kick_discovery.close();self.kick_discovery=None
+        if self.kick_rewards_window:self.kick_rewards_window.close();self.kick_rewards_window=None
         if self.kick_panel:self.kick_panel.close()
         self.sleep.close()
         for ident in list(self.game_windows):self.close_game(ident)

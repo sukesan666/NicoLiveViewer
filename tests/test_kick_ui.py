@@ -396,3 +396,40 @@ class KickPostReloadTests(KickUiTestCase):
                 self.assertEqual(window.text.get(), 'keep me')
             finally:
                 FakeKickClient.groups = old_groups
+
+
+class KickRewardsWindowTests(KickUiTestCase):
+    def test_summary_and_rewards_window_claim_action(self):
+        ov = {
+            'level': {'level': 65, 'progress_xp': 4146, 'xp_to_next_level': 11767,
+                      'level_percent': 26, 'badge_url': ''},
+            'streak': {'current_streak': 120, 'recharge_balance': 2},
+            'challenges': [
+                {'id': 'xmas-1', 'name': 'Christmas Reward Case', 'recurrence': 'daily', 'featured': True,
+                 'status': 'claimable', 'progress': 180, 'threshold': 180,
+                 'winner_thumbnail': '', 'winner_rarity': '', 'bonus_minutes': 0, 'is_duplicate': False},
+                {'id': 'daily-1', 'name': 'Daily Reward', 'recurrence': 'daily', 'featured': False,
+                 'status': 'claimed', 'progress': 60, 'threshold': 60,
+                 'winner_thumbnail': '', 'winner_rarity': 'common', 'bonus_minutes': 25, 'is_duplicate': True},
+            ],
+        }
+        self.assertIn('Lv.65（26%）', kick_ui.format_gamification_summary(ov))
+        self.assertIn('1件', kick_ui.format_gamification_summary(ov))
+        self.panel.set_gamification(ov)
+        self.assertIn('連続 120日', self.panel.gamification_var.get())
+
+        claimed = []
+        auto_flags = []
+        self.app.kick_claim_reward = lambda cid, challenge=None, auto=False: claimed.append((cid, auto))
+        self.app.kick_set_auto_claim = auto_flags.append
+        win = kick_ui.KickRewardsWindow(self.root, self.app)
+        self.addCleanup(win.close)
+        win.set_overview(ov)
+        self.root.update()
+        self.assertIn('Lv.65', win.level_var.get())
+        self.assertIn('4146 / 15913 XP', win.xp_var.get())
+        win.auto_claim_var.set(False)
+        win._toggle_auto_claim()
+        self.assertEqual(auto_flags, [False])
+        win._claim('xmas-1', ov['challenges'][0])
+        self.assertEqual(claimed, [('xmas-1', False)])

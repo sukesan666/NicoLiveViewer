@@ -1385,3 +1385,69 @@ class KickCollectiblesAndViewerTests(unittest.TestCase):
         ev = next(m for m in sent if m['type'] == 'user_event')['data']['message']
         self.assertEqual(ev, {'name': 'tracking.user.watch.livestream',
                               'channel_id': 77, 'livestream_id': 88, 'vod_id': 'vod-1'})
+
+
+class KickGamificationTests(unittest.TestCase):
+    class Http:
+        def __init__(self, *responses):
+            self.responses = list(responses)
+            self.calls = []
+
+        def get(self, url, headers=None, **_):
+            self.calls.append(('GET', url, None, headers))
+            return self.responses.pop(0)
+
+        def post(self, url, json=None, headers=None, **_):
+            self.calls.append(('POST', url, json, headers))
+            return self.responses.pop(0)
+
+        def close(self):
+            pass
+
+    def test_level_streak_and_challenges_overview(self):
+        http = self.Http(
+            FakeResponse(200, {'data': {'level': 65, 'progress_xp': 4146, 'xp_to_next_level': 11767,
+                                        'total_xp': 338554, 'badge': {'image_url': 'https://ext.cdn.kick.com/65.png'}}}),
+            FakeResponse(200, {'data': [
+                {'id': 'daily-1', 'name': 'Daily Reward', 'recurrence': 'daily', 'status': 'claimed',
+                 'condition': {'progress': 60, 'threshold': 60, 'type': 'watch_time_minutes'},
+                 'contributes_to_streak': True,
+                 'winner': {'rarity': 'common', 'thumbnail_url': 'https://files.kick.com/emotes/1/fullsize'},
+                 'consolation': {'watch_time_minutes': 25}},
+                {'id': 'xmas-1', 'name': 'Christmas Reward Case', 'recurrence': 'daily', 'featured': True,
+                 'status': 'claimable', 'condition': {'progress': 180, 'threshold': 180, 'type': 'watch_time_minutes'},
+                 'active_period': {'ends_at': '2026-12-26T00:00:00Z'}},
+            ]}),
+            FakeResponse(200, {'data': {'current_streak': 120, 'recharge': {'balance': 2}}}),
+        )
+        ov = KickClient(LOGGED_IN, session=http).gamification_overview()
+        self.assertEqual(ov['level']['level'], 65)
+        self.assertEqual(ov['level']['level_percent'], 26)
+        self.assertEqual(ov['streak']['current_streak'], 120)
+        # Claimable event challenge sorts first before claimed daily challenge.
+        self.assertEqual([c['id'] for c in ov['challenges']], ['xmas-1', 'daily-1'])
+        self.assertTrue(ov['challenges'][1]['is_duplicate'])
+        self.assertEqual(ov['challenges'][1]['bonus_minutes'], 25)
+        self.assertEqual(http.calls[0][3]['x-app-platform'], 'web')
+
+    def test_claim_challenge_posts_and_unboxes_boxed_rewards(self):
+        http = self.Http(
+            FakeResponse(200, {'data': {
+                'winner': {'rarity': 'rare', 'thumbnail_url': 'https://files.kick.com/emotes/99/fullsize'},
+                'consolation': {'watch_time_minutes': 45},
+            }}),
+            FakeResponse(200, {'data': {'rewards': [{'id': 'box-1'}]}}),
+            FakeResponse(200, {'data': {}}),
+        )
+        claimed = KickClient(LOGGED_IN, session=http).claim_challenge('xmas-1')
+        self.assertEqual(claimed['winner_rarity'], 'rare')
+        self.assertEqual(claimed['bonus_minutes'], 45)
+        self.assertTrue(claimed['is_duplicate'])
+        self.assertEqual([c[:2] for c in http.calls], [
+            ('POST', 'https://web.kick.com/api/v1/gamification/challenges/xmas-1/claim'),
+            ('GET', 'https://web.kick.com/api/v1/rewards/boxed'),
+            ('POST', 'https://web.kick.com/api/v1/rewards/mark-unboxed'),
+        ])
+        self.assertEqual(http.calls[2][2], {'ids': ['box-1']})
+        with self.assertRaises(KickError):
+            KickClient(LOGGED_IN, session=self.Http()).claim_challenge('../bad')

@@ -199,6 +199,73 @@ def normalize_followed(item):
     }
 
 
+def normalize_gamification_level(data):
+    """Normalized global user level & XP progress from web.kick.com."""
+    d = data.get('data') if isinstance(data, dict) and isinstance(data.get('data'), dict) else (
+        data if isinstance(data, dict) else {})
+    badge = d.get('badge') if isinstance(d.get('badge'), dict) else {}
+    prog = _int(d.get('progress_xp'))
+    rem = _int(d.get('xp_to_next_level'))
+    span = prog + rem
+    img_hosts = ('kick.com', 'amazonaws.com', 'cloudfront.net')
+    return {
+        'level': _int(d.get('level')),
+        'progress_xp': prog,
+        'xp_to_next_level': rem,
+        'total_xp': _int(d.get('total_xp')),
+        'level_percent': int(prog * 100 // span) if span > 0 else 0,
+        'badge_url': _https_url(badge.get('image_url') or badge.get('animated_image_url'), img_hosts),
+    }
+
+
+def normalize_gamification_streak(data):
+    """Normalized daily watch-streak info from web.kick.com."""
+    d = data.get('data') if isinstance(data, dict) and isinstance(data.get('data'), dict) else (
+        data if isinstance(data, dict) else {})
+    recharge = d.get('recharge') if isinstance(d.get('recharge'), dict) else {}
+    return {
+        'current_streak': _int(d.get('current_streak')),
+        'recharge_balance': _int(recharge.get('balance')),
+    }
+
+
+def normalize_challenge(item):
+    """Normalized daily / weekly / event reward challenge from web.kick.com."""
+    if not isinstance(item, dict):
+        return None
+    cid = _text(item.get('id'), 80)
+    if not re.fullmatch(r'[A-Za-z0-9_-]{4,80}', cid):
+        return None
+    cond = item.get('condition') if isinstance(item.get('condition'), dict) else {}
+    win = item.get('winner') if isinstance(item.get('winner'), dict) else {}
+    cons = item.get('consolation') if isinstance(item.get('consolation'), dict) else {}
+    wt_obj = win.get('watch_time') if isinstance(win.get('watch_time'), dict) else {}
+    active = item.get('active_period') if isinstance(item.get('active_period'), dict) else {}
+    window = item.get('window') if isinstance(item.get('window'), dict) else {}
+    img_hosts = ('kick.com', 'amazonaws.com', 'cloudfront.net')
+    bonus = _int(wt_obj.get('watch_time_minutes')) or _int(cons.get('watch_time_minutes'))
+    return {
+        'id': cid,
+        'name': _text(item.get('name'), 120) or cid,
+        'description': _text(item.get('description'), 300),
+        'recurrence': _text(item.get('recurrence'), 32).lower(),
+        'featured': bool(item.get('featured')) or bool(active),
+        'contributes_to_streak': bool(item.get('contributes_to_streak')),
+        'status': _text(item.get('status'), 32).lower(),
+        'progress': _int(cond.get('progress')),
+        'threshold': max(1, _int(cond.get('threshold')) or 1),
+        'condition_type': _text(cond.get('type'), 40),
+        'window_starts_at': _text(window.get('starts_at'), 64),
+        'window_ends_at': _text(window.get('ends_at'), 64),
+        'event_ends_at': _text(active.get('ends_at'), 64),
+        'winner_thumbnail': _https_url(
+            win.get('thumbnail_url') or win.get('card_url') or win.get('image_url'), img_hosts),
+        'winner_rarity': _text(win.get('rarity'), 32).lower(),
+        'bonus_minutes': bonus,
+        'is_duplicate': bool(_int(cons.get('watch_time_minutes'))),
+    }
+
+
 def filter_streams(streams, query='', language='', gender='', tag=''):
     """Client-side filter for name/language/gender/tag search.
 
@@ -413,6 +480,93 @@ class KickClient:
                          extra_headers={'X-CLIENT-TOKEN': VIEWER_CLIENT_TOKEN})
         body = data.get('data') if isinstance(data, dict) and isinstance(data.get('data'), dict) else data
         return _text(body.get('token'), 256) if isinstance(body, dict) else ''
+
+    def _web_api(self, method, path, body=None):
+        """Authenticated request to https://web.kick.com/api{path}."""
+        if not has_kick_session(self.cookies):
+            raise KickLoginRequired('Kickへのログインが必要です。')
+        url = 'https://web.kick.com/api' + path
+        headers = dict(HEADERS, **self.auth_headers())
+        headers.update({'Accept': 'application/json', 'x-app-platform': 'web'})
+        try:
+            if method == 'GET':
+                response = self.http.get(url, headers=headers, timeout=(5, 15), allow_redirects=False)
+            else:
+                kwargs = {'headers': headers, 'timeout': (5, 15), 'allow_redirects': False}
+                if body is not None:
+                    kwargs['json'] = body
+                response = self.http.post(url, **kwargs)
+        except requests.RequestException:
+            raise KickError('Kickに接続できませんでした。') from None
+        if response.status_code in (401, 419):
+            raise KickLoginRequired('Kickのログインが切れています。Kickタブからログインし直してください。')
+        if response.status_code == 429:
+            raise KickError('Kickからアクセス制限されました。時間をおいて再試行してください。')
+        if response.status_code not in (200, 201):
+            try:
+                detail = kick_error_text(response.json())
+            except ValueError:
+                detail = ''
+            raise KickError(detail or f'Kickの情報を取得できませんでした。(HTTP {response.status_code})')
+        try:
+            return response.json()
+        except ValueError:
+            return {}
+
+    def gamification_overview(self):
+        """Logged-in user's global level, daily streak, and active stamp rewards."""
+        level_data = self._web_api('GET', '/v1/gamification/user/level')
+        chal_data = self._web_api('GET', '/v1/gamification/challenges')
+        try:
+            streak_data = self._web_api('GET', '/v1/gamification/streak')
+            streak = normalize_gamification_streak(streak_data)
+        except KickLoginRequired:
+            raise
+        except KickError:
+            streak = {'current_streak': 0, 'recharge_balance': 0}
+        raw_list = chal_data.get('data') if isinstance(chal_data, dict) else chal_data
+        challenges = []
+        for item in raw_list if isinstance(raw_list, list) else []:
+            norm = normalize_challenge(item)
+            if norm:
+                challenges.append(norm)
+        order = {'claimable': 0, 'in_progress': 1, 'claimed': 2}
+        challenges.sort(key=lambda c: (
+            order.get(c['status'], 3),
+            0 if c['featured'] else 1,
+            0 if c['recurrence'] == 'daily' else 1,
+        ))
+        return {
+            'level': normalize_gamification_level(level_data),
+            'streak': streak,
+            'challenges': challenges,
+        }
+
+    def claim_challenge(self, challenge_id):
+        """Claim a completed daily / weekly / event reward challenge."""
+        cid = _text(challenge_id, 80)
+        if not re.fullmatch(r'[A-Za-z0-9_-]{4,80}', cid):
+            raise KickError('報酬IDを確認できませんでした。')
+        res = self._web_api('POST', f'/v1/gamification/challenges/{quote(cid, safe="")}/claim')
+        try:
+            boxed = self._web_api('GET', '/v1/rewards/boxed')
+            bdata = boxed.get('data') if isinstance(boxed, dict) and isinstance(boxed.get('data'), dict) else boxed
+            rewards = bdata.get('rewards') if isinstance(bdata, dict) else []
+            ids = [str(r['id']) for r in (rewards or []) if isinstance(r, dict) and r.get('id')]
+            if ids:
+                self._web_api('POST', '/v1/rewards/mark-unboxed', body={'ids': ids})
+        except KickError:
+            pass
+        payload = res.get('data') if isinstance(res, dict) and isinstance(res.get('data'), dict) else (
+            res if isinstance(res, dict) else {})
+        return normalize_challenge({
+            'id': cid,
+            'name': payload.get('name') or cid,
+            'status': 'claimed',
+            'condition': payload.get('condition') or {},
+            'winner': payload.get('winner') or {},
+            'consolation': payload.get('consolation') or {},
+        })
 
     def popular(self, limit=100, language=''):
         """Live streams by viewer count, optionally filtered server-side by language.
