@@ -539,3 +539,22 @@ class KickLiveStartTests(unittest.TestCase):
         self.app.kick_handle_live_started = lambda s: started.append(s['slug'])
         self.app._handle_kick_catch_up([{'slug': 'a', 'author': 'A', 'title': 'a', 'is_live': True, 'viewers': 1}], '')
         self.assertEqual(started, [])
+
+    def test_a_push_newer_than_the_catch_up_read_is_not_undone(self):
+        self.app.kick_followed = [{'slug': 'b', 'author': 'B', 'title': 'b', 'is_live': False, 'viewers': 0}]
+        self.app.kick_restart_watcher = lambda: None
+        started = []
+        self.app.kick_handle_live_started = lambda s: started.append(s['slug'])
+        self.app._kick_last_catchup_at = 1000.0  # read began
+        with patch('nicoview.studio_ui.time.time', return_value=1002.0):
+            self.app._kick_mark_live({'slug': 'b', 'is_live': True})  # pushed while reading
+        self.app._handle_kick_catch_up([{'slug': 'b', 'author': 'B', 'title': 'b', 'is_live': False, 'viewers': 0}], '')
+        self.assertTrue(self.app.kick_followed[0]['is_live'])
+        self.assertEqual(started, [])  # the push already handled it
+
+    def test_a_reconnect_during_a_running_catch_up_schedules_another(self):
+        self.app.kick_session_store.load = lambda: [{'name': 'session_token', 'value': 'x'}]
+        self.app._kick_catchup_busy = True
+        self.app._kick_last_catchup_at = 1000.0
+        self.app.kick_catch_up()
+        self.assertEqual(self.app._kick_catchup_due, 1000.0 + self.app.KICK_CATCHUP_SECONDS)

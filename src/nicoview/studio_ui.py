@@ -104,6 +104,7 @@ class StudioApp:
         self.kick_gamification=None;self.kick_rewards_window=None;self._kick_known_level=0
         self._kick_claiming_ids=set();self._kick_auto_claim_tried=set();self._kick_notified_claimable=set()
         self._kick_catchup_due=0.0;self._kick_last_catchup_at=0.0;self._kick_catchup_busy=False
+        self._kick_pushed_live={}  # slug -> time a push showed it live (newer than a list read)
         self._kick_last_gamification_at=0.0;self._kick_gamification_busy=False;self._kick_gamification_again=False
         self.settings_dialog=None;self.kick_settings_dialog=None
         self.kick_session_store=None  # set after store is known below
@@ -1303,6 +1304,7 @@ class StudioApp:
         """Show a followed streamer as live from the push itself (no Kick requests)."""
         if self.closed or self.closing or not isinstance(stream,dict):return
         changed=False
+        self._kick_pushed_live[stream.get('slug')]=time.time()
         for s in self.kick_followed:
             if s.get('slug')!=stream.get('slug'):continue
             if not s.get('is_live'):s['is_live']=True;changed=True
@@ -1546,7 +1548,12 @@ class StudioApp:
         """After the live watcher reconnected: one followed read to pick up starts missed meanwhile."""
         self._kick_catchup_due=0.0
         cookies=self.kick_session_store.load()
-        if not cookies or self._kick_catchup_busy or self.closed or self.closing:return
+        if not cookies or self.closed or self.closing:return
+        if self._kick_catchup_busy:
+            # A read already under way began before this reconnect: run one
+            # more later rather than miss starts during the newer gap.
+            self._kick_catchup_due=self._kick_last_catchup_at+self.KICK_CATCHUP_SECONDS
+            return
         self._kick_catchup_busy=True;self._kick_last_catchup_at=time.time()
         def work():
             client=None
@@ -1563,6 +1570,10 @@ class StudioApp:
         self._kick_catchup_busy=False
         if self.closed or self.closing or error or streams is None:return
         before={s.get('slug'):bool(s.get('is_live')) for s in self.kick_followed}
+        # A push that arrived after the read began is newer than the read.
+        read_at=self._kick_last_catchup_at
+        streams=[dict(s,is_live=True) if not s.get('is_live')
+                 and self._kick_pushed_live.get(s.get('slug'),0)>=read_at else s for s in streams]
         # Only streamers known as offline before: an empty old list (never
         # read) must not toast everyone who is live right now.
         started=[s for s in streams if s.get('is_live') and before.get(s.get('slug')) is False]
