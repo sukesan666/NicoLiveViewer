@@ -16,6 +16,7 @@ cd "$SCRIPT_DIR"
     --collect-all streamlink \
     --collect-all streamlink_cli \
     --collect-data certifi \
+    --hidden-import webview.platforms.gtk \
     --add-data "src/nicoview/assets:nicoview/assets" \
     --distpath "$OUTPUT_DIR" \
     --workpath build \

@@ -105,6 +105,7 @@ class SettingsDialog(_SettingsBase):
         self._entry(page,'svp_player_path',tr('SVP用 mpv'),file=True)
         self._check(page,'reconnect',tr('切断時に再接続'))
         self._check(page,'game_topmost',tr('ニコ生ゲームの画面を最前面に表示'))
+        self._check(page,'game_auto_open',tr('ニコ生ゲームが始まったら自動でゲーム画面を開く'))
         self._check(page,'inhibit_sleep',tr('処理中は自動スリープを抑制'))
         self._check(page,'startup',tr('Windows サインイン時に起動'))
         self._check(page,'tray',tr('閉じる操作で通知領域に常駐'))

@@ -7,11 +7,14 @@ window; the official video is muted and paused (the game keeps running
 without it, checked 2026-12-16), so the stream is not downloaded twice.
 
 The app talks to the helper with one JSON object per line:
-  app -> helper: open {url, title, topmost, storage}, topmost {on}, close
+  app -> helper: open {url, title, topmost, storage, cookies}, topmost {on},
+                 close
   helper -> app: ready, game {running}, login {logged_in}, error {text},
                  closed
-Cookies never pass through this channel: the helper keeps its own
-persistent web profile in `storage`, where the user logs in themselves.
+The helper keeps its own persistent web profile in `storage`. On Windows
+the app's Niconico login (user_session cookies only) is handed over in
+`open` through the pipe and set with WebView2's CookieManager, so the user
+does not log in twice; it is never logged or written anywhere else.
 """
 import importlib.util
 import json
@@ -28,6 +31,9 @@ MAX_LINE = 64 * 1024
 APP_TYPES = {'open', 'topmost', 'close'}
 HELPER_TYPES = {'ready', 'game', 'login', 'error', 'closed'}
 STATUS_SECONDS = 2.0
+SESSION_COOKIES = {'user_session', 'user_session_secure'}
+# Only WebView2 lets the helper set cookies before the page loads.
+HANDOVER_COOKIES = os.name == 'nt'
 
 
 def program_id(url):
@@ -42,6 +48,34 @@ def watch_url(lv):
 
 def login_url(lv):
     return LOGIN_URL.format(lv)
+
+
+def session_cookies(cookies):
+    """Only the Niconico login cookies, reduced to what WebView2 needs."""
+    result = []
+    for cookie in cookies or []:
+        if not isinstance(cookie, dict) or cookie.get('name') not in SESSION_COOKIES:
+            continue
+        value, domain = str(cookie.get('value') or ''), str(cookie.get('domain') or '')
+        if not value or not domain.lstrip('.').endswith('nicovideo.jp') or len(value) > 4096:
+            continue
+        result.append({'name': cookie['name'], 'value': value, 'domain': domain, 'path': '/'})
+    return result
+
+
+def set_webview2_cookies(window, cookies):
+    """Add cookies to the window's WebView2 profile (Windows only)."""
+    from System import Action  # pythonnet, loaded by pywebview on Windows
+    view = window.native.browser.webview
+
+    def run():
+        manager = view.CoreWebView2.CookieManager
+        for cookie in cookies:
+            item = manager.CreateCookie(cookie['name'], cookie['value'], cookie['domain'], cookie['path'])
+            item.IsSecure = True
+            item.IsHttpOnly = True
+            manager.AddOrUpdateCookie(item)
+    view.Invoke(Action(run))
 
 
 def encode(message):
@@ -192,12 +226,27 @@ def helper_main(stdin=None, stdout=None):
         out('error', text='ゲーム画面の部品（pywebview）が入っていません。')
         return 2
     storage = str(first.get('storage') or '')
-    window = webview.create_window(str(first.get('title') or 'ニコ生ゲーム')[:200], url,
+    cookies = session_cookies(first.get('cookies')) if HANDOVER_COOKIES else []
+    # With cookies to hand over, start on a blank page: WebView2 must be
+    # ready before they can be set, and the watch page must load after.
+    window = webview.create_window(str(first.get('title') or 'ニコ生ゲーム')[:200],
+                                   None if cookies else url,
+                                   html='<body style="background:#000"></body>' if cookies else None,
                                    width=960, height=560, min_size=(320, 200),
                                    on_top=bool(first.get('topmost', True)), background_color='#000000')
     closing = threading.Event()
+    primed = [not cookies]
 
     def on_loaded():
+        if not primed[0]:
+            primed[0] = True
+            try:
+                set_webview2_cookies(window, cookies)
+            except Exception:
+                pass  # fall back to the profile's own login
+            cookies.clear()
+            window.load_url(url)
+            return
         try:
             window.evaluate_js(ISOLATE_JS)
         except Exception:
@@ -292,7 +341,7 @@ class GameWindowHost:
     def running(self):
         return bool(self.proc and self.proc.poll() is None)
 
-    def open(self, url, title, storage, topmost=True):
+    def open(self, url, title, storage, topmost=True, cookies=None):
         if not (program_id(url) or str(url).startswith('https://account.nicovideo.jp/login?')):
             raise ValueError('Invalid game page')
         env = os.environ.copy()
@@ -307,7 +356,8 @@ class GameWindowHost:
             except Exception:
                 self.job = None
         threading.Thread(target=self._read, args=(self.proc,), daemon=True, name='game-window').start()
-        self.send('open', url=url, title=title, topmost=bool(topmost), storage=str(storage))
+        self.send('open', url=url, title=title, topmost=bool(topmost), storage=str(storage),
+                  cookies=session_cookies(cookies) if HANDOVER_COOKIES else [])
         return self
 
     def _read(self, proc):

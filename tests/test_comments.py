@@ -114,3 +114,25 @@ class GiftTests(unittest.TestCase):
 
     def test_other_messages_are_still_ignored(self):
         self.assertIsNone(decode_comment(self.wrap(13,field(1,b'game'))))
+
+
+class GameEventTests(unittest.TestCase):
+    """Frames shaped like the akashicMessageServer ones seen 2026-12-16."""
+    SESSION = b'e4544270-b0d2-4c37-a084-0cf5a5b27f05'
+
+    def frame(self, slot, name):
+        session = field(5, field(1, field(1, b'sessionId') + field(2, field(3, self.SESSION))))
+        event = vi(1 * 8) + vi(9) + field(slot, field(1, name) + field(2, b'lv1') + session)
+        return field(1, field(1, b'EV1')) + field(4, field(13, event))
+
+    def test_child_start_and_end_become_game_events(self):
+        from nicoview.comments import decode_game_event
+        start = decode_game_event(self.frame(4, b'child_start'))
+        self.assertEqual((start.id, start.state, start.session), ('EV1', 'start', self.SESSION.decode()))
+        self.assertEqual(decode_game_event(self.frame(3, b'child_end')).state, 'end')
+
+    def test_other_frames_are_not_game_events(self):
+        from nicoview.comments import decode_game_event
+        game_end = field(1, field(1, b'X')) + field(2, field(24, field(1, b'game_end')))
+        for data in (game_end, self.frame(4, b'something_else'), b'', field(4, b'\x00')):
+            self.assertIsNone(decode_game_event(data))

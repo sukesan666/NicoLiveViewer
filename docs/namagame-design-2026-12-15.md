@@ -1,6 +1,6 @@
 # ニコ生ゲーム（Akashic）表示 設計書
 
-作成日: 2026-12-15 ／ 状態: 第 1 段階（Windows の別ウィンドウ）を実装済み
+作成日: 2026-12-15 ／ 状態: 第 2 段階まで実装済み（macOS・Linux は実機未確認）
 
 ## 1. 目的と範囲
 
@@ -153,6 +153,17 @@ StudioApp（Tk, 本体プロセス）
    - ゲームは一区切りごとに iframe を読み込み直すので、5 秒続けて消えたときだけ「止まった」とする。
 5. **macOS と Linux**：未確認。
 6. **その他**：映像の上に重ねて表示する前提で作られた、背景が透明なゲームがあった（「集計中…」だけが出るものなど）。別ウィンドウでは背景が黒になるので、第 3 段階の重ね表示には意味がある。
+
+### 9.2 第 2 段階で分かったこと（2026-12-16）
+
+- **ゲームの開始・終了の知らせ**：`akashicMessageServer` の受信先（NDGR）に、次の形で届く。
+  - 状態（`ChunkedMessage` の 4 番）の 13 番に、開始なら `child_start`（13 番の中の 4 番）、終了なら `child_end`（同じく 3 番）が入る。番組 ID と `sessionId` も一緒に入っている。
+  - あわせて、メッセージ（2 番）の 24 番で `game_end`（ゲーム終了）と `aggregating_result`（集計結果）が届く。こちらは結果のお知らせなので使わない。
+  - 3 番組でそれぞれ「終了 → 次の開始」を受け取れた。アプリ本体と同じ受信の仕組み（`CommentReceiver` と `decode_game_event`）で確かめた。
+- **ログインの引き継ぎ（Windows）**：アプリのログインのうち `user_session` だけを、補助プロセスとのやりとりで渡す。補助プロセスは、WebView2 の CookieManager でそれを設定してから視聴ページを開く。
+  - まっさらな保存場所で開いても、ゲーム画面がログイン済みになった。
+- **exe 版**：PyInstaller に pywebview の Windows 用部品を明示して入れると（`--hidden-import webview.platforms.winforms`、`--hidden-import webview.platforms.edgechromium`）、exe からゲーム画面が開いた。
+  - macOS では `webview.platforms.cocoa`、Linux では `webview.platforms.gtk` を同じように指定した。この 2 つは実機では未確認。
 
 ## 10. 作業の順番
 

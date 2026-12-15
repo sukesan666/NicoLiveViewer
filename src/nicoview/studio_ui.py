@@ -491,11 +491,12 @@ class StudioApp:
 
     # --- Niconico live games (Akashic) in their own window ---------------
 
-    def game_target(self):
-        """(ident, job, lvNNN) of the selected live program, else None
-        after telling the user why."""
-        selection=self.tree.selection()
-        ident=selection[0] if selection else ''
+    def game_target(self,ident=None):
+        """(ident, job, lvNNN) of the selected (or given) live program,
+        else None after telling the user why."""
+        if ident is None:
+            selection=self.tree.selection()
+            ident=selection[0] if selection else ''
         job=self.jobs.get(ident)
         lv=program_id(job.get('url','')) if job and not job.get('local_path') and not job.get('preview') else ''
         if not lv:
@@ -504,8 +505,8 @@ class StudioApp:
             self.status.set(tr('タイムシフトのニコ生ゲームには対応していません。'));return None
         return ident,job,lv
 
-    def open_game(self,login=False):
-        target=self.game_target()
+    def open_game(self,login=False,ident=None):
+        target=self.game_target(ident)
         if not target:return
         ident,job,lv=target
         host=self.game_windows.get(ident)
@@ -523,12 +524,25 @@ class StudioApp:
         title=tr('ニコ生ゲーム — {0}').format(job.get('title') or lv)
         try:
             host.open(login_url(lv) if login else watch_url(lv),title,self.store.directory/'game-webview',
-                      topmost=self.settings.get('game_topmost',True))
+                      topmost=self.settings.get('game_topmost',True),cookies=[] if login else self.cookies())
         except (OSError,ValueError):
             self.status.set(tr('ニコ生ゲームの画面を開けませんでした。'));return
         self.game_windows[ident]=host
         self.status.set(tr('ゲーム画面でニコニコにログインしてください。ログインが終わると番組のゲームが表示されます。') if login
                         else tr('ニコ生ゲームの画面を開いています…'))
+
+    def game_state_changed(self,ident,job,state):
+        """A game started or ended in a playing program (from the worker)."""
+        if state not in ('start','end') or job.get('preview'):return
+        job['game_running']=state=='start'
+        if state=='end':return
+        host=self.game_windows.get(ident)
+        if host and host.running:return
+        if self.settings.get('game_auto_open',False) and not job.get('seekable'):
+            self.open_game(ident=ident)
+            self.status.set(tr('ニコ生ゲームが始まったので、ゲーム画面を開きました: {0}').format(job.get('title',''))[:300])
+        else:
+            self.status.set(tr('ニコ生ゲームが始まりました。「ゲーム」ボタンで表示できます: {0}').format(job.get('title',''))[:300])
 
     def open_game_login(self):
         self.open_game(login=True)
@@ -581,6 +595,8 @@ class StudioApp:
                 if not job['preview'] and not job.get('error_notified') and '再接続を確認しています' not in str(event.get('text','')):
                     job['error_notified']=True
                     self.notify_windows(tr('エラーが発生しました'),f"{job['title']}\n{text}" if text else job['title'])
+        elif kind=='game_state':
+            self.game_state_changed(ident,job,event.get('state'))
         elif kind=='metadata':
             job['title']=str(event.get('title') or job['title']);job['program'].update({k:event[k] for k in ('title','author','provider','id') if k in event})
             job['seekable']=bool(event.get('seekable',False))

@@ -51,6 +51,7 @@ fi
     --collect-all streamlink \
     --collect-all streamlink_cli \
     --collect-data certifi \
+    --hidden-import webview.platforms.cocoa \
     --add-data "src/nicoview/assets:nicoview/assets" \
     --distpath "$OUTPUT_DIR" \
     --workpath build \

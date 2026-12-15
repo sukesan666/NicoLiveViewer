@@ -56,6 +56,30 @@ class KeptStringIO(io.StringIO):
         self.was_closed = True
 
 
+class SessionCookieTests(unittest.TestCase):
+    def test_only_niconico_login_cookies_are_handed_over(self):
+        cookies = [{'name': 'user_session', 'value': 'v1', 'domain': '.nicovideo.jp', 'path': '/x'},
+                   {'name': 'user_session_secure', 'value': 'v2', 'domain': '.nicovideo.jp'},
+                   {'name': 'nicosid', 'value': 'n', 'domain': '.nicovideo.jp'},
+                   {'name': 'user_session', 'value': 'evil', 'domain': '.example.com'},
+                   {'name': 'user_session', 'value': '', 'domain': '.nicovideo.jp'}, 'junk']
+        self.assertEqual(game_window.session_cookies(cookies), [
+            {'name': 'user_session', 'value': 'v1', 'domain': '.nicovideo.jp', 'path': '/'},
+            {'name': 'user_session_secure', 'value': 'v2', 'domain': '.nicovideo.jp', 'path': '/'}])
+        self.assertEqual(game_window.session_cookies(None), [])
+
+    def test_host_sends_cookies_only_on_windows(self):
+        proc = FakeProc()
+        cookies = [{'name': 'user_session', 'value': 'v', 'domain': '.nicovideo.jp'}]
+        for windows, expected in ((True, 1), (False, 0)):
+            proc = FakeProc()
+            with patch.object(game_window, 'HANDOVER_COOKIES', windows):
+                GameWindowHost(lambda m: None, popen=lambda *a, **k: proc).open(
+                    watch_url('lv1'), 'T', '/p', cookies=cookies)
+            sent = json.loads(proc.stdin.getvalue().splitlines()[0])
+            self.assertEqual(len(sent['cookies']), expected)
+
+
 class FakeProc:
     def __init__(self):
         self.stdin = KeptStringIO()
@@ -99,7 +123,7 @@ class HostTests(unittest.TestCase):
         self.assertIn('--game-window', cmd)
         first = json.loads(self.proc.stdin.getvalue().splitlines()[0])
         self.assertEqual(first, {'type': 'open', 'url': 'https://live.nicovideo.jp/watch/lv1',
-                                 'title': 'T', 'topmost': False, 'storage': '/profile'})
+                                 'title': 'T', 'topmost': False, 'storage': '/profile', 'cookies': []})
         with self.assertRaises(ValueError):
             GameWindowHost(lambda m: None, popen=lambda *a, **k: FakeProc()).open('https://example.com', 'T', '/p')
 
@@ -139,8 +163,9 @@ class StudioGameTests(unittest.TestCase):
             def __init__(host, on_event):
                 host.on_event, host.running, host.closed = on_event, False, False
 
-            def open(host, url, title, storage, topmost=True):
+            def open(host, url, title, storage, topmost=True, cookies=None):
                 host.running = True
+                host.cookies = cookies
                 self.opened.append((url, title, topmost, host))
                 return host
 
@@ -156,7 +181,7 @@ class StudioGameTests(unittest.TestCase):
         from test_studio_shell import FakeController
         job = {'url': url, 'title': 'Prog', 'local_path': '', 'preview': False, 'seekable': False,
                'controller': FakeController(), 'settings': {'volume': 50, 'muted': False},
-               'duration': 0, 'position': 0}
+               'duration': 0, 'position': 0, 'mode': 'play', 'state': ''}
         job.update(extra)
         self.app.jobs[ident] = job
         self.app.tree.insert('', 'end', iid=ident, values=('ニコ生', '再生', 'Prog', ''))
@@ -180,6 +205,22 @@ class StudioGameTests(unittest.TestCase):
         self.assertIn('始まりました', self.app.status.get())
         self.app.game_event('j1', host, {'type': 'closed'})
         self.assertNotIn('j1', self.app.game_windows)
+
+    def test_a_started_game_opens_the_window_only_when_set_to(self):
+        job = self.add_job()
+        with patch('nicoview.studio_ui.GameWindowHost', self.Host), \
+                patch('nicoview.studio_ui.game_supported', lambda: ''):
+            self.app.handle_event('j1', {'type': 'game_state', 'state': 'start'})
+            self.assertEqual(self.opened, [])
+            self.assertIn('ゲーム', self.app.status.get())
+            self.assertTrue(job['game_running'])
+            self.app.settings['game_auto_open'] = True
+            self.app.handle_event('j1', {'type': 'game_state', 'state': 'end'})
+            self.assertFalse(job['game_running'])
+            self.app.handle_event('j1', {'type': 'game_state', 'state': 'start'})
+            self.app.handle_event('j1', {'type': 'game_state', 'state': 'start'})  # already open
+        self.assertEqual(len(self.opened), 1)
+        self.assertEqual(self.opened[0][0], 'https://live.nicovideo.jp/watch/lv9')
 
     def test_login_reopens_on_the_login_page(self):
         self.add_job()

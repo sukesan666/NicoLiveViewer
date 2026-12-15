@@ -6,6 +6,7 @@ Unknown protobuf fields are skipped; only routing, IDs, chat text and colors are
 from collections import OrderedDict
 from dataclasses import dataclass
 import hashlib
+import re
 import threading
 import time
 from urllib.parse import urlsplit
@@ -182,6 +183,56 @@ def decode_comment(data):
     return Comment(ident,text,time.monotonic(),color if special else decode_color(chat_fields.get(7,b'')),user,position,timestamp)
 
 
+@dataclass(frozen=True)
+class GameEvent:
+    """A Niconico live game (Akashic) starting or ending."""
+    id: str
+    state: str          # 'start' or 'end'
+    session: str = ''
+
+
+GAME_STATES = {'child_start': 'start', 'child_end': 'end'}
+
+
+def _strings(data, depth=0):
+    """Readable strings nested in a protobuf message, in field order."""
+    if depth > 6:return []
+    try:items=fields(data)
+    except ValueError:return []
+    found=[]
+    for value in items.values():
+        if not isinstance(value,bytes):continue
+        try:
+            text=value.decode('utf-8')
+            if text.isprintable() and text:found.append(text);continue
+        except UnicodeDecodeError:pass
+        found+=_strings(value,depth+1)
+    return found
+
+
+def decode_game_event(data):
+    """GameEvent from the akashicMessageServer stream, else None.
+
+    A game starting or ending arrives as NicoliveState field 13 holding
+    'child_start' / 'child_end' with the program id and a sessionId
+    (seen 2026-12-16); other frames there (game_end, aggregating_result)
+    are result notices and are ignored."""
+    try:
+        f=fields(data)
+        state=f.get(4)
+        akashic=fields(state).get(13) if isinstance(state,bytes) else None
+    except ValueError:return None
+    if not isinstance(akashic,bytes):return None
+    strings=_strings(akashic)
+    kind=next((GAME_STATES[s] for s in strings if s in GAME_STATES),None)
+    if not kind:return None
+    session=next((s for s in strings if re.fullmatch(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}',s)),'')
+    meta=f.get(1)
+    raw_ident=fields(meta).get(1,b'') if isinstance(meta,bytes) else b''
+    ident=raw_ident.decode('utf-8','replace') if isinstance(raw_ident,bytes) and raw_ident else hashlib.sha256(data).hexdigest()
+    return GameEvent(ident,kind,session)
+
+
 class RecentIDs:
     def __init__(self, limit=2000): self.values=OrderedDict(); self.limit=limit
     def add(self, value):
@@ -198,7 +249,10 @@ def allowed_uri(uri):
 
 
 class CommentReceiver:
-    def __init__(self, report=lambda text:None):
+    def __init__(self, report=lambda text:None, decode=None):
+        # decode turns one segment frame into an item with an .id (a
+        # Comment by default; GameEvent for the game message server).
+        self.decode=decode or decode_comment
         self.stop_event=threading.Event(); self.report=report
         self.lock=threading.Lock(); self.ids=RecentIDs(); self.segments=RecentIDs(200)
         self.active=set(); self.thread=None
@@ -232,7 +286,7 @@ class CommentReceiver:
                 if self.stop_event.is_set():return
                 try:
                     for frame in self._fetch(uri):
-                        c=decode_comment(frame)
+                        c=self.decode(frame)
                         with self.lock: fresh = c is not None and self.ids.add(c.id)
                         if fresh and not self.stop_event.is_set(): self.emit(c)
                     return
