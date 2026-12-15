@@ -422,3 +422,45 @@ class KickPlayerEventTests(unittest.TestCase):
         self.app.kick_players['someone'] = newer
         self.app.kick_player_event('someone', player, 'failed')
         self.assertEqual(self.app.status.get(), '')
+
+
+class KickGamificationRefreshTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = tk.Tk()
+        self.root.withdraw()
+        self.app = StudioApp(self.root, PreferenceStore(self.temp.name), FakeController, background=False)
+        self.app.kick_session_store.load = lambda: [{'name': 'session_token', 'value': 'x'}]
+
+    def tearDown(self):
+        self.app.shutdown()
+        self.temp.cleanup()
+
+    def test_a_refresh_asked_for_while_one_runs_happens_after_it(self):
+        started = []
+
+        class Thread:
+            def __init__(self, target=None, **kwargs):
+                started.append(target)
+
+            def start(self):
+                pass
+        with patch('nicoview.studio_ui.threading.Thread', Thread):
+            self.app.kick_refresh_gamification()
+            self.app.kick_refresh_gamification()  # e.g. right after a claim
+            self.assertEqual(len(started), 1)
+            self.app._handle_kick_gamification({'level': {'level': 1}, 'challenges': []}, '', False)
+            self.root.update()
+        self.assertEqual(len(started), 2)
+
+    def test_a_client_that_cannot_be_made_does_not_leave_the_refresh_stuck(self):
+        with patch('nicoview.studio_ui.KickClient', side_effect=RuntimeError('boom')):
+            self.app.kick_refresh_gamification()
+            for _ in range(100):
+                self.app.poll() if hasattr(self.app, 'poll') else None
+                self.root.update()
+                if not self.app._kick_gamification_busy:
+                    break
+                import time
+                time.sleep(0.02)
+        self.assertFalse(self.app._kick_gamification_busy)

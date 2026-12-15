@@ -101,7 +101,7 @@ class StudioApp:
         self.kick_followed=[];self.kick_tracker=LiveStartTracker();self._kick_connecting=set()
         self.kick_gamification=None;self.kick_rewards_window=None;self._kick_known_level=0
         self._kick_claiming_ids=set();self._kick_auto_claim_tried=set();self._kick_notified_claimable=set()
-        self._kick_last_gamification_at=0.0;self._kick_gamification_busy=False
+        self._kick_last_gamification_at=0.0;self._kick_gamification_busy=False;self._kick_gamification_again=False
         self.settings_dialog=None;self.kick_settings_dialog=None
         self.kick_session_store=None  # set after store is known below
         if background:self.store.migrate(app_dir())
@@ -1396,22 +1396,28 @@ class StudioApp:
                 self.kick_rewards_window.set_overview(None)
             return
         if self._kick_gamification_busy:
+            # A read already under way may predate a claim: read once more after it.
+            self._kick_gamification_again=True
             return
         self._kick_gamification_busy=True
         self._kick_last_gamification_at=time.time()
         def work():
-            client=KickClient(cookies)
+            client=None
             try:
+                client=KickClient(cookies)
                 self.events.put(('kick_gamification',(client.gamification_overview(),'',manual)))
             except Exception as exc:
                 self.events.put(('kick_gamification',(None,str(exc),manual)))
             finally:
-                client.close()
+                if client:client.close()
         threading.Thread(target=work,daemon=True,name='kick-gamification').start()
 
     def _handle_kick_gamification(self,overview,error,manual):
         self._kick_gamification_busy=False
         if self.closed or self.closing:return
+        if self._kick_gamification_again:
+            self._kick_gamification_again=False
+            self.root.after_idle(self.kick_refresh_gamification)
         if error or not isinstance(overview,dict):
             if manual and self.kick_rewards_window and self.kick_rewards_window.alive:
                 self.kick_rewards_window.set_error(tr('スタンプ報酬を取得できませんでした: {0}').format(tr(error)))
@@ -1449,14 +1455,15 @@ class StudioApp:
         if self.kick_rewards_window and self.kick_rewards_window.alive and self.kick_gamification:
             self.kick_rewards_window.set_overview(self.kick_gamification,claiming_ids=self._kick_claiming_ids)
         def work():
-            client=KickClient(cookies)
+            client=None
             try:
+                client=KickClient(cookies)
                 claimed=client.claim_challenge(challenge_id)
                 self.events.put(('kick_reward_claimed',(challenge_id,challenge,claimed,'',auto)))
             except Exception as exc:
                 self.events.put(('kick_reward_claimed',(challenge_id,challenge,None,str(exc),auto)))
             finally:
-                client.close()
+                if client:client.close()
         threading.Thread(target=work,daemon=True,name='kick-claim').start()
 
     def _handle_kick_reward_claimed(self,challenge_id,challenge,claimed,error,auto):
