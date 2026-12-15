@@ -109,6 +109,7 @@ class StudioApp:
         self.twitcasting_panel=None;self.twitcasting_players={};self._twitcasting_connecting=set()
         self.twitcasting_watcher=None;self.twitcasting_supporting=[];self.twitcasting_tracker=LiveStartTracker()
         self._twitcasting_notify_generation=0;self._twitcasting_catchup_busy=False;self._twitcasting_last_catchup_at=0.0
+        self._twitcasting_catchup_pending=None;self._twitcasting_catchup_job=None
         self.kick_followed=[];self.kick_tracker=LiveStartTracker();self._kick_connecting=set()
         self.kick_gamification=None;self.kick_rewards_window=None;self._kick_known_level=0
         self._kick_claiming_ids=set();self._kick_auto_claim_tried=set();self._kick_notified_claimable=set()
@@ -1286,7 +1287,8 @@ class StudioApp:
     TWITCASTING_PLAYER_MESSAGES={
         'reconnecting':'ツイキャスの再生が止まったため再接続しています: {0}',
         'recovered':'ツイキャスの配信に再接続しました: {0}',
-        'ended':'ツイキャスの配信が終了しました: {0}'}
+        'ended':'ツイキャスの配信が終了しました: {0}',
+        'closed':'ツイキャスの再生を停止しました: {0}'}
 
     def twitcasting_player_event(self,user,player,kind,data=None):
         if self.twitcasting_players.get(user) is not player:return
@@ -1295,7 +1297,7 @@ class StudioApp:
             self.status.set(tr(data or 'ツイキャスの再生に失敗しました。')[:300])
         elif kind in self.TWITCASTING_PLAYER_MESSAGES:
             self.status.set(tr(self.TWITCASTING_PLAYER_MESSAGES[kind]).format(author)[:300])
-        if kind in ('ended','failed'):
+        if kind in ('ended','failed','closed'):
             self.twitcasting_players.pop(user,None);player.stop()
         if self.twitcasting_panel:self.twitcasting_panel.refresh()
         self.update_sleep();self.refresh_all_list()
@@ -1413,8 +1415,16 @@ class StudioApp:
     def twitcasting_catch_up(self,disconnected_at):
         """After a Realtime reconnect: one new-lives read (5-minute cap)."""
         now=time.time()
-        if self.closed or self.closing or self._twitcasting_catchup_busy:return
-        if now-self._twitcasting_last_catchup_at<self.TWITCASTING_CATCHUP_SECONDS:return
+        if self.closed or self.closing:return
+        if self._twitcasting_catchup_busy or now-self._twitcasting_last_catchup_at<self.TWITCASTING_CATCHUP_SECONDS:
+            # Too soon (or a read is running): keep the earliest disconnect
+            # and read once the 5-minute spacing allows, so this gap is not lost.
+            pending=self._twitcasting_catchup_pending
+            self._twitcasting_catchup_pending=disconnected_at if pending is None else min(pending,disconnected_at)
+            if self._twitcasting_catchup_job is None:
+                wait=max(1.0,self._twitcasting_last_catchup_at+self.TWITCASTING_CATCHUP_SECONDS-now)
+                self._twitcasting_catchup_job=self.root.after(int(wait*1000),self._twitcasting_catch_up_pending)
+            return
         login=self._twitcasting_login()
         if not login or not self.twitcasting_supporting:return
         self._twitcasting_catchup_busy=True;self._twitcasting_last_catchup_at=now
@@ -1426,6 +1436,11 @@ class StudioApp:
             except Exception as exc:
                 self.events.put(('twitcasting_catchup',(None,disconnected_at,str(exc))))
         threading.Thread(target=work,daemon=True,name='twitcasting-catch-up').start()
+
+    def _twitcasting_catch_up_pending(self):
+        self._twitcasting_catchup_job=None
+        since,self._twitcasting_catchup_pending=self._twitcasting_catchup_pending,None
+        if since is not None:self.twitcasting_catch_up(since)
 
     def _handle_twitcasting_catchup(self,rows,disconnected_at,error):
         self._twitcasting_catchup_busy=False

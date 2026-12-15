@@ -27,18 +27,23 @@ import time
 import uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+from urllib.parse import parse_qsl, unquote, urlencode, urlparse, urlunparse
 
 from .playback import asset_path, build_player_args
 from .player_ipc import PlayerIPC
 
-USER_RE = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_-]{0,63}')
+# Plain ids, plus prefixed ones such as c:name (TwitCasting accounts) and
+# g:12345 (Google sign-in); about a third of live broadcasters use these.
+USER_RE = re.compile(r'(?:[a-z]{1,3}:)?[A-Za-z0-9_][A-Za-z0-9_-]{0,63}')
 MOVIE_PATH_RE = re.compile(r'/movie/(\d+)')
 WS_URL_RE = re.compile(r'wss://[^\s"\'<>]+')
 QUALITY_ORDER = ('high', 'medium', 'low')
 # How often a playing stream re-checks that it is still live.  The handoff
 # caps playback checks at about one light request per 30 seconds.
 LIVE_CHECK_SECONDS = 30.0
+# mpv sits idle (black, no file) when the stream cannot be opened; give it
+# this long to start before treating the idle player as stalled.
+IDLE_GRACE_SECONDS = 20.0
 COMMENT_MAX_CHARS = 500
 GIFT_LANES = 9
 GIFT_MAX_ACTIVE = 32
@@ -64,7 +69,7 @@ def parse_user(value):
         parts = [part for part in parsed.path.split('/') if part]
         if not parts:
             return ''
-        text = parts[0]
+        text = unquote(parts[0])
     text = text.lstrip('@').strip()
     return text if USER_RE.fullmatch(text) else ''
 
@@ -219,18 +224,19 @@ def parse_flowitem(command):
 
 
 def flowitem_image_urls(flow):
-    """Frame image URLs for a flowitem dict.
+    """Image URL for each flowing item of a flowitem dict, in order.
 
-    Research on real gifts showed the frames are ``<base>_1.png`` ..
-    ``<base>_<frames>.png`` regardless of the start argument; with zero
-    frames the base name itself is the image.
+    The official effect (ItemEffect.js) shows one still image per item:
+    item ``i`` uses ``<base>_<(start + i) % frames + 1>.png``, or the base
+    name itself when frames is 0.  The images are alternatives, not
+    animation frames, so they are never cycled.
     """
     if not flow:
         return []
     if flow['frames'] <= 0:
-        return [flow['base_url']]
-    return [f"{flow['base_url']}_{index}.png"
-            for index in range(1, flow['frames'] + 1)]
+        return [flow['base_url']] * flow['count']
+    return [f"{flow['base_url']}_{(flow['start'] + index) % flow['frames'] + 1}.png"
+            for index in range(flow['count'])]
 
 
 def parse_gift_payload(payload):
@@ -413,16 +419,16 @@ class GiftOverlay:
         """Fetch images (blocking; call from a worker thread) and queue."""
         flow = gift.get('flow')
         if flow:
-            images = [self.image_cache.get(url)
-                      for url in flowitem_image_urls(flow)]
-            images = [image for image in images if image]
-            if not images:
-                return 0
             added = 0
-            for index in range(flow['count']):
+            delay = 0.0
+            for url in flowitem_image_urls(flow):
+                image = self.image_cache.get(url)
+                if not image:
+                    continue
                 duration = flow['duration_ms'] / 1000.0 * self.rng.uniform(0.5, 2.0)
-                if self._queue('flow', images, duration, delay=index * 0.35):
+                if self._queue('flow', [image], duration, delay=delay):
                     added += 1
+                delay += duration * self.rng.random() / 5
             return added
         image = self.image_cache.get(gift.get('image', ''))
         if not image:
@@ -472,9 +478,7 @@ class GiftOverlay:
             if progress >= 1:
                 finished.append(entry)
                 continue
-            images = entry['images']
-            image = images[int((now - entry['start']) * 6) % len(images)] \
-                if entry['kind'] == 'flow' and len(images) > 1 else images[0]
+            image = entry['images'][0]
             scale = osd_height / 720.0
             draw_w = max(1, int(image['width'] * scale))
             draw_h = max(1, int(image['height'] * scale))
@@ -722,6 +726,7 @@ class TwitCastingPlayer:
         self.ipc.observe()
         self._send_ipc(['observe_property', 101, 'osd-width'])
         self._send_ipc(['observe_property', 102, 'osd-height'])
+        self._send_ipc(['observe_property', 103, 'idle-active'])
         # Script registration completes asynchronously after player startup.
         self._stop.wait(0.3)
         self._send_config()
@@ -795,12 +800,17 @@ class TwitCastingPlayer:
                 target=self._comment_loop, args=(self._comment_generation,),
                 daemon=True, name='twitcasting-comments')
             comment_thread.start()
-            ended = self._wait_player()
+            result = self._wait_player()
             self._close_player()
             if self._stop.is_set():
                 return
-            if ended:
+            if result == 'ended':
                 self._finish('ended')
+                return
+            if result == 'closed':
+                # The user closed the mpv window (or quit it): stop, do
+                # not reopen the player.
+                self._finish('closed')
                 return
             # mpv exited on its own: relaunch only while still live.
             self.state = 'reconnecting'
@@ -821,22 +831,40 @@ class TwitCastingPlayer:
         self._emit(state, message)
 
     def _wait_player(self):
-        """True when the broadcast ended, False when mpv exited by itself."""
-        next_check = time.monotonic() + LIVE_CHECK_SECONDS
+        """'ended' (broadcast over), 'closed' (user quit mpv) or 'stalled'.
+
+        'stalled' means playback stopped by itself and the caller should
+        check liveness and relaunch.
+        """
+        started = time.monotonic()
+        next_check = started + LIVE_CHECK_SECONDS
+        saw_playing = False
         while not self._stop.is_set():
             process = self.process
-            if process is None or process.poll() is not None:
-                return False
-            # With --idle=yes mpv stays open at EOF instead of exiting; treat
-            # EOF as an exit so the caller can check liveness and relaunch.
-            if self.ipc and self.ipc.snapshot().get('eof-reached'):
-                return False
+            if process is None:
+                return 'stalled'
+            code = process.poll()
+            if code is not None:
+                # mpv exits with 0 when the user closes its window or quits;
+                # anything else is a crash worth a relaunch.
+                return 'closed' if code == 0 else 'stalled'
+            snapshot = self.ipc.snapshot() if self.ipc else {}
+            # With --idle=yes mpv stays open at EOF or after a failed open
+            # (for example an expired playlist cookie) instead of exiting.
+            if snapshot.get('eof-reached'):
+                return 'stalled'
+            idle = snapshot.get('idle-active')
+            if idle is False:
+                saw_playing = True
+            elif idle is True and (saw_playing or
+                                   time.monotonic() - started >= IDLE_GRACE_SECONDS):
+                return 'stalled'
             if time.monotonic() >= next_check:
                 next_check = time.monotonic() + LIVE_CHECK_SECONDS
                 if self.client.is_live(self.stream['user'], self.stream.get('movie_id')) is False:
-                    return True
+                    return 'ended'
             self._stop.wait(0.5)
-        return False
+        return 'stalled'
 
     def _comment_loop(self, generation):
         backoff = 2.0
@@ -1030,6 +1058,7 @@ def parse_oauth_params(params, expected_state):
     never contain the token or state values.
     """
     params = params if isinstance(params, dict) else {}
+    # TwitCasting reports a cancel as ?result=denied without a state.
     if str(params.get('result') or '') == 'denied':
         raise TwitCastingError('ツイキャスのログインがキャンセルされました。')
     state = str(params.get('state') or '')
@@ -1117,9 +1146,10 @@ _CALLBACK_PAGE = """<!doctype html>
 <body><p id="msg">ログイン結果をアプリへ渡しています…</p>
 <script>
 (function () {
-  var params = new URLSearchParams(location.hash.replace(/^#/, ''));
   var body = {};
-  params.forEach(function (value, key) { body[key] = value; });
+  [location.search.replace(/^\\?/, ''), location.hash.replace(/^#/, '')].forEach(function (part) {
+    new URLSearchParams(part).forEach(function (value, key) { body[key] = value; });
+  });
   history.replaceState(null, '', location.pathname);
   fetch(location.pathname + '/token', {
     method: 'POST',

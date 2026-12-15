@@ -84,6 +84,13 @@ class ParseUserTests(unittest.TestCase):
         self.assertEqual(parse_user('https://twitcasting.tv/some_user'), 'some_user')
         self.assertEqual(parse_user('https://twitcasting.tv/some_user/movie/123'), 'some_user')
         self.assertEqual(parse_user('twitcasting.tv/some_user'), 'some_user')
+        # About a third of broadcasters have prefixed ids (c:..., g:...).
+        self.assertEqual(parse_user('c:some_user'), 'c:some_user')
+        self.assertEqual(parse_user('https://twitcasting.tv/c:some_user'), 'c:some_user')
+        self.assertEqual(parse_user('https://twitcasting.tv/g:1234567890/movie/5'), 'g:1234567890')
+        self.assertEqual(parse_user('https://twitcasting.tv/c%3Asome_user'), 'c:some_user')
+        self.assertEqual(parse_user('c:'), '')
+        self.assertEqual(parse_user('http://evil:x'), '')
 
     def test_rejects_other_hosts_and_junk(self):
         self.assertEqual(parse_user('https://example.com/some_user'), '')
@@ -222,11 +229,21 @@ class GiftTests(unittest.TestCase):
         self.assertEqual(flow['duration_ms'], 3000)
         self.assertEqual(flowitem_image_urls(flow)[0],
                          'https://twitcasting.tv/img/anim/anim_tea_10.winter_1.png')
-        self.assertEqual(len(flowitem_image_urls(flow)), 5)
+        # One still image per flowing item: (start + i) % frames + 1.
+        self.assertEqual(len(flowitem_image_urls(flow)), 1)
         coin = parse_flowitem(
             'flowitem("https://twitcasting.tv/img/anim/cp_coin", 3000, 2, 0, 2);')
         self.assertEqual(coin['count'], 2)
-        self.assertEqual(len(flowitem_image_urls(coin)), 2)
+        self.assertEqual(flowitem_image_urls(coin),
+                         ['https://twitcasting.tv/img/anim/cp_coin_1.png',
+                          'https://twitcasting.tv/img/anim/cp_coin_2.png'])
+        three = parse_flowitem(
+            'flowitem("https://twitcasting.tv/img/anim/x", 3000, 3, 1, 2)')
+        self.assertEqual([u[-6:] for u in flowitem_image_urls(three)],
+                         ['_2.png', '_1.png', '_2.png'])
+        plain = parse_flowitem('flowitem("https://twitcasting.tv/img/anim/y", 3000, 2, 0, 0)')
+        self.assertEqual(flowitem_image_urls(plain),
+                         ['https://twitcasting.tv/img/anim/y'] * 2)
         self.assertIsNone(parse_flowitem('flowitemwithsteam("x", 1, 1, 0, 1)'))
         self.assertIsNone(parse_flowitem(
             'flowitem("https://example.com/x", 3000, 1, 0, 2)'))
@@ -1037,3 +1054,74 @@ class LiveNotificationTests(unittest.TestCase):
             ['app', 'nicoview://kick/user_one']), '')
         self.assertEqual(twitcasting_user_from_argv(
             ['app', 'nicoview://twitcasting/bad id!']), '')
+
+
+class PlayerWaitTests(unittest.TestCase):
+    """How the player tells a user-closed window from a stalled stream."""
+
+    def make_player(self, poll=None, snapshots=()):
+        import nicoview.twitcasting as tc
+
+        class Client:
+            def is_live(self, user, movie_id=''):
+                return True
+
+        class Process:
+            def __init__(self, code):
+                self.code = code
+
+            def poll(self):
+                return self.code
+
+        class Ipc:
+            def __init__(self, items):
+                self.items = list(items)
+
+            def snapshot(self):
+                return self.items.pop(0) if len(self.items) > 1 else self.items[0]
+
+        player = tc.TwitCastingPlayer(
+            {'user': 'c:someone', 'movie_id': '1', 'hls_url': 'https://x.twitcasting.tv/a.m3u8'},
+            'mpv.exe', clean_settings({}), client=Client())
+        player.process = Process(poll)
+        player.ipc = Ipc(snapshots or [{}])
+        player._stop.wait = lambda seconds: False  # no real sleeping
+        return player
+
+    def test_closing_the_mpv_window_stops_instead_of_reopening(self):
+        self.assertEqual(self.make_player(poll=0)._wait_player(), 'closed')
+
+    def test_a_crashed_mpv_is_relaunched(self):
+        self.assertEqual(self.make_player(poll=3)._wait_player(), 'stalled')
+
+    def test_an_idle_player_after_playing_is_treated_as_stalled(self):
+        player = self.make_player(snapshots=[{'idle-active': False},
+                                             {'idle-active': False},
+                                             {'idle-active': True}])
+        self.assertEqual(player._wait_player(), 'stalled')
+
+    def test_a_player_that_never_leaves_idle_is_stalled_after_the_grace_time(self):
+        import nicoview.twitcasting as tc
+        player = self.make_player(snapshots=[{'idle-active': True}])
+        clock = iter([0.0, 1.0, tc.IDLE_GRACE_SECONDS + 1, tc.IDLE_GRACE_SECONDS + 2])
+        original = tc.time.monotonic
+        tc.time.monotonic = lambda: next(clock)
+        try:
+            self.assertEqual(player._wait_player(), 'stalled')
+        finally:
+            tc.time.monotonic = original
+
+    def test_flowing_items_each_use_one_still_image(self):
+        from nicoview.twitcasting import GiftOverlay
+
+        class Cache:
+            def get(self, url):
+                return {'path': url, 'width': 10, 'height': 10, 'stride': 40}
+
+        sent = []
+        overlay = GiftOverlay(lambda c: sent.append(c) or True, lambda: (1280, 720),
+                              Cache(), rng=random.Random(1), clock=lambda: 100.0)
+        flow = parse_flowitem('flowitem("https://twitcasting.tv/img/anim/x", 3000, 2, 0, 2)')
+        self.assertEqual(overlay.add_gift({'flow': flow}), 2)
+        self.assertEqual([e['images'][0]['path'][-6:] for e in overlay._active],
+                         ['_1.png', '_2.png'])
