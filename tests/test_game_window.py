@@ -123,9 +123,16 @@ class HostTests(unittest.TestCase):
         self.assertIn('--game-window', cmd)
         first = json.loads(self.proc.stdin.getvalue().splitlines()[0])
         self.assertEqual(first, {'type': 'open', 'url': 'https://live.nicovideo.jp/watch/lv1',
-                                 'title': 'T', 'topmost': False, 'storage': '/profile', 'cookies': []})
+                                 'title': 'T', 'topmost': False, 'storage': '/profile', 'cookies': [],
+                                 'overlay': False, 'follow_pid': 0})
         with self.assertRaises(ValueError):
             GameWindowHost(lambda m: None, popen=lambda *a, **k: FakeProc()).open('https://example.com', 'T', '/p')
+
+    def test_a_player_process_asks_for_the_overlay_on_windows_only(self):
+        self.host.open(watch_url('lv1'), 'T', '/profile', follow_pid=4321)
+        first = json.loads(self.proc.stdin.getvalue().splitlines()[0])
+        windows = game_window.os.name == 'nt'
+        self.assertEqual((first['overlay'], first['follow_pid']), (windows, 4321 if windows else 0))
 
     def test_helper_events_are_passed_on_and_closed_is_sent_once(self):
         self.host.open(watch_url('lv1'), 'T', '/p')
@@ -163,9 +170,10 @@ class StudioGameTests(unittest.TestCase):
             def __init__(host, on_event):
                 host.on_event, host.running, host.closed = on_event, False, False
 
-            def open(host, url, title, storage, topmost=True, cookies=None):
+            def open(host, url, title, storage, topmost=True, cookies=None, follow_pid=0):
                 host.running = True
                 host.cookies = cookies
+                host.follow_pid = follow_pid
                 self.opened.append((url, title, topmost, host))
                 return host
 
@@ -181,7 +189,7 @@ class StudioGameTests(unittest.TestCase):
         from test_studio_shell import FakeController
         job = {'url': url, 'title': 'Prog', 'local_path': '', 'preview': False, 'seekable': False,
                'controller': FakeController(), 'settings': {'volume': 50, 'muted': False},
-               'duration': 0, 'position': 0, 'mode': 'play', 'state': ''}
+               'duration': 0, 'position': 0, 'mode': 'play', 'state': '', 'schedule_id': ''}
         job.update(extra)
         self.app.jobs[ident] = job
         self.app.tree.insert('', 'end', iid=ident, values=('ニコ生', '再生', 'Prog', ''))
@@ -222,6 +230,23 @@ class StudioGameTests(unittest.TestCase):
         self.assertEqual(len(self.opened), 1)
         self.assertEqual(self.opened[0][0], 'https://live.nicovideo.jp/watch/lv9')
 
+    @unittest.skipUnless(game_window.os.name == 'nt', 'overlay is Windows only')
+    def test_the_overlay_setting_lays_the_game_over_the_player(self):
+        job = self.add_job()
+        with patch('nicoview.studio_ui.GameWindowHost', self.Host), \
+                patch('nicoview.studio_ui.game_supported', lambda: ''):
+            self.app.handle_event('j1', {'type': 'job_ready', 'mode': 'play', 'player_pid': 4321})
+            self.assertEqual(job['player_pid'], 4321)
+            self.app.open_game()
+            self.assertEqual(self.opened[-1][3].follow_pid, 0)  # setting off: own window
+            self.app.close_game('j1')
+            self.app.settings['game_overlay'] = True
+            self.app.open_game()
+            self.assertEqual(self.opened[-1][3].follow_pid, 4321)
+            self.assertIn('重ね', self.app.status.get())
+            self.app.open_game_login()  # the login page always gets its own window
+            self.assertEqual(self.opened[-1][3].follow_pid, 0)
+
     def test_login_reopens_on_the_login_page(self):
         self.add_job()
         with patch('nicoview.studio_ui.GameWindowHost', self.Host), \
@@ -259,3 +284,96 @@ class StudioGameTests(unittest.TestCase):
         self.app.close_game('j1')
         self.assertTrue(host.closed)
         self.assertNotIn('j1', self.app.game_windows)
+
+
+class FakeUser32:
+    """Just enough of user32 for VideoFollower.step."""
+
+    def __init__(self):
+        self.visible = {1: True, 2: True}   # 1: player, 2: our window
+        self.iconic = False
+        self.client = (0, 0, 800, 450)
+        self.origin = (100, 50)
+        self.calls = []
+
+    def __getattr__(self, name):
+        return _Fn(self, name)
+
+
+class _Fn:
+    def __init__(self, user, name):
+        self.user, self.name = user, name
+        self.argtypes = self.restype = None
+
+    def __call__(self, *args):
+        u = self.user
+        u.calls.append((self.name,) + args)
+        if self.name == 'FindWindowW':
+            return 2
+        if self.name == 'IsWindow':
+            return True
+        if self.name == 'IsWindowVisible':
+            return u.visible.get(args[0], False)
+        if self.name == 'IsIconic':
+            return u.iconic
+        if self.name == 'GetClientRect':
+            r = args[1]._obj
+            r.left, r.top, r.right, r.bottom = u.client
+            return True
+        if self.name == 'ClientToScreen':
+            p = args[1]._obj
+            p.x, p.y = u.origin
+            return True
+        if self.name == 'ShowWindow':
+            u.visible[args[0]] = args[1] != 0
+        if self.name == 'SetWindowPos':
+            u.visible[args[0]] = True
+        return 0
+
+
+@unittest.skipUnless(game_window.os.name == 'nt', 'Win32 only')
+class VideoFollowerTests(unittest.TestCase):
+    def make(self, running):
+        user = FakeUser32()
+        follower = game_window.VideoFollower(1234, 'T', lambda: running[0], lambda: None, user32=user)
+        follower.alive = lambda: True
+        follower.find_target = lambda: 1
+        follower.empty_region = lambda: 'EMPTY'
+        return user, follower
+
+    def calls(self, user, name):
+        return [c for c in user.calls if c[0] == name]
+
+    def test_it_lies_over_the_player_and_lets_clicks_through_until_a_game_runs(self):
+        running = [False]
+        user, follower = self.make(running)
+        self.assertTrue(follower.step())
+        self.assertEqual(self.calls(user, 'SetWindowPos')[-1][3:7], (100, 50, 800, 450))
+        self.assertIn(('SetWindowLongPtrW', 2, -8, 1), user.calls)  # owned by the player
+        self.assertEqual(self.calls(user, 'SetWindowRgn')[-1][2], 'EMPTY')
+        running[0] = True
+        user.calls.clear()
+        follower.step()
+        self.assertEqual(self.calls(user, 'SetWindowRgn')[-1][2], None)  # whole window
+        user.calls.clear()
+        follower.step()
+        self.assertEqual(self.calls(user, 'SetWindowPos') + self.calls(user, 'SetWindowRgn'), [])  # nothing moved
+
+    def test_it_follows_moves_and_hides_with_a_minimized_player(self):
+        running = [True]
+        user, follower = self.make(running)
+        follower.step()
+        user.origin = (300, 200)
+        follower.step()
+        self.assertEqual(self.calls(user, 'SetWindowPos')[-1][3:5], (300, 200))
+        user.iconic = True
+        follower.step()
+        self.assertFalse(user.visible[2])
+        user.iconic = False
+        follower.step()
+        self.assertTrue(user.visible[2])
+
+    def test_it_reports_a_closed_player(self):
+        user, follower = self.make([True])
+        follower.alive = lambda: False
+        self.assertFalse(follower.step())

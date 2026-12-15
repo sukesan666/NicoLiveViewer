@@ -522,13 +522,18 @@ class StudioApp:
             if holder:self.events.put(('game',(ident,holder[0],message)))
         host=GameWindowHost(on_event);holder.append(host)
         title=tr('ニコ生ゲーム — {0}').format(job.get('title') or lv)
+        # Over mpv's video when set and the player is known; the login
+        # page always gets a window of its own.
+        follow=job.get('player_pid',0) if (os.name=='nt' and not login and self.settings.get('game_overlay',False)) else 0
         try:
             host.open(login_url(lv) if login else watch_url(lv),title,self.store.directory/'game-webview',
-                      topmost=self.settings.get('game_topmost',True),cookies=[] if login else self.cookies())
+                      topmost=self.settings.get('game_topmost',True),cookies=[] if login else self.cookies(),
+                      follow_pid=follow)
         except (OSError,ValueError):
             self.status.set(tr('ニコ生ゲームの画面を開けませんでした。'));return
         self.game_windows[ident]=host
         self.status.set(tr('ゲーム画面でニコニコにログインしてください。ログインが終わると番組のゲームが表示されます。') if login
+                        else tr('ニコ生ゲームを映像の上に重ねています…ゲームが動いている間だけ表示されます。') if follow
                         else tr('ニコ生ゲームの画面を開いています…'))
 
     def game_state_changed(self,ident,job,state):
@@ -637,6 +642,9 @@ class StudioApp:
                 except (OSError,ValueError):pass
         elif kind=='job_ready':
             was_ready=job.get('ever_ready')
+            pid=event.get('player_pid')
+            # mpv's process, for the game window to lie over its video.
+            job['player_pid']=pid if isinstance(pid,int) and pid>0 else 0
             job['ready']=True;job['ever_ready']=True;job['retries']=0;job['disconnect_notified']=False;job['error_notified']=False
             if not job['preview']:
                 # Reservation playback/recording reaches job_ready the same

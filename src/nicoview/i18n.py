@@ -707,6 +707,8 @@ ENGLISH = {
     'ゲーム画面でログイン': 'Log in on the game screen',
     'ゲーム': 'Game',
     'ニコ生ゲームが始まったら自動でゲーム画面を開く': 'Open the game window automatically when a Niconico game starts',
+    'ニコ生ゲームを再生中の映像の上に重ねて表示する（ゲームの背景は黒になります）': 'Show Niconico games over the playing video (the game background becomes black)',
+    'ニコ生ゲームを映像の上に重ねています…ゲームが動いている間だけ表示されます。': 'Laying the game over the video… It shows only while a game is running.',
     'ニコ生ゲームが始まったので、ゲーム画面を開きました: {0}': 'A game started, so the game window was opened: {0}',
     'ニコ生ゲームが始まりました。「ゲーム」ボタンで表示できます: {0}': 'A game started. Press "Game" to show it: {0}',
     'ニコ生ゲームの画面を最前面に表示': 'Keep the Niconico game window on top',

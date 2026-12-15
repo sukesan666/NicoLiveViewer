@@ -130,7 +130,7 @@ def webview2_installed():
 LAYER = '[class*="akashic-game-view-layer"]'
 GAME_ORIGIN = 'https://resource.akashic.coe.nicovideo.jp/'
 
-ISOLATE_JS = r"""
+_ISOLATE = r"""
 (() => {
   if (!/^https:\/\/live\.nicovideo\.jp\/watch\//.test(location.href)) return 'other';
   if (window.__nlvGame) return 'again';
@@ -138,12 +138,12 @@ ISOLATE_JS = r"""
   const LAYER = '%(layer)s';
   const style = document.createElement('style');
   style.textContent = `
-    html, body { overflow: hidden !important; background: #000 !important; }
+    html, body { overflow: hidden !important; background: %(background)s !important; }
     body * { visibility: hidden !important; }
     ${LAYER}, ${LAYER} * { visibility: visible !important; }
     ${LAYER} { position: fixed !important; left: 0 !important; top: 0 !important;
       width: 640px !important; height: 360px !important; z-index: 2147483646 !important;
-      transform-origin: 0 0 !important; background: #000 !important; overflow: hidden !important;
+      transform-origin: 0 0 !important; background: %(background)s !important; overflow: hidden !important;
       contain: paint !important; }
     #nlv-wait { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
       color: #bbb; font: 16px sans-serif; visibility: visible !important; z-index: 2147483645; }
@@ -163,7 +163,7 @@ ISOLATE_JS = r"""
     // The game runs without the official video: keep it silent and paused
     // so the stream is not downloaded next to the player's own.
     document.querySelectorAll('video').forEach(v => { v.muted = true; if (!v.paused) v.pause(); });
-    wait.style.display = window.__nlvRunning() ? 'none' : 'flex';
+    wait.style.display = (%(overlay)s || window.__nlvRunning()) ? 'none' : 'flex';
   };
   // The game frame is briefly replaced between rounds: only a frame
   // missing for 5 seconds in a row counts as the game having stopped.
@@ -179,8 +179,22 @@ ISOLATE_JS = r"""
   addEventListener('resize', tick);
   return 'isolated';
 })()
-""" % {'layer': LAYER, 'origin': GAME_ORIGIN,
-       'waiting': json.dumps('ゲームは始まっていません。始まるとここに表示されます。', ensure_ascii=False)}
+"""
+
+
+def isolate_js(overlay=False):
+    """Page script showing only the game layer.
+
+    overlay: no waiting text, for the window that lies over the player's
+    video (hidden while no game runs)."""
+    return _ISOLATE % {'layer': LAYER, 'origin': GAME_ORIGIN,
+                       'background': '#000',
+                       'overlay': 'true' if overlay else 'false',
+                       'waiting': json.dumps('ゲームは始まっていません。始まるとここに表示されます。',
+                                             ensure_ascii=False)}
+
+
+ISOLATE_JS = isolate_js(False)
 
 STATUS_JS = r"""
 (() => {
@@ -193,6 +207,147 @@ STATUS_JS = r"""
                          running: !!(window.__nlvRunning && window.__nlvRunning()), loggedIn});
 })()
 """
+
+
+# --- overlay on the player's video (Windows) --------------------------------
+
+class VideoFollower:
+    """Keeps one window over the client area of another process's main
+    window: owned by it (so it stays just above it and minimizes with
+    it) and moved with it.
+
+    While `visible()` is false the window gets an empty region instead of
+    being hidden: it draws nothing and clicks fall through to the player,
+    but WebView2 still counts it as visible. (A hidden WebView2 never
+    builds the game; checked 2026-12-16.)"""
+
+    INTERVAL = 0.1
+
+    def __init__(self, pid, own_title, visible, on_gone, user32=None):
+        import ctypes
+        from ctypes import wintypes as W
+        self.ctypes, self.W = ctypes, W
+        self.user32 = user32 or ctypes.WinDLL('user32', use_last_error=True)
+        self.kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        self.pid, self.own_title, self.visible, self.on_gone = int(pid), own_title, visible, on_gone
+        self.target = None
+        self.own = None
+        self.placed = None
+        u = self.user32
+        u.FindWindowW.argtypes = [W.LPCWSTR, W.LPCWSTR]
+        u.FindWindowW.restype = W.HWND
+        u.GetWindowThreadProcessId.argtypes = [W.HWND, ctypes.POINTER(W.DWORD)]
+        u.IsWindow.argtypes = [W.HWND]
+        u.IsWindowVisible.argtypes = [W.HWND]
+        u.IsIconic.argtypes = [W.HWND]
+        u.GetWindowRect.argtypes = [W.HWND, ctypes.POINTER(W.RECT)]
+        u.GetClientRect.argtypes = [W.HWND, ctypes.POINTER(W.RECT)]
+        u.ClientToScreen.argtypes = [W.HWND, ctypes.POINTER(W.POINT)]
+        u.SetWindowPos.argtypes = [W.HWND, W.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, W.UINT]
+        u.ShowWindow.argtypes = [W.HWND, ctypes.c_int]
+        u.SetWindowRgn.argtypes = [W.HWND, W.HRGN, W.BOOL]
+        gdi = ctypes.WinDLL('gdi32')
+        gdi.CreateRectRgn.argtypes = [ctypes.c_int] * 4
+        gdi.CreateRectRgn.restype = W.HRGN
+        self.empty_region = lambda: gdi.CreateRectRgn(0, 0, 0, 0)
+        self.clipped = None
+        u.SetWindowLongPtrW.argtypes = [W.HWND, ctypes.c_int, ctypes.c_ssize_t]
+        u.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+        u.GetWindowLongPtrW.argtypes = [W.HWND, ctypes.c_int]
+        u.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+
+        self.enum_proc = ctypes.WINFUNCTYPE(W.BOOL, W.HWND, W.LPARAM)
+        u.EnumWindows.argtypes = [self.enum_proc, W.LPARAM]
+        self.kernel32.OpenProcess.argtypes = [W.DWORD, W.BOOL, W.DWORD]
+        self.kernel32.OpenProcess.restype = W.HANDLE
+        self.kernel32.GetExitCodeProcess.argtypes = [W.HANDLE, ctypes.POINTER(W.DWORD)]
+        self.kernel32.CloseHandle.argtypes = [W.HANDLE]
+
+    def alive(self):
+        handle = self.kernel32.OpenProcess(0x1000, False, self.pid)  # QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        try:
+            code = self.W.DWORD()
+            return bool(self.kernel32.GetExitCodeProcess(handle, self.ctypes.byref(code))) and code.value == 259
+        finally:
+            self.kernel32.CloseHandle(handle)
+
+    def find_target(self):
+        """The largest visible top-level window of the process."""
+        found = []
+        W, ctypes, u = self.W, self.ctypes, self.user32
+
+        def each(hwnd, _):
+            pid = W.DWORD()
+            u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if pid.value == self.pid and u.IsWindowVisible(hwnd):
+                r = W.RECT()
+                u.GetWindowRect(hwnd, ctypes.byref(r))
+                found.append(((r.right - r.left) * (r.bottom - r.top), hwnd))
+            return True
+        u.EnumWindows(self.enum_proc(each), 0)
+        return max(found)[1] if found else None
+
+    def client_rect(self):
+        """(x, y, w, h) of the target's client area on screen, or None
+        while it is hidden or minimized."""
+        u, W, ctypes = self.user32, self.W, self.ctypes
+        if not self.target or not u.IsWindowVisible(self.target) or u.IsIconic(self.target):
+            return None
+        r = W.RECT()
+        if not u.GetClientRect(self.target, ctypes.byref(r)) or r.right < 64 or r.bottom < 64:
+            return None
+        origin = W.POINT(0, 0)
+        u.ClientToScreen(self.target, ctypes.byref(origin))
+        return (origin.x, origin.y, r.right, r.bottom)
+
+    def step(self):
+        """One tracking pass; False once the player is gone."""
+        u = self.user32
+        if not self.alive():
+            return False
+        if not self.own:
+            self.own = u.FindWindowW(None, self.own_title)
+            if not self.own:
+                return True
+            # WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW: no focus theft, no taskbar
+            # button. (Not see-through: WebView2 draws with DirectComposition,
+            # which ignores layered-window colour keys; checked 2026-12-16.)
+            style = u.GetWindowLongPtrW(self.own, -20)
+            u.SetWindowLongPtrW(self.own, -20, style | 0x8000000 | 0x80)
+        if not self.target or not u.IsWindow(self.target):
+            self.target = self.find_target()
+            if not self.target:
+                return True
+            u.SetWindowLongPtrW(self.own, -8, self.target)  # GWLP_HWNDPARENT: owner
+            self.placed = None
+        rect = self.client_rect()
+        if not rect:
+            # The player is minimized or hidden: so is the game.
+            if u.IsWindowVisible(self.own):
+                u.ShowWindow(self.own, 0)  # SW_HIDE
+            self.placed = None
+            return True
+        if rect != self.placed or not u.IsWindowVisible(self.own):
+            # SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW
+            u.SetWindowPos(self.own, None, rect[0], rect[1], rect[2], rect[3], 0x0010 | 0x0200 | 0x0040)
+            self.placed = rect
+        clip = not self.visible()
+        if clip != self.clipped:
+            # The system owns a region once set; None restores the whole window.
+            u.SetWindowRgn(self.own, self.empty_region() if clip else None, True)
+            self.clipped = clip
+        return True
+
+    def run(self, stop):
+        while not stop.wait(self.INTERVAL):
+            try:
+                if not self.step():
+                    self.on_gone()
+                    return
+            except Exception:
+                continue
 
 
 # --- helper process --------------------------------------------------------
@@ -227,15 +382,34 @@ def helper_main(stdin=None, stdout=None):
         return 2
     storage = str(first.get('storage') or '')
     cookies = session_cookies(first.get('cookies')) if HANDOVER_COOKIES else []
+    follow_pid = first.get('follow_pid')
+    overlay = (os.name == 'nt' and bool(first.get('overlay')) and isinstance(follow_pid, int)
+               and follow_pid > 0)
+    title = str(first.get('title') or 'ニコ生ゲーム')[:200]
+    running_flag = [False]
+    if overlay:
+        # Found again by title to place it over the player: make it unique.
+        import uuid
+        title += ' ' + uuid.uuid4().hex[:8]
+        # Created shown, right over the video: WebView2 keeps a window
+        # created hidden (and shown later with Win32) suspended.
+        follower = VideoFollower(follow_pid, title, lambda: running_flag[0], lambda: player_gone())
+        follower.target = follower.find_target()
+        place = follower.client_rect() or (0, 0, 960, 540)
+        options = dict(frameless=True, focus=False, easy_drag=False, on_top=False,
+                       background_color='#000000', x=place[0], y=place[1])
+        size = place[2:]
+    else:
+        options = dict(on_top=bool(first.get('topmost', True)), background_color='#000000')
+        size = (960, 560)
     # With cookies to hand over, start on a blank page: WebView2 must be
     # ready before they can be set, and the watch page must load after.
-    window = webview.create_window(str(first.get('title') or 'ニコ生ゲーム')[:200],
-                                   None if cookies else url,
+    window = webview.create_window(title, None if cookies else url,
                                    html='<body style="background:#000"></body>' if cookies else None,
-                                   width=960, height=560, min_size=(320, 200),
-                                   on_top=bool(first.get('topmost', True)), background_color='#000000')
+                                   width=size[0], height=size[1], min_size=(320, 200), **options)
     closing = threading.Event()
     primed = [not cookies]
+    page_script = isolate_js(overlay)
 
     def on_loaded():
         if not primed[0]:
@@ -248,7 +422,7 @@ def helper_main(stdin=None, stdout=None):
             window.load_url(url)
             return
         try:
-            window.evaluate_js(ISOLATE_JS)
+            window.evaluate_js(page_script)
         except Exception:
             pass
 
@@ -281,7 +455,7 @@ def helper_main(stdin=None, stdout=None):
 
     def watch_status():
         last = {}
-        while not closing.wait(STATUS_SECONDS):
+        while not closing.wait(1.0 if overlay else STATUS_SECONDS):
             try:
                 status = json.loads(window.evaluate_js(STATUS_JS) or '{}')
             except Exception:
@@ -289,6 +463,7 @@ def helper_main(stdin=None, stdout=None):
             if not status.get('watch'):
                 continue
             running = bool(status.get('running'))
+            running_flag[0] = running
             if last.get('running') != running:
                 out('game', running=running)
             logged_in = status.get('loggedIn')
@@ -296,9 +471,19 @@ def helper_main(stdin=None, stdout=None):
                 out('login', logged_in=logged_in)
             last = {'running': running, 'logged_in': logged_in}
 
+    def player_gone():
+        if not closing.is_set():
+            closing.set()
+            try:
+                window.destroy()
+            except Exception:
+                pass
+
     def started():
         out('ready')
         threading.Thread(target=read_commands, daemon=True, name='game-commands').start()
+        if overlay:
+            threading.Thread(target=follower.run, args=(closing,), daemon=True, name='game-follow').start()
         watch_status()
 
     kwargs = {'private_mode': False}
@@ -341,7 +526,7 @@ class GameWindowHost:
     def running(self):
         return bool(self.proc and self.proc.poll() is None)
 
-    def open(self, url, title, storage, topmost=True, cookies=None):
+    def open(self, url, title, storage, topmost=True, cookies=None, follow_pid=0):
         if not (program_id(url) or str(url).startswith('https://account.nicovideo.jp/login?')):
             raise ValueError('Invalid game page')
         env = os.environ.copy()
@@ -356,8 +541,10 @@ class GameWindowHost:
             except Exception:
                 self.job = None
         threading.Thread(target=self._read, args=(self.proc,), daemon=True, name='game-window').start()
+        overlay = os.name == 'nt' and isinstance(follow_pid, int) and follow_pid > 0
         self.send('open', url=url, title=title, topmost=bool(topmost), storage=str(storage),
-                  cookies=session_cookies(cookies) if HANDOVER_COOKIES else [])
+                  cookies=session_cookies(cookies) if HANDOVER_COOKIES else [],
+                  overlay=overlay, follow_pid=follow_pid if overlay else 0)
         return self
 
     def _read(self, proc):

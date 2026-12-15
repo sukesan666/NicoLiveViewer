@@ -171,7 +171,8 @@ class Worker:
                     position=state.get('time-pos')
                     if isinstance(position,(int,float)) and math.isfinite(position):
                         if self.mode=='play' and not self.ready_sent:
-                            self.ready_sent=True;self.event('job_ready',mode=self.mode)
+                            self.ready_sent=True
+                            self.event('job_ready',mode=self.mode,player_pid=getattr(self.player,'pid',0) or 0)
                         self.position=position
                         if position<last_position-.1 or position-last_position>2:
                             ipc.send(['script-message','nico-clear'])
@@ -450,7 +451,8 @@ class Worker:
                                 break
                             self.recording.write(chunk)
                             if not self.ready_sent:
-                                self.ready_sent=True;self.event('job_ready',mode=self.mode)
+                                self.ready_sent=True
+                                self.event('job_ready',mode=self.mode,player_pid=getattr(self.player,'pid',0) or 0)
                             if reconnect_attempts and time.monotonic()-session_started>=10:
                                 # Only a stream that stays up earns a reset;
                                 # a flapping stream keeps counting towards the cap.
