@@ -317,7 +317,7 @@ def thumbnail_bytes(url,cache_only=False,cancel=None):
     """Read disk first; concurrent requests for one URL share one download."""
     try:
         p=urlparse(str(url));host=p.hostname or ''
-        if p.scheme!='https' or p.username or p.password or p.port not in (None,443) or not any(host==d or host.endswith('.'+d) for d in ('nimg.jp','nicovideo.jp','kick.com','amazonaws.com','cloudfront.net')):
+        if p.scheme!='https' or p.username or p.password or p.port not in (None,443) or not any(host==d or host.endswith('.'+d) for d in ('nimg.jp','nicovideo.jp','kick.com','amazonaws.com','cloudfront.net','twitcasting.tv','moi.st')):
             return None
     except ValueError:return None
     clean_old_thumbnails(30)

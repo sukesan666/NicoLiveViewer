@@ -1,0 +1,1039 @@
+import json
+import random
+import struct
+import tempfile
+import unittest
+from pathlib import Path
+
+from nicoview.settings import clean_settings
+from nicoview.twitcasting import (OAUTH_CALLBACK_URL, GiftImageCache,
+                                  GiftOverlay, OAuthCallbackReceiver,
+                                  TwitCastingApiClient, TwitCastingClient,
+                                  TwitCastingCredentialStore, TwitCastingError,
+                                  TwitCastingLiveWatcher,
+                                  TwitCastingTokenStore, catchup_rows,
+                                  clean_access_token,
+                                  comment_allowed, extract_websocket_url,
+                                  flow_lane_y, flow_x, flowitem_image_urls,
+                                  clean_api_credentials, mpv_args,
+                                  oauth_authorize_url,
+                                  filter_discovery_rows, parse_comment_payload,
+                                  parse_oauth_params, parse_realtime_payload,
+                                  parse_search_payload, parse_supporting_payload,
+                                  parse_flowitem, parse_gift_payload,
+                                  parse_stream_payload, parse_user,
+                                  png_dimensions)
+
+
+def live_payload(**overrides):
+    payload = {
+        'movie': {'id': 12345, 'live': True, 'title': 'テスト配信'},
+        'tc-hls': {'streams': {
+            'high': 'https://twitcasting.tv/hls/high.m3u8',
+            'medium': 'https://twitcasting.tv/hls/medium.m3u8',
+            'low': 'https://twitcasting.tv/hls/low.m3u8'}}}
+    payload.update(overrides)
+    return payload
+
+
+class FakeCookie:
+    def __init__(self, name, value):
+        self.name = name
+        self.value = value
+
+
+class FakeResponse:
+    def __init__(self, payload=None, status_code=200, cookies=(), text=''):
+        self._payload = payload
+        self.status_code = status_code
+        self.cookies = list(cookies)
+        self.text = text
+        self.closed = False
+
+    def json(self):
+        if self._payload is None:
+            raise ValueError('no json')
+        return self._payload
+
+    def close(self):
+        self.closed = True
+
+
+class FakeSession:
+    def __init__(self):
+        self.cookies = []
+        self.calls = []
+
+    def get(self, url, params=None, timeout=None, stream=False):
+        self.calls.append(('GET', url, params))
+        if 'streamserver.php' in url:
+            return FakeResponse(live_payload())
+        return FakeResponse(cookies=[FakeCookie('other', 'x'),
+                                     FakeCookie('lvhls_ssid_999', 'dummy-other'),
+                                     FakeCookie('lvhls_ssid_12345', 'dummy-value')])
+
+    def post(self, url, data=None, timeout=None):
+        self.calls.append(('POST', url, data))
+        return FakeResponse({'url': 'wss://twitcasting.tv/ws?movie=12345'})
+
+
+class ParseUserTests(unittest.TestCase):
+    def test_bare_name_and_urls(self):
+        self.assertEqual(parse_user('some_user-1'), 'some_user-1')
+        self.assertEqual(parse_user('@some_user'), 'some_user')
+        self.assertEqual(parse_user('https://twitcasting.tv/some_user'), 'some_user')
+        self.assertEqual(parse_user('https://twitcasting.tv/some_user/movie/123'), 'some_user')
+        self.assertEqual(parse_user('twitcasting.tv/some_user'), 'some_user')
+
+    def test_rejects_other_hosts_and_junk(self):
+        self.assertEqual(parse_user('https://example.com/some_user'), '')
+        self.assertEqual(parse_user('https://twitcasting.tv/'), '')
+        self.assertEqual(parse_user(''), '')
+        self.assertEqual(parse_user('a b'), '')
+        self.assertEqual(parse_user('../etc'), '')
+
+
+class StreamPayloadTests(unittest.TestCase):
+    def test_highest_quality_wins(self):
+        stream = parse_stream_payload('some_user', live_payload())
+        self.assertEqual(stream['quality'], 'high')
+        self.assertEqual(stream['movie_id'], '12345')
+        self.assertEqual(stream['title'], 'テスト配信')
+        self.assertEqual(stream['author'], 'some_user')
+
+    def test_falls_back_to_medium_and_dict_urls(self):
+        payload = live_payload()
+        payload['tc-hls']['streams'] = {
+            'high': 'https://example.com/evil.m3u8',
+            'medium': {'url': 'https://cdn.twitcasting.tv/medium.m3u8'}}
+        stream = parse_stream_payload('some_user', payload)
+        self.assertEqual(stream['quality'], 'medium')
+        self.assertTrue(stream['hls_url'].endswith('medium.m3u8'))
+
+    def test_offline_and_missing_hls_raise(self):
+        payload = live_payload()
+        payload['movie']['live'] = False
+        with self.assertRaises(TwitCastingError):
+            parse_stream_payload('some_user', payload)
+        payload = live_payload()
+        payload['tc-hls']['streams'] = {}
+        with self.assertRaises(TwitCastingError):
+            parse_stream_payload('some_user', payload)
+        with self.assertRaises(TwitCastingError):
+            parse_stream_payload('some_user', 'nope')
+
+
+class ClientTests(unittest.TestCase):
+    def test_fetch_stream_attaches_matching_playlist_cookie(self):
+        session = FakeSession()
+        stream = TwitCastingClient(session).fetch_stream('some_user')
+        self.assertEqual(stream['cookie'], ('lvhls_ssid_12345', 'dummy-value'))
+        self.assertEqual(session.calls[0][2],
+                         {'target': 'some_user', 'mode': 'client', 'player': 'pc_web'})
+
+    def test_comment_websocket_url_adds_gift_flag(self):
+        session = FakeSession()
+        url = TwitCastingClient(session).comment_websocket_url('12345')
+        self.assertEqual(url, 'wss://twitcasting.tv/ws?movie=12345&gift=1')
+        self.assertEqual(session.calls[0][2], {'movie_id': '12345'})
+
+    def test_is_live_unknown_on_error(self):
+        class BrokenSession(FakeSession):
+            def get(self, url, params=None, timeout=None, stream=False):
+                return FakeResponse(status_code=500)
+        self.assertIsNone(TwitCastingClient(BrokenSession()).is_live('some_user', '12345'))
+
+
+class CommentTests(unittest.TestCase):
+    def test_parses_comment_and_ignores_gifts(self):
+        payload = json.dumps({'type': 'comment', 'id': 'c1', 'message': 'こんにちは\n世界',
+                              'author': {'id': 'u1', 'screenName': 'viewer'}})
+        comments = parse_comment_payload(payload)
+        self.assertEqual(len(comments), 1)
+        self.assertEqual(comments[0]['text'], 'こんにちは 世界')
+        gift = json.dumps({'type': 'gift', 'item': {'name': 'お茶'}})
+        self.assertEqual(parse_comment_payload(gift), [])
+        self.assertEqual(parse_comment_payload('not json'), [])
+        self.assertEqual(parse_comment_payload({'type': 'poll_status_update'}), [])
+
+    def test_parses_batched_list(self):
+        payload = [{'type': 'comment', 'id': '1', 'message': 'a'},
+                   {'type': 'gift'},
+                   {'type': 'comment', 'id': '2', 'message': 'b'}]
+        self.assertEqual([c['text'] for c in parse_comment_payload(payload)], ['a', 'b'])
+
+    def test_ng_words_and_users(self):
+        comment = {'text': 'hello ngword', 'author_id': 'u1', 'author_name': 'Viewer'}
+        self.assertFalse(comment_allowed(comment, {'ng_words': ['ngword'], 'ng_users': []}))
+        self.assertFalse(comment_allowed(comment, {'ng_words': [], 'ng_users': ['viewer']}))
+        self.assertFalse(comment_allowed(comment, {'ng_words': [], 'ng_users': ['u1']}))
+        self.assertTrue(comment_allowed(comment, {'ng_words': [], 'ng_users': []}))
+
+
+class WebSocketUrlTests(unittest.TestCase):
+    def test_extracts_from_json_text_and_nested(self):
+        self.assertEqual(extract_websocket_url({'a': {'b': 'wss://twitcasting.tv/ws?x=1'}}),
+                         'wss://twitcasting.tv/ws?x=1&gift=1')
+        self.assertEqual(extract_websocket_url('wss://twitcasting.tv/ws'),
+                         'wss://twitcasting.tv/ws?gift=1')
+        self.assertEqual(extract_websocket_url({'url': 'wss://example.com/ws'}), '')
+        self.assertEqual(extract_websocket_url({'url': 'https://twitcasting.tv/ws'}), '')
+
+
+def gift_payload(**item_overrides):
+    item = {'name': 'お茶', 'image': 'https://twitcasting.tv/img/item_tea.png',
+            'effectCommand': '', 'showsSenderInfo': True}
+    item.update(item_overrides)
+    return {'type': 'gift', 'id': 'g1', 'item': item,
+            'sender': {'id': 'someone', 'name': 'Sender'}}
+
+
+def png_bytes(width=4, height=2):
+    return (b'\x89PNG\r\n\x1a\n' + struct.pack('>I', 13) + b'IHDR'
+            + struct.pack('>II', width, height) + b'\x08\x06\x00\x00\x00'
+            + b'\x00\x00\x00\x00')
+
+
+class GiftTests(unittest.TestCase):
+    def test_parses_gift_without_sender_info(self):
+        gifts = parse_gift_payload(json.dumps(gift_payload()))
+        self.assertEqual(len(gifts), 1)
+        self.assertEqual(gifts[0]['name'], 'お茶')
+        self.assertIsNone(gifts[0]['flow'])
+        self.assertNotIn('sender', gifts[0])
+
+    def test_skips_empty_name_frame_and_embedded(self):
+        self.assertEqual(parse_gift_payload(gift_payload(name='')), [])
+        self.assertEqual(parse_gift_payload(
+            gift_payload(effectCommand='frameitem("x")')), [])
+        self.assertEqual(parse_gift_payload(
+            gift_payload(name='', effectCommand='embeddeditem("x")')), [])
+        self.assertEqual(parse_gift_payload({'type': 'comment'}), [])
+
+    def test_parses_batched_gifts(self):
+        payload = [gift_payload(), {'type': 'comment'},
+                   dict(gift_payload(), id='g2')]
+        self.assertEqual([g['id'] for g in parse_gift_payload(payload)],
+                         ['g1', 'g2'])
+
+    def test_flowitem_parse_and_image_urls(self):
+        flow = parse_flowitem(
+            'flowitem("https://twitcasting.tv/img/anim/anim_tea_10.winter", 3000, 1, 5, 5)')
+        self.assertEqual(flow['duration_ms'], 3000)
+        self.assertEqual(flowitem_image_urls(flow)[0],
+                         'https://twitcasting.tv/img/anim/anim_tea_10.winter_1.png')
+        self.assertEqual(len(flowitem_image_urls(flow)), 5)
+        coin = parse_flowitem(
+            'flowitem("https://twitcasting.tv/img/anim/cp_coin", 3000, 2, 0, 2);')
+        self.assertEqual(coin['count'], 2)
+        self.assertEqual(len(flowitem_image_urls(coin)), 2)
+        self.assertIsNone(parse_flowitem('flowitemwithsteam("x", 1, 1, 0, 1)'))
+        self.assertIsNone(parse_flowitem(
+            'flowitem("https://example.com/x", 3000, 1, 0, 2)'))
+        gift = parse_gift_payload(gift_payload(
+            effectCommand='flowitem("https://twitcasting.tv/img/anim/a", 3000, 1, 0, 2)'))
+        self.assertIsNotNone(gift[0]['flow'])
+
+    def test_png_dimensions(self):
+        self.assertEqual(png_dimensions(png_bytes(114, 114)), (114, 114))
+        self.assertIsNone(png_dimensions(b'not png'))
+        self.assertIsNone(png_dimensions(png_bytes(99999, 2)))
+
+
+class GiftImageCacheTests(unittest.TestCase):
+    def test_downloads_converts_and_reuses_cache(self):
+        calls = []
+
+        class Session:
+            def get(self, url, timeout=None):
+                calls.append(url)
+                return FakeResponse(status_code=200)
+
+        class Response:
+            status_code = 200
+            content = png_bytes(4, 2)
+
+        session = Session()
+        session.get = lambda url, timeout=None: (calls.append(url), Response())[1]
+        conversions = []
+
+        def runner(args, **kwargs):
+            conversions.append(args)
+            Path(args[-1]).write_bytes(b'\x00' * (4 * 2 * 4))
+            return type('Done', (), {'returncode': 0})()
+
+        # Inside the project folder so the sandboxed test run can write.
+        tmp = tempfile.mkdtemp(prefix='.test-item-cache-', dir='tests')
+        self.addCleanup(lambda: __import__('shutil').rmtree(tmp, ignore_errors=True))
+        try:  # the sandboxed test runner cannot write new files
+            Path(tmp, 'probe').write_bytes(b'x')
+        except OSError:
+            self.skipTest('cache folder is not writable in this environment')
+        if True:
+            cache = GiftImageCache(session=session, cache_dir=tmp,
+                                   ffmpeg_path='ffmpeg', runner=runner)
+            url = 'https://twitcasting.tv/img/item_tea.png'
+            image = cache.get(url)
+            self.assertIsNotNone(image, cache.last_error)
+            self.assertEqual((image['width'], image['height'], image['stride']),
+                             (4, 2, 16))
+            self.assertTrue(Path(image['path']).is_file())
+            # Second lookup and a fresh cache over the same folder reuse
+            # the disk cache without downloading or converting again.
+            self.assertEqual(cache.get(url), image)
+            fresh = GiftImageCache(session=session, cache_dir=tmp,
+                                   ffmpeg_path='ffmpeg', runner=runner)
+            self.assertEqual(fresh.get(url)['path'], image['path'])
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(len(conversions), 1)
+            self.assertIn('premultiply=inplace=1', ' '.join(conversions[0]))
+            self.assertIsNone(cache.get('https://example.com/x.png'))
+
+
+class GiftOverlayTests(unittest.TestCase):
+    def make_overlay(self):
+        sent = []
+        now = [100.0]
+        cache = type('Cache', (), {
+            'get': lambda self, url: {'path': '/tmp/x.bgra', 'width': 100,
+                                      'height': 50, 'stride': 400}})()
+        overlay = GiftOverlay(lambda cmd: sent.append(cmd) or True,
+                              lambda: (1280, 720), cache,
+                              rng=random.Random(1), clock=lambda: now[0])
+        return overlay, sent, now
+
+    def test_flow_moves_right_to_left_in_a_lane_and_removes(self):
+        overlay, sent, now = self.make_overlay()
+        gift = parse_gift_payload(gift_payload(
+            effectCommand='flowitem("https://twitcasting.tv/img/anim/a", 3000, 1, 0, 2)'))[0]
+        self.assertEqual(overlay.add_gift(gift), 1)
+        overlay.tick()
+        first = [c for c in sent if c[0] == 'overlay-add'][-1]
+        self.assertEqual(first[6], 'bgra')
+        now[0] += 1.0
+        overlay.tick()
+        later = [c for c in sent if c[0] == 'overlay-add'][-1]
+        self.assertLess(later[2], first[2])  # x moved left
+        self.assertEqual(later[3], first[3])  # same lane
+        now[0] += 10.0
+        overlay.tick()
+        self.assertEqual(overlay.active_count, 0)
+        self.assertTrue(any(c[0] == 'overlay-remove' for c in sent))
+
+    def test_icon_floats_up_and_clear_removes(self):
+        overlay, sent, now = self.make_overlay()
+        gift = parse_gift_payload(gift_payload())[0]
+        self.assertEqual(overlay.add_gift(gift), 1)
+        overlay.tick()
+        first = [c for c in sent if c[0] == 'overlay-add'][-1]
+        now[0] += 2.0
+        overlay.tick()
+        later = [c for c in sent if c[0] == 'overlay-add'][-1]
+        self.assertLess(later[3], first[3])  # y moved up
+        overlay.clear()
+        self.assertEqual(overlay.active_count, 0)
+        self.assertTrue(any(c[0] == 'overlay-remove' for c in sent))
+
+    def test_lane_and_flow_geometry(self):
+        self.assertLess(flow_lane_y(0, 720, 74), flow_lane_y(8, 720, 74))
+        self.assertEqual(flow_x(0, 1280, 200), 1280)
+        self.assertEqual(flow_x(1, 1280, 200), -200)
+
+
+class PlayerArgsTests(unittest.TestCase):
+    def test_mpv_args_carry_cookie_header_and_url_last(self):
+        stream = parse_stream_payload('some_user', live_payload())
+        stream['cookie'] = ('lvhls_ssid_12345', 'dummy-value')
+        args = mpv_args('mpv.exe', r'\\.\pipe\test', stream)
+        self.assertEqual(args[-1], stream['hls_url'])
+        self.assertIn('--http-header-fields=Cookie: lvhls_ssid_12345=dummy-value', args)
+        self.assertTrue(any(arg.startswith('--script=') and arg.endswith('comments.lua')
+                            for arg in args))
+        self.assertNotIn('-', args)
+
+    def test_mpv_args_without_cookie(self):
+        stream = parse_stream_payload('some_user', live_payload())
+        args = mpv_args('mpv.exe', 'pipe', stream)
+        self.assertFalse(any('Cookie:' in arg for arg in args))
+
+
+class SettingsTests(unittest.TestCase):
+    def test_items_enabled_default_and_validation(self):
+        self.assertTrue(clean_settings({})['twitcasting_items_enabled'])
+        self.assertFalse(clean_settings(
+            {'twitcasting_items_enabled': False})['twitcasting_items_enabled'])
+        self.assertTrue(clean_settings(
+            {'twitcasting_items_enabled': 'no'})['twitcasting_items_enabled'])
+
+    def test_notify_default_and_validation(self):
+        self.assertTrue(clean_settings({})['twitcasting_notify'])
+        self.assertFalse(clean_settings(
+            {'twitcasting_notify': False})['twitcasting_notify'])
+        self.assertTrue(clean_settings(
+            {'twitcasting_notify': 'no'})['twitcasting_notify'])
+
+    def test_comments_enabled_default_and_validation(self):
+        self.assertTrue(clean_settings({})['twitcasting_comments_enabled'])
+        self.assertFalse(clean_settings(
+            {'twitcasting_comments_enabled': False})['twitcasting_comments_enabled'])
+        self.assertTrue(clean_settings(
+            {'twitcasting_comments_enabled': 'no'})['twitcasting_comments_enabled'])
+
+
+if __name__ == '__main__':
+    unittest.main()
+
+
+class TwitCastingPanelTests(unittest.TestCase):
+    def setUp(self):
+        import tkinter as tk
+        from types import SimpleNamespace
+        try:
+            self.root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f'Tk unavailable: {exc}')
+        self.root.withdraw()
+        self.addCleanup(self.root.destroy)
+        played, stopped, toggled = [], [], []
+        app = SimpleNamespace(status=tk.StringVar(self.root), playing=[],
+                              played=played, stopped=stopped, toggled=toggled)
+        app.twitcasting_play_user = played.append
+        app.twitcasting_running = lambda: list(app.playing)
+        app.twitcasting_stop = lambda user: (
+            stopped.append(user),
+            app.playing.__setitem__(slice(None),
+                                    [p for p in app.playing if p[0] != user]))
+        app.twitcasting_toggle_comments = toggled.append
+        self.app = app
+        from nicoview.twitcasting_ui import TwitCastingPanel
+        self.panel = TwitCastingPanel(self.root, app)
+        self.addCleanup(self.panel.close)
+        self.root.update()
+
+    def test_url_box_plays_parsed_user_only(self):
+        self.panel.url.set('https://twitcasting.tv/some_user')
+        self.panel.play_url()
+        self.assertEqual(self.app.played, ['some_user'])
+        self.panel.url.set('https://example.com/x')
+        self.panel.play_url()
+        self.assertEqual(self.app.played, ['some_user'])
+        self.assertIn('確認', self.app.status.get())
+
+    def test_playing_list_and_stop(self):
+        self.app.playing = [('some_user', {'author': '作者', 'title': '題',
+                                           'state': 'playing',
+                                           'comments_visible': False})]
+        self.panel.refresh()
+        rows = [(self.panel.tree.item(i, 'text'),) + tuple(self.panel.tree.item(i, 'values'))
+                for i in self.panel.tree.get_children()]
+        self.assertEqual(rows, [('作者', 'ツイキャス', '題', '再生中（コメント非表示）')])
+        self.panel.tree.selection_set('some_user')
+        self.panel.stop_selected()
+        self.assertEqual(self.app.stopped, ['some_user'])
+        self.assertEqual(self.panel.tree.get_children(), ())
+
+    def test_post_comment_requires_login_and_confirmation(self):
+        # No login saved: posting must stop before any confirmation/send.
+        self.panel.comment.set('こんにちは')
+        self.panel.post_comment()
+        self.assertIn('ログイン', self.app.status.get())
+        self.assertFalse(self.panel._post_busy)
+        # Logged in with a selected stream, but the user answers No at the
+        # confirmation: nothing is sent and the text stays in the box.
+        self.panel._login = lambda: {'access_token': 'dummy-token-value',
+                                     'expires_at': 9999999999}
+        self.app.playing = [('some_user', {'author': '作者', 'title': '題',
+                                           'state': 'playing',
+                                           'movie_id': '12345',
+                                           'comments_visible': True})]
+        self.panel.refresh()
+        self.panel.tree.selection_set('some_user')
+        import nicoview.twitcasting_ui as ui
+        original = ui.messagebox.askyesno
+        seen = []
+        ui.messagebox.askyesno = lambda title, message, parent=None: (
+            seen.append((title, message)), False)[1]
+        try:
+            self.panel.post_comment()
+        finally:
+            ui.messagebox.askyesno = original
+        self.assertEqual(len(seen), 1)
+        self.assertIn('作者', seen[0][1])
+        self.assertIn('こんにちは', seen[0][1])
+        self.assertFalse(self.panel._post_busy)
+        self.assertEqual(self.panel.comment.get(), 'こんにちは')
+
+    def test_discovery_is_a_button_opened_window(self):
+        # Like Niconico/Kick: the tab only has the button; discovery is
+        # a separate window, not a section squeezed into the tab.
+        def texts(widget):
+            found = []
+            for child in widget.winfo_children():
+                try:
+                    found.append(child.cget('text'))
+                except Exception:
+                    pass
+                found.extend(texts(child))
+            return found
+        self.assertIn('番組を探す', texts(self.panel))
+        self.assertFalse(hasattr(self.panel, 'discovery_tree'))
+        window = self.panel.open_discovery()
+        self.root.update()
+        self.assertTrue(window.alive)
+        self.assertIn('番組を探す', window.window.title())
+        self.assertEqual(
+            [window.discovery_book.tab(i, 'text')
+             for i in range(len(window._discovery_tabs))],
+            ['おすすめ', '新着', '検索'])
+        # Pressing again reuses the same window.
+        self.assertIs(self.panel.open_discovery(), window)
+
+    def test_discovery_without_credentials_and_play_selected(self):
+        # No app.store in this fake: discovery must explain, not crash/fetch,
+        # but the tabs/list/filter/sort still show in the window.
+        window = self.panel.open_discovery()
+        self.assertIn('公式API', window.discovery_status.get())
+        self.assertTrue(window.discovery_tree.winfo_exists())
+        window.refresh_discovery()
+        self.assertIn('ClientID', self.app.status.get())
+        window._discovery_rows = [
+            {'user': 'open_user', 'author': '作者', 'title': '題', 'viewers': 3,
+             'protected': False, 'membership': False},
+            {'user': 'locked_user', 'author': '作者2', 'title': '題2',
+             'viewers': 1, 'protected': True, 'membership': False}]
+        for index, row in enumerate(window._discovery_rows):
+            window.discovery_tree.insert('', 'end', iid=str(index),
+                                             text=row['author'])
+        window.discovery_tree.selection_set('1')
+        window.play_discovery_selected()
+        self.assertEqual(self.app.played, [])
+        self.assertIn('対象外', self.app.status.get())
+        window.discovery_tree.selection_set('0')
+        window.play_discovery_selected()
+        self.assertEqual(self.app.played, ['open_user'])
+
+    def test_discovery_render_filter_and_sort_like_other_lists(self):
+        window = self.panel.open_discovery()
+        window._discovery_rows = [
+            {'user': 'user_one', 'author': '作者1', 'title': '雑談枠',
+             'subtitle': 'テロップ', 'viewers': 3, 'comments': 10,
+             'category': 'talk', 'tags': ['雑談'], 'duration': 3661,
+             'created': 1000, 'thumbnail': '', 'protected': False,
+             'membership': False, 'collabo': False},
+            {'user': 'user_two', 'author': '作者2', 'title': '歌枠',
+             'subtitle': '', 'viewers': 30, 'comments': 1,
+             'category': 'music', 'tags': ['歌'], 'duration': 600,
+             'created': 2000, 'thumbnail': '', 'protected': False,
+             'membership': False, 'collabo': True}]
+        window._render_discovery()
+        rows = [(window.discovery_tree.item(i, 'text'),)
+                + tuple(window.discovery_tree.item(i, 'values'))
+                for i in window.discovery_tree.get_children()]
+        self.assertEqual(rows[0], ('雑談枠 ｜ テロップ', '作者1', '3', '10',
+                                   '1:01', 'talk 雑談', '配信中'))
+        self.assertEqual(rows[1][-1], '配信中・コラボ')
+        window.discovery_filter.set('歌')
+        window._render_discovery()
+        self.assertEqual(
+            [row['user'] for row in window._discovery_shown],
+            ['user_two'])
+        self.assertIn('1件を表示', window.discovery_status.get())
+        window.discovery_filter.set('')
+        window.discovery_sort_label.set('視聴者数順')
+        window._render_discovery()
+        self.assertEqual(
+            [row['user'] for row in window._discovery_shown],
+            ['user_two', 'user_one'])
+        window.discovery_tree.selection_set('0')
+        window.play_discovery_selected()
+        self.assertEqual(self.app.played, ['user_two'])
+
+
+class FakeApiResponse(FakeResponse):
+    def __init__(self, payload=None, status_code=200, headers=None):
+        super().__init__(payload, status_code)
+        self.headers = headers or {}
+
+
+class FakeApiSession:
+    def __init__(self, response):
+        self.response = response
+        self.calls = []
+
+    def get(self, url, params=None, timeout=None, headers=None):
+        self.calls.append((url, params, headers))
+        return self.response
+
+    def post(self, url, timeout=None, headers=None, json=None):
+        self.calls.append((url, json, headers))
+        return self.response
+
+
+def search_payload():
+    return {'movies': [
+        {'movie': {'id': '1', 'title': '題1', 'subtitle': 'テロップ',
+                   'category': 'talk', 'is_live': True,
+                   'current_view_count': 12, 'comment_count': 34,
+                   'duration': 3661, 'created': 1000,
+                   'small_thumbnail': 'http://image.twitcasting.tv/a-s.jpg',
+                   'large_thumbnail': 'http://image.twitcasting.tv/a.jpg',
+                   'is_protected': False, 'is_membership': False,
+                   'is_collabo': True},
+         'broadcaster': {'screen_id': 'user_one', 'name': '作者1',
+                         'image': 'http://x.moi.st/icon.png',
+                         'profile': '記録しない'},
+         'tags': ['雑談', '初見歓迎']},
+        {'movie': {'id': '2', 'title': '題2', 'is_live': True,
+                   'current_view_count': 'x', 'is_protected': True},
+         'broadcaster': {'screen_id': 'user_two', 'name': ''}},
+        {'movie': {'id': '3', 'is_live': False},
+         'broadcaster': {'screen_id': 'user_three', 'name': '作者3'}},
+        {'movie': {'id': '4', 'is_live': True},
+         'broadcaster': {'screen_id': 'bad id!', 'name': '作者4'}},
+        'junk']}
+
+
+class DiscoveryTests(unittest.TestCase):
+    def test_parse_search_payload_keeps_only_list_fields(self):
+        rows = parse_search_payload(search_payload())
+        self.assertEqual(rows, [
+            {'movie_id': '1', 'user_id': '', 'user': 'user_one',
+             'author': '作者1', 'title': '題1',
+             'subtitle': 'テロップ', 'viewers': 12, 'comments': 34,
+             'category': 'talk', 'tags': ['雑談', '初見歓迎'],
+             'duration': 3661, 'created': 1000,
+             'thumbnail': 'https://image.twitcasting.tv/a-s.jpg',
+             'icon': 'https://x.moi.st/icon.png',
+             'protected': False, 'membership': False, 'collabo': True},
+            {'movie_id': '2', 'user_id': '', 'user': 'user_two',
+             'author': 'user_two', 'title': '題2',
+             'subtitle': '', 'viewers': 0, 'comments': 0, 'category': '',
+             'tags': [], 'duration': 0, 'created': 0, 'thumbnail': '',
+             'icon': '', 'protected': True, 'membership': False,
+             'collabo': False}])
+        self.assertNotIn('記録しない', repr(rows))
+        self.assertEqual(parse_search_payload(None), [])
+        self.assertEqual(parse_search_payload({'movies': 'x'}), [])
+
+    def test_filter_discovery_rows_is_local_and_sorts(self):
+        rows = parse_search_payload(search_payload())
+        rows.append(dict(rows[0], user='user_zz', author='別人', title='歌枠',
+                         viewers=99, comments=1, created=2000, tags=['歌']))
+        self.assertEqual(
+            [row['user'] for row in filter_discovery_rows(rows, '雑談')],
+            ['user_one'])
+        self.assertEqual(
+            [row['user'] for row in filter_discovery_rows(rows, '題')],
+            ['user_one', 'user_two'])
+        self.assertEqual(
+            [row['user'] for row in filter_discovery_rows(
+                rows, sort='viewers')],
+            ['user_zz', 'user_one', 'user_two'])
+        self.assertEqual(
+            [row['user'] for row in filter_discovery_rows(
+                rows, sort='newest')][0], 'user_zz')
+        self.assertEqual(filter_discovery_rows(rows, '無い言葉'), [])
+
+    def test_search_lives_basic_auth_and_params(self):
+        session = FakeApiSession(FakeApiResponse(
+            search_payload(), headers={'X-RateLimit-Remaining': '59'}))
+        client = TwitCastingApiClient(
+            session=session, client_id='dummy-client-id',
+            client_secret='dummy-client-secret')
+        rows, remaining = client.search_lives('word', '  猫   犬 ')
+        self.assertEqual((len(rows), remaining), (2, 59))
+        url, params, headers = session.calls[0]
+        self.assertEqual(url, 'https://apiv2.twitcasting.tv/search/lives')
+        self.assertEqual(params, {'type': 'word', 'lang': 'ja', 'limit': 50,
+                                  'context': '猫 犬'})
+        self.assertEqual(headers['X-Api-Version'], '2.0')
+        self.assertTrue(headers['Authorization'].startswith('Basic '))
+        self.assertNotIn('dummy-client-secret', headers['Authorization'])
+
+    def test_search_lives_bearer_and_recommend_params(self):
+        session = FakeApiSession(FakeApiResponse({'movies': []}))
+        client = TwitCastingApiClient(session=session, access_token='dummy-token')
+        rows, remaining = client.search_lives('recommend')
+        self.assertEqual((rows, remaining), ([], None))
+        _url, params, headers = session.calls[0]
+        self.assertNotIn('context', params)
+        self.assertEqual(headers['Authorization'], 'Bearer dummy-token')
+
+    def test_search_lives_requires_credentials_and_word(self):
+        client = TwitCastingApiClient(session=FakeApiSession(FakeApiResponse({})))
+        self.assertFalse(client.configured)
+        with self.assertRaises(TwitCastingError):
+            client.search_lives('new')
+        configured = TwitCastingApiClient(
+            session=FakeApiSession(FakeApiResponse({})),
+            client_id='dummy-client-id', client_secret='dummy-client-secret')
+        with self.assertRaises(TwitCastingError):
+            configured.search_lives('word', '  ')
+        with self.assertRaises(TwitCastingError):
+            configured.search_lives('bogus')
+
+    def test_search_lives_errors_do_not_leak_credentials(self):
+        for status, headers in [(401, {}), (403, {'X-RateLimit-Remaining': '0'}),
+                                (500, {})]:
+            session = FakeApiSession(FakeApiResponse({}, status, headers))
+            client = TwitCastingApiClient(
+                session=session, client_id='dummy-client-id',
+                client_secret='dummy-client-secret')
+            with self.assertRaises(TwitCastingError) as caught:
+                client.search_lives('new')
+            self.assertNotIn('dummy', str(caught.exception))
+
+    def test_credential_store_roundtrip_and_validation(self):
+        self.assertEqual(clean_api_credentials(' short ', 'x'), ('', ''))
+        folder = tempfile.mkdtemp(prefix='.test-api-store-', dir='tests')
+        self.addCleanup(lambda: __import__('shutil').rmtree(folder, ignore_errors=True))
+        try:  # the sandboxed test runner cannot write new files
+            Path(folder, 'probe').write_bytes(b'x')
+        except OSError:
+            self.skipTest('store folder is not writable in this environment')
+        if True:
+            store = TwitCastingCredentialStore(Path(folder) / 'api.dat')
+            self.assertEqual(store.load(), ('', ''))
+            with self.assertRaises(TwitCastingError):
+                store.save('bad id with spaces', 'dummy-client-secret')
+            store.save('dummy-client-id', 'dummy-client-secret')
+            raw = (Path(folder) / 'api.dat').read_bytes()
+            self.assertNotIn(b'dummy-client-secret', raw)
+            self.assertEqual(store.load(),
+                             ('dummy-client-id', 'dummy-client-secret'))
+            store.delete()
+            self.assertEqual(store.load(), ('', ''))
+
+
+class LoginTests(unittest.TestCase):
+    def test_callback_url_is_loopback_fixed_port(self):
+        self.assertEqual(
+            OAUTH_CALLBACK_URL,
+            'http://127.0.0.1:49321/twitcasting/callback')
+
+    def test_authorize_url_is_implicit_without_secret(self):
+        url = oauth_authorize_url('dummy-client-id', 'state-value')
+        self.assertTrue(url.startswith(
+            'https://apiv2.twitcasting.tv/oauth2/authorize?'))
+        self.assertIn('client_id=dummy-client-id', url)
+        self.assertIn('response_type=token', url)
+        self.assertIn('state=state-value', url)
+        self.assertNotIn('secret', url)
+        with self.assertRaises(TwitCastingError):
+            oauth_authorize_url('bad id!', 'state-value')
+
+    def test_parse_oauth_params_checks_state_and_denied(self):
+        token, expires = parse_oauth_params(
+            {'access_token': 'dummy-token-value', 'token_type': 'bearer',
+             'expires_in': '15552000', 'state': 'state-value'},
+            'state-value')
+        self.assertEqual((token, expires), ('dummy-token-value', 15552000))
+        for params in (
+                {'result': 'denied', 'state': 'state-value'},
+                {'access_token': 'dummy-token-value', 'state': 'other'},
+                {'access_token': 'bad token!', 'state': 'state-value'},
+                {'state': 'state-value'}):
+            with self.assertRaises(TwitCastingError) as caught:
+                parse_oauth_params(params, 'state-value')
+            self.assertNotIn('dummy', str(caught.exception))
+        self.assertEqual(clean_access_token(' dummy-token-value '),
+                         'dummy-token-value')
+        self.assertEqual(clean_access_token('bad token!'), '')
+
+    def test_callback_receiver_accepts_fragment_post_only(self):
+        import http.client
+        import threading as _threading
+        try:
+            receiver = OAuthCallbackReceiver('state-value', port=0).start()
+        except TwitCastingError:
+            self.skipTest('loopback bind is not available here')
+        port = receiver._server.server_address[1]
+        result = {}
+        waiter = _threading.Thread(
+            target=lambda: result.update(
+                value=receiver.wait(timeout=10)), daemon=True)
+        waiter.start()
+        conn = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+        conn.request('GET', '/twitcasting/callback')
+        page = conn.getresponse()
+        body = page.read().decode('utf-8')
+        self.assertEqual(page.status, 200)
+        self.assertIn('location.hash', body)
+        self.assertNotIn('dummy-token-value', body)
+        conn.request('POST', '/twitcasting/callback/token',
+                     body=json.dumps(
+                         {'access_token': 'dummy-token-value',
+                          'token_type': 'bearer', 'expires_in': '3600',
+                          'state': 'state-value'}),
+                     headers={'Content-Type': 'application/json'})
+        posted = conn.getresponse()
+        posted.read()
+        self.assertEqual(posted.status, 200)
+        conn.close()
+        waiter.join(timeout=10)
+        self.assertEqual(result.get('value'), ('dummy-token-value', 3600))
+
+    def test_token_store_roundtrip_and_validation(self):
+        folder = tempfile.mkdtemp(prefix='.test-token-store-', dir='tests')
+        self.addCleanup(
+            lambda: __import__('shutil').rmtree(folder, ignore_errors=True))
+        try:  # the sandboxed test runner cannot write new files
+            Path(folder, 'probe').write_bytes(b'x')
+        except OSError:
+            self.skipTest('store folder is not writable in this environment')
+        store = TwitCastingTokenStore(Path(folder) / 'token.dat')
+        self.assertEqual(store.load(), {})
+        with self.assertRaises(TwitCastingError):
+            store.save('bad token!', 9999999999)
+        store.save('dummy-token-value', 9999999999, user_id='123',
+                   screen_id='some_user', name='名前')
+        raw = (Path(folder) / 'token.dat').read_bytes()
+        self.assertNotIn(b'dummy-token-value', raw)
+        loaded = store.load()
+        self.assertEqual(loaded['access_token'], 'dummy-token-value')
+        self.assertEqual(loaded['screen_id'], 'some_user')
+        store.delete()
+        self.assertEqual(store.load(), {})
+
+
+class PostCommentTests(unittest.TestCase):
+    def test_verify_credentials_keeps_only_identity(self):
+        session = FakeApiSession(FakeApiResponse(
+            {'user': {'id': '123', 'screen_id': 'some_user', 'name': '名前',
+                      'profile': '記録しない'}},
+            headers={'X-RateLimit-Remaining': '59'}))
+        client = TwitCastingApiClient(
+            session=session, access_token='dummy-token-value')
+        user, remaining = client.verify_credentials()
+        self.assertEqual(user, {'user_id': '123', 'screen_id': 'some_user',
+                                'name': '名前'})
+        self.assertEqual(remaining, 59)
+        url, _params, headers = session.calls[0]
+        self.assertEqual(url, 'https://apiv2.twitcasting.tv/verify_credentials')
+        self.assertTrue(headers['Authorization'].startswith('Bearer '))
+
+    def test_post_comment_sends_json_with_bearer(self):
+        session = FakeApiSession(FakeApiResponse(
+            {'movie_id': '12345', 'comment': {'id': '777'}},
+            status_code=201, headers={'X-RateLimit-Remaining': '58'}))
+        client = TwitCastingApiClient(
+            session=session, access_token='dummy-token-value')
+        comment_id, remaining = client.post_comment('12345', ' こんにちは ')
+        self.assertEqual((comment_id, remaining), ('777', 58))
+        url, payload, headers = session.calls[0]
+        self.assertEqual(
+            url, 'https://apiv2.twitcasting.tv/movies/12345/comments')
+        self.assertEqual(payload, {'comment': 'こんにちは', 'sns': 'none'})
+        self.assertEqual(headers['Content-Type'], 'application/json')
+
+    def test_post_comment_validates_before_sending(self):
+        session = FakeApiSession(FakeApiResponse({}, status_code=201))
+        client = TwitCastingApiClient(
+            session=session, access_token='dummy-token-value')
+        for movie_id, comment in (('', 'hi'), ('abc', 'hi'),
+                                  ('12345', '  '),
+                                  ('12345', 'あ' * 141)):
+            with self.assertRaises(TwitCastingError):
+                client.post_comment(movie_id, comment)
+        self.assertEqual(session.calls, [])
+        anonymous = TwitCastingApiClient(session=session)
+        with self.assertRaises(TwitCastingError):
+            anonymous.post_comment('12345', 'hi')
+        with self.assertRaises(TwitCastingError):
+            anonymous.verify_credentials()
+
+    def test_post_comment_errors_do_not_leak_token_or_text(self):
+        for status, headers in [(401, {}), (403, {}),
+                                (403, {'X-RateLimit-Remaining': '0'}),
+                                (404, {}), (400, {}), (500, {})]:
+            session = FakeApiSession(FakeApiResponse({}, status, headers))
+            client = TwitCastingApiClient(
+                session=session, access_token='dummy-token-value')
+            with self.assertRaises(TwitCastingError) as caught:
+                client.post_comment('12345', '秘密のコメント')
+            self.assertNotIn('dummy', str(caught.exception))
+            self.assertNotIn('秘密', str(caught.exception))
+
+
+class LiveNotificationTests(unittest.TestCase):
+    SUPPORTING = [{'user_id': '111', 'user': 'user_one', 'author': '作者1'},
+                  {'user_id': '222', 'user': 'user_two', 'author': '作者2'}]
+
+    def realtime_item(self, movie_id='9001', user_id='111',
+                      screen_id='user_one', **movie):
+        base = {'id': movie_id, 'title': '開始した配信', 'is_live': True,
+                'created': 5000, 'is_protected': False,
+                'is_membership': False}
+        base.update(movie)
+        return {'movie': base,
+                'broadcaster': {'id': user_id, 'screen_id': screen_id,
+                                'name': '作者', 'profile': '記録しない'}}
+
+    def test_parse_supporting_keeps_only_identity(self):
+        payload = {'users': [
+            {'id': '111', 'screen_id': 'user_one', 'name': '作者1',
+             'profile': '記録しない'},
+            {'user': {'id': 222, 'screen_id': 'user_two', 'name': '作者2'}},
+            {'id': 'x', 'screen_id': 'bad id!'}, 'junk'],
+            'total_count': 2}
+        users = parse_supporting_payload(payload)
+        self.assertEqual(users, self.SUPPORTING)
+        self.assertNotIn('記録しない', repr(users))
+        self.assertEqual(parse_supporting_payload(None), [])
+        self.assertEqual(parse_supporting_payload({'users': 'x'}), [])
+
+    def test_supporting_pages_until_short_page(self):
+        class PagingSession:
+            def __init__(self):
+                self.calls = []
+
+            def get(self, url, params=None, timeout=None, headers=None):
+                self.calls.append((url, params, headers))
+                offset = params['offset']
+                count = 20 if offset == 0 else 2
+                users = [{'id': str(offset + i + 1),
+                          'screen_id': f'user_{offset + i}',
+                          'name': '作者'} for i in range(count)]
+                return FakeApiResponse(
+                    {'users': users},
+                    headers={'X-RateLimit-Remaining': '29'})
+
+        session = PagingSession()
+        client = TwitCastingApiClient(
+            session=session, access_token='dummy-token-value')
+        users, remaining = client.supporting('999')
+        self.assertEqual((len(users), remaining), (22, 29))
+        self.assertEqual([call[1]['offset'] for call in session.calls],
+                         [0, 20])
+        self.assertTrue(all(call[1]['limit'] == 20
+                            for call in session.calls))
+        self.assertTrue(all(
+            call[0].endswith('/users/999/supporting')
+            for call in session.calls))
+        self.assertTrue(all(
+            call[2]['Authorization'] == 'Bearer dummy-token-value'
+            for call in session.calls))
+        with self.assertRaises(TwitCastingError):
+            client.supporting('bad')
+        anonymous = TwitCastingApiClient(session=session)
+        with self.assertRaises(TwitCastingError):
+            anonymous.supporting('999')
+
+    def test_parse_realtime_shapes(self):
+        rows = parse_realtime_payload(self.realtime_item())
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]['movie_id'], rows[0]['user_id'],
+                          rows[0]['user']), ('9001', '111', 'user_one'))
+        self.assertNotIn('記録しない', repr(rows))
+        # JSON text, a list, search shape and a bare movie all parse.
+        import json as _json
+        self.assertEqual(len(parse_realtime_payload(
+            _json.dumps(self.realtime_item()))), 1)
+        self.assertEqual(len(parse_realtime_payload(
+            [self.realtime_item(), self.realtime_item('9002')])), 2)
+        self.assertEqual(len(parse_realtime_payload(
+            {'movies': [self.realtime_item()]})), 1)
+        bare = parse_realtime_payload(
+            {'id': '9003', 'user_id': '111', 'is_live': True,
+             'title': '題'})
+        self.assertEqual((bare[0]['movie_id'], bare[0]['user_id']),
+                         ('9003', '111'))
+        self.assertEqual(parse_realtime_payload('not json'), [])
+        self.assertEqual(parse_realtime_payload({'junk': 1}), [])
+        self.assertEqual(parse_realtime_payload(None), [])
+
+    def test_watcher_filters_dedupes_and_counts(self):
+        messages = [
+            self.realtime_item('9001'),                       # supported
+            self.realtime_item('9001'),                       # duplicate
+            self.realtime_item('9002', '333', 'user_three'),  # not supported
+            self.realtime_item('9003', '222', 'renamed',
+                               is_protected=True),            # protected
+            self.realtime_item('9004', '999', 'user_two'),    # by screen id
+            {'junk': True},
+        ]
+        import json as _json
+
+        class FakeSocket:
+            def __init__(self):
+                self.messages = [_json.dumps(m) for m in messages]
+                self.closed = False
+
+            def settimeout(self, _seconds):
+                pass
+
+            def recv(self):
+                if self.messages:
+                    return self.messages.pop(0)
+                raise RuntimeError('closed by server')
+
+            def close(self):
+                self.closed = True
+
+        sockets, calls = [], []
+
+        def factory(url, timeout=None, header=None):
+            calls.append((url, header))
+            sock = FakeSocket()
+            sockets.append(sock)
+            return sock
+
+        delivered, reconnects = [], []
+        watcher = TwitCastingLiveWatcher(
+            'dummy-token-value', self.SUPPORTING, delivered.append,
+            on_reconnect=reconnects.append, ws_factory=factory)
+        # Drive one session directly: no thread timing in the test.
+        with self.assertRaises(RuntimeError):
+            watcher._session(0, 0.0)
+        self.assertEqual([row['movie_id'] for row in delivered],
+                         ['9001', '9004'])
+        self.assertEqual((watcher.received, watcher.matched), (5, 2))
+        self.assertEqual(reconnects, [])  # first connection: no catch-up
+        url, header = calls[0]
+        self.assertEqual(url, 'wss://realtime.twitcasting.tv/lives')
+        self.assertIn('Authorization: Bearer dummy-token-value', header)
+        self.assertNotIn('dummy-token-value', url)
+        self.assertTrue(sockets[0].closed)
+        # A later connection reports the disconnect time for catch-up.
+        watcher.stop_event.set()
+        watcher._session(1, 1234.0)
+        self.assertEqual(reconnects, [])  # stopping: no catch-up either
+        watcher.stop_event.clear()
+        empty = TwitCastingLiveWatcher(
+            'dummy-token-value', self.SUPPORTING, delivered.append,
+            on_reconnect=reconnects.append,
+            ws_factory=lambda url, timeout=None, header=None: FakeSocket())
+        # FakeSocket still has messages; drain via stop after reconnect cb.
+        orig = empty.on_reconnect
+        empty.on_reconnect = lambda since: (orig(since),
+                                            empty.stop_event.set())
+        try:
+            empty._session(1, 1234.0)
+        except RuntimeError:
+            pass
+        self.assertEqual(reconnects, [1234.0])
+
+    def test_catchup_rows_filter(self):
+        rows = parse_realtime_payload([
+            self.realtime_item('9001', created=5000),
+            self.realtime_item('9002', created=1000),   # before disconnect
+            self.realtime_item('9003', '333', 'user_three', created=5000),
+            self.realtime_item('9004', '222', 'user_two', created=5000,
+                               is_membership=True),
+            self.realtime_item('9005', '222', 'user_two', created=5000),
+        ])
+        picked = catchup_rows(rows, self.SUPPORTING,
+                              seen_movie_ids={'9001'}, since=4000)
+        self.assertEqual([row['movie_id'] for row in picked], ['9005'])
+        picked = catchup_rows(rows, self.SUPPORTING, since=4000)
+        self.assertEqual([row['movie_id'] for row in picked],
+                         ['9001', '9005'])
+
+    def test_protocol_argv_parses_twitcasting_user(self):
+        from nicoview.studio_ui import twitcasting_user_from_argv
+        self.assertEqual(twitcasting_user_from_argv(
+            ['app', 'nicoview://twitcasting/user_one/']), 'user_one')
+        self.assertEqual(twitcasting_user_from_argv(
+            ['app', 'nicoview://kick/user_one']), '')
+        self.assertEqual(twitcasting_user_from_argv(
+            ['app', 'nicoview://twitcasting/bad id!']), '')
