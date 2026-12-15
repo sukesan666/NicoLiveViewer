@@ -22,7 +22,7 @@ from .game_window import GameWindowHost, login_url, program_id, supported as gam
 from .preferences import PreferenceStore
 from .scheduler import Scheduler, reservation_key, JST
 from .settings import clean_settings
-from .settings_ui import SettingsDialog, KickSettingsDialog, FirstRunGuide
+from .settings_ui import SettingsDialog, KickSettingsDialog, TwitCastingSettingsDialog, FirstRunGuide
 from .ui import App as LoginApp, app_dir, find_player
 from .url import normalize_url, web_url_for_item
 from . import svp
@@ -116,7 +116,7 @@ class StudioApp:
         self._kick_catchup_due=0.0;self._kick_last_catchup_at=0.0;self._kick_catchup_busy=False
         self._kick_pushed_live={}  # slug -> time a push showed it live (newer than a list read)
         self._kick_last_gamification_at=0.0;self._kick_gamification_busy=False;self._kick_gamification_again=False
-        self.settings_dialog=None;self.kick_settings_dialog=None
+        self.settings_dialog=None;self.kick_settings_dialog=None;self.twitcasting_settings_dialog=None
         self.kick_session_store=None  # set after store is known below
         if background:self.store.migrate(app_dir())
         self.settings=self.store.load_settings();initialize_zoom(root,self.settings['ui_scale']);self.state=self.store.load_state()
@@ -215,7 +215,7 @@ class StudioApp:
         menu(tr('再生'),[(tr('一時停止・再開'),lambda:self.selected_control('pause')),(tr('再接続  F5'),self.reconnect_selected),(tr('コメント投稿'),self.open_post),(tr('ニコ生ゲームを開く'),self.open_game),(tr('ゲーム画面でログイン'),self.open_game_login),(tr('選択した番組を停止'),self.stop_selected),(tr('コメントのテスト'),self.preview)])
         menu(tr('録画・予約'),[(tr('予約'),self.open_schedule_picker),(tr('予約と実行履歴'),self.open_reservations),(tr('入力したURLを録画'),lambda:self.launch_url('record')),(tr('入力したURLを再生＋録画'),lambda:self.launch_url('both'))])
         menu(tr('表示'),[(tr('番組を探す'),self.open_discovery),(tr('ダーク／ライト切り替え'),self.toggle_theme),(tr('録画一覧'),self.open_library)])
-        menu(tr('設定'),[(tr('設定  Ctrl+,'),self.open_settings),(tr('Kick専用設定'),self.open_kick_settings),(tr('ログイン・アカウント'),self.show_account)])
+        menu(tr('設定'),[(tr('設定  Ctrl+,'),self.open_settings),(tr('Kick専用設定'),self.open_kick_settings),(tr('ツイキャス専用設定'),self.open_twitcasting_settings),(tr('ログイン・アカウント'),self.show_account)])
         menu(tr('ヘルプ'),[(tr('使い方と制限'),self.help),(tr('診断情報を書き出す'),self.export_diagnostics)])
 
     def build_body(self):
@@ -869,7 +869,10 @@ class StudioApp:
             elif kind=='twitcasting_play_ready':
                 user,stream,error=data
                 self._twitcasting_connecting.discard(user)
-                if error:self.status.set(tr(error)[:300])
+                if error:
+                    if '配信していません' in error:
+                        self._twitcasting_mark_offline(user)
+                    self.status.set(tr(error)[:300])
                 else:self.twitcasting_start_player(stream)
             elif kind=='twitcasting_player':
                 self.twitcasting_player_event(*data)
@@ -1169,8 +1172,10 @@ class StudioApp:
                     tree.insert('','end',iid='kickplay:'+slug,values=(
                         'Kick',player.stream.get('author',''),
                         kick_stream_title(player.stream),state))
+            active_tc=set()
             for user,player in list(self.twitcasting_players.items()):
                 if player.running:
+                    active_tc.add(user.casefold())
                     state=tr(twitcasting_state_label(player.state))
                     if not getattr(player,'comments_visible',True):state+='（'+tr('コメント非表示')+'）'
                     tree.insert('','end',iid='twitcasting:'+user,values=(
@@ -1181,6 +1186,12 @@ class StudioApp:
                     tree.insert('','end',iid='kick:'+stream['slug'],values=(
                         'Kick',stream.get('author',''),kick_stream_title(stream),
                         tr('配信中')))
+            for entry in self.twitcasting_supporting:
+                tc_user=entry.get('user','')
+                if entry.get('is_live') and tc_user and tc_user.casefold() not in active_tc:
+                    tree.insert('','end',iid='twitcasting-live:'+tc_user,values=(
+                        tr('ツイキャス'),entry.get('author') or tc_user,
+                        entry.get('title',''),tr('配信中')))
         except tk.TclError:
             pass
 
@@ -1195,6 +1206,8 @@ class StudioApp:
             self.platform_book.select(2)
             if self.kick_panel and self.kick_panel.tree.exists(slug):
                 self.kick_panel.tree.selection_set(slug)
+        elif iid.startswith('twitcasting-live:'):
+            self.twitcasting_play_user(iid[len('twitcasting-live:'):])
         elif iid.startswith('twitcasting:'):
             user=iid[len('twitcasting:'):]
             self.platform_book.select(3)
@@ -1221,6 +1234,10 @@ class StudioApp:
             menu.add_command(label=tr('既定のブラウザで表示する'),command=lambda s=slug:webbrowser.open('https://kick.com/'+s))
             menu.add_separator()
             menu.add_command(label=tr('停止'),command=lambda s=slug:self.kick_stop(s))
+        elif row.startswith('twitcasting-live:'):
+            user=row[len('twitcasting-live:'):]
+            menu.add_command(label=tr('▶ 再生'),command=lambda u=user:self.twitcasting_play_user(u))
+            menu.add_command(label=tr('既定のブラウザで表示する'),command=lambda u=user:webbrowser.open('https://twitcasting.tv/'+u))
         elif row.startswith('twitcasting:'):
             user=row[len('twitcasting:'):]
             player=self.twitcasting_players.get(user)
@@ -1254,9 +1271,10 @@ class StudioApp:
             self.status.set(tr('設定から mpv の場所を指定してください。'));return
         self._twitcasting_connecting.add(user)
         self.status.set(tr('ツイキャスの配信に接続しています…'))
+        preferred_quality=self.settings.get('twitcasting_quality','high')
         def work():
             try:
-                stream=TwitCastingClient().fetch_stream(user)
+                stream=TwitCastingClient().fetch_stream(user,preferred_quality=preferred_quality)
                 self.events.put(('twitcasting_play_ready',(user,stream,'')))
             except TwitCastingError as exc:
                 self.events.put(('twitcasting_play_ready',(user,None,str(exc))))
@@ -1299,8 +1317,18 @@ class StudioApp:
             self.status.set(tr(self.TWITCASTING_PLAYER_MESSAGES[kind]).format(author)[:300])
         if kind in ('ended','failed','closed'):
             self.twitcasting_players.pop(user,None);player.stop()
+        if kind=='ended':
+            self._twitcasting_mark_offline(user)
         if self.twitcasting_panel:self.twitcasting_panel.refresh()
         self.update_sleep();self.refresh_all_list()
+
+    def _twitcasting_mark_offline(self,user):
+        key=str(user or '').casefold()
+        changed=False
+        for entry in self.twitcasting_supporting:
+            if str(entry.get('user','')).casefold()==key and entry.get('is_live'):
+                entry['is_live']=False;changed=True
+        if changed:self.refresh_all_list()
 
     def twitcasting_running(self):
         """Playing TwitCasting streams as (user, stream); ended are cleaned up."""
@@ -1357,6 +1385,7 @@ class StudioApp:
         self.twitcasting_supporting=[]
         self._twitcasting_notify_status(tr(
             '配信開始通知: ログインすると、サポート中の配信開始を通知します。'))
+        self.refresh_all_list()
 
     def twitcasting_refresh_notifications(self,manual=False):
         """Read the supporting list once and (re)start the Realtime watcher.
@@ -1370,17 +1399,30 @@ class StudioApp:
             self._twitcasting_notify_status(tr('配信開始通知は設定でオフになっています。'))
             return
         login=self._twitcasting_login()
-        if not login or not login.get('user_id'):
+        if not login:
             self.twitcasting_stop_notifications()
             if manual:self.status.set(tr('ツイキャスにログインしてください。'))
             return
         self._twitcasting_notify_generation+=1
         generation=self._twitcasting_notify_generation
         self._twitcasting_notify_status(tr('配信開始通知: サポート中の一覧を取得しています…'))
-        token=login['access_token'];user_id=login['user_id']
+        token=login['access_token'];user_id=login.get('user_id','')
+        expires_at=login.get('expires_at',0)
+        token_store=TwitCastingTokenStore(self.store.directory/'twitcasting-token.dat')
         def work():
             try:
-                users,_remaining=TwitCastingApiClient(access_token=token).supporting(user_id)
+                client=TwitCastingApiClient(access_token=token)
+                uid=user_id
+                if not uid:
+                    verified,_=client.verify_credentials()
+                    uid=verified.get('user_id','')
+                    if uid:
+                        try:
+                            token_store.save(token,expires_at,user_id=uid,
+                                             screen_id=verified.get('screen_id',''),
+                                             name=verified.get('name',''))
+                        except Exception:pass
+                users,_remaining=client.supporting(uid)
                 self.events.put(('twitcasting_supporting',(generation,users,'')))
             except TwitCastingError as exc:
                 self.events.put(('twitcasting_supporting',(generation,None,str(exc))))
@@ -1394,6 +1436,7 @@ class StudioApp:
             self._twitcasting_notify_status(tr(error or 'サポート中の一覧を取得できませんでした。')[:200])
             self.status.set(tr(error or 'サポート中の一覧を取得できませんでした。')[:200]);return
         self.twitcasting_supporting=list(users)
+        self.refresh_all_list()
         if self.twitcasting_watcher:
             self.twitcasting_watcher.stop();self.twitcasting_watcher=None
         login=self._twitcasting_login()
@@ -1411,6 +1454,19 @@ class StudioApp:
         if not self.settings.get('twitcasting_notify',True):return
         user=parse_twitcasting_user(row.get('user',''))
         if not user:return
+        row_uid=str(row.get('user_id') or '')
+        user_key=user.casefold()
+        changed=False
+        for entry in self.twitcasting_supporting:
+            if ((row_uid and entry.get('user_id')==row_uid)
+                    or (entry.get('user') and entry['user'].casefold()==user_key)):
+                if not entry.get('is_live'):
+                    entry['is_live']=True;changed=True
+                if row.get('title') and entry.get('title')!=row['title']:
+                    entry['title']=row['title'];changed=True
+                if row.get('author') and not entry.get('author'):
+                    entry['author']=row['author'];changed=True
+        if changed:self.refresh_all_list()
         live_key=(f"twitcasting:{row['movie_id']}" if row.get('movie_id')
                   else f"twitcasting:{user}:{int(time.time()//600)}:{row.get('title','')}")
         if not self.twitcasting_tracker.claim(live_key):return
@@ -2168,6 +2224,19 @@ class StudioApp:
             self.root,self.settings,self.apply_settings,
             on_login=self.kick_login,on_logout=self.kick_logout,
             logged_in=lambda:bool(self.kick_session_store.load()))
+    def open_twitcasting_settings(self):
+        if self.twitcasting_settings_dialog and self.twitcasting_settings_dialog.winfo_exists():
+            self.twitcasting_settings_dialog.deiconify();self.twitcasting_settings_dialog.lift();return
+        from .twitcasting import TwitCastingCredentialStore
+        def api_configured():
+            cid,csec=TwitCastingCredentialStore(self.store.directory/'twitcasting-api.dat').load()
+            return bool(cid and csec)
+        self.twitcasting_settings_dialog=TwitCastingSettingsDialog(
+            self.root,self.settings,self.apply_settings,
+            api_configured=api_configured,
+            logged_in=lambda:bool(self._twitcasting_login()),
+            on_open_login=lambda:self.twitcasting_panel.open_login() if self.twitcasting_panel else None,
+            on_open_discovery=lambda:self.twitcasting_panel.open_discovery() if self.twitcasting_panel else None)
     def toggle_theme(self):
         values=dict(self.settings);values['theme']='light' if values['theme']=='dark' else 'dark';self.apply_settings(values)
     def toggle_comments(self):

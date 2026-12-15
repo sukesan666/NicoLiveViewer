@@ -83,7 +83,6 @@ class SettingsDialog(_SettingsBase):
         self._choice(pages[tr('再生・コメント')],'ui_scale',tr('画面の拡大率 ％（再起動後に適用）'),tuple(str(n) for n in range(100,251,10)))
         self._font(pages[tr('再生・コメント')],'font',tr('コメントのフォント'))
         self._check(pages[tr('再生・コメント')],'enabled',tr('コメントを表示'))
-        self._check(pages[tr('再生・コメント')],'twitcasting_items_enabled',tr('ツイキャスのアイテムを表示'))
         self._slider(pages[tr('再生・コメント')],'delay',tr('コメント受信待機 秒'),0,30,.5)
         self._slider(pages[tr('再生・コメント')],'size',tr('文字サイズ'),12,96)
         self._slider(pages[tr('再生・コメント')],'fps',tr('コメント FPS'),1,240)
@@ -117,7 +116,6 @@ class SettingsDialog(_SettingsBase):
         self._check(page,'live_notify_official',tr('フォロー中の公式番組の配信開始を通知'))
         self._check(page,'live_notify_channels',tr('登録済みチャンネルの配信開始を通知'))
         self._check(page,'live_notify_users',tr('フォロー済みユーザーの配信開始を通知'))
-        self._check(page,'twitcasting_notify',tr('サポート中のツイキャス配信開始を通知（クリックで再生）'))
         self._entry(page,'sound_play',tr('予約再生の開始音 (PCM WAV)'),file=True)
         self._entry(page,'sound_record',tr('予約録画の開始音 (PCM WAV)'),file=True)
         self._slider(page,'sound_volume',tr('通知音量'),0,100)
@@ -374,6 +372,59 @@ class KickSettingsDialog(_SettingsBase):
                         'kick_comment_opacity','kick_comment_outline','kick_comment_fps'):
                 int(values[key])
             float(values['kick_comment_duration']); float(values['kick_comment_delay'])
+            self.on_save(clean_settings(values))
+        except Exception as exc:
+            messagebox.showerror(tr('設定を保存できません'),tr('入力値とファイルを確認してください。\n{0}').format(tr(str(exc))),parent=self); return
+        self.destroy()
+
+class TwitCastingSettingsDialog(_SettingsBase):
+    def __init__(self,root,settings,on_save,api_configured=None,logged_in=None,
+                 on_open_login=None,on_open_discovery=None):
+        super().__init__(root)
+        self.title(tr('ツイキャス専用設定 — NicoLive Studio')); self.geometry('700x560'); self.minsize(600,480)
+        self._init_form(root,settings,on_save)
+        self._api_configured=api_configured; self._logged_in=logged_in
+        self._on_open_login=on_open_login; self._on_open_discovery=on_open_discovery
+        pane=ScrollPage(self); pane.pack(fill='both',expand=True,padx=16,pady=12)
+        page=pane.inner; page.columnconfigure(1,weight=1)
+        self._check(page,'twitcasting_comments_enabled',tr('ツイキャスのコメントを表示'))
+        self._check(page,'twitcasting_items_enabled',tr('ツイキャスのアイテムを表示'))
+        self._check(page,'twitcasting_notify',tr('サポート中のツイキャス配信開始を通知（クリックで再生）'))
+        self._mapped_choice(page,'twitcasting_quality',tr('優先画質'),{
+            'high':tr('高画質（high・既定）'),
+            'medium':tr('標準画質（medium）'),
+            'low':tr('低画質（low）'),
+        })
+        status_box=ttk.LabelFrame(page,text=tr('ログイン・API状態'),padding=10)
+        status_box.grid(row=page.grid_size()[1],column=0,columnspan=3,sticky='ew',pady=(12,6))
+        self.tc_api_status=tk.StringVar(self)
+        self.tc_login_status=tk.StringVar(self)
+        ttk.Label(status_box,textvariable=self.tc_api_status).pack(anchor='w',pady=2)
+        ttk.Label(status_box,textvariable=self.tc_login_status).pack(anchor='w',pady=2)
+        row=ttk.Frame(status_box); row.pack(anchor='w',pady=(8,0))
+        ttk.Button(row,text=tr('状態を更新'),command=self.refresh_status).pack(side='left',padx=(0,6))
+        if self._on_open_login:
+            ttk.Button(row,text=tr('ログイン窓を開く'),command=self._on_open_login).pack(side='left',padx=(0,6))
+        if self._on_open_discovery:
+            ttk.Button(row,text=tr('番組を探す（API設定）を開く'),command=self._on_open_discovery).pack(side='left')
+        ttk.Label(page,text=tr('ツイキャスはライブ配信の再生・コメント・アイテム表示・通知に対応しています（録画・アーカイブ・合言葉・メンバー限定は対象外）。\nコメントのフォント・文字サイズ・NG設定は一般設定と共通です。'),wraplength=620).grid(row=page.grid_size()[1],column=0,columnspan=3,sticky='w',pady=10)
+        buttons=ttk.Frame(self,padding=(16,0,16,16)); buttons.pack(side='bottom',fill='x',before=pane)
+        ttk.Button(buttons,text=tr('キャンセル'),command=self.destroy).pack(side='right',padx=4)
+        ttk.Button(buttons,text=tr('保存して適用'),command=self.save).pack(side='right',padx=4)
+        self.refresh_status()
+        self.bind('<FocusIn>',lambda e:self.refresh_status() if e.widget is self else None,add='+')
+        pane.refresh(); fit_window(self,700,560,flex=pane)
+    def refresh_status(self):
+        api_ok=bool(self._api_configured()) if callable(self._api_configured) else False
+        signed=bool(self._logged_in()) if callable(self._logged_in) else False
+        self.tc_api_status.set(
+            tr('API設定（ClientID / ClientSecret）: 登録済み') if api_ok
+            else tr('API設定（ClientID / ClientSecret）: 未登録'))
+        self.tc_login_status.set(
+            tr('ログイン状態: ログイン済み') if signed else tr('ログイン状態: 未ログイン'))
+    def save(self):
+        values=self._current_values()
+        try:
             self.on_save(clean_settings(values))
         except Exception as exc:
             messagebox.showerror(tr('設定を保存できません'),tr('入力値とファイルを確認してください。\n{0}').format(tr(str(exc))),parent=self); return

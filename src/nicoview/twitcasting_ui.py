@@ -90,7 +90,8 @@ class TwitCastingPanel(ttk.Frame):
         nav = ttk.Frame(self)
         nav.pack(fill='x', pady=(12, 20))
         for label, command in [(tr('番組を探す'), self.open_discovery),
-                               (tr('サポート中を更新'), self.refresh_supporting)]:
+                               (tr('サポート中を更新'), self.refresh_supporting),
+                               (tr('ツイキャス専用設定'), self._open_settings)]:
             ttk.Button(nav, text=label, command=command).pack(side='left', padx=(0, 8))
         ttk.Button(nav, text=tr('ログイン'), command=self.open_login).pack(side='right')
         ttk.Label(self, text=tr('再生中'), font=(family, 13, 'bold')).pack(anchor='w', pady=(0, 8))
@@ -150,6 +151,11 @@ class TwitCastingPanel(ttk.Frame):
             self.winfo_toplevel(), self)
         return self.discovery_window
 
+    def _open_settings(self):
+        opener = getattr(self.app, 'open_twitcasting_settings', None)
+        if callable(opener):
+            opener()
+
     # --- login and comment posting (stage 4) ---------------------------
     def _token_store(self):
         store = getattr(self.app, 'store', None)
@@ -157,6 +163,13 @@ class TwitCastingPanel(ttk.Frame):
         if directory is None:
             return None
         return TwitCastingTokenStore(directory / 'twitcasting-token.dat')
+
+    def _credential_store(self):
+        store = getattr(self.app, 'store', None)
+        directory = getattr(store, 'directory', None)
+        if directory is None:
+            return None
+        return TwitCastingCredentialStore(directory / 'twitcasting-api.dat')
 
     def _login(self):
         """Saved login dict when present and unexpired, else {}."""

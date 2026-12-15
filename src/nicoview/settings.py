@@ -20,7 +20,7 @@ DEFAULTS = {'font':'Meiryo','size':28,'delay':0.0,'enabled':True,'player_path':'
  'kick_comment_fps':120,'kick_comment_show_author':False,'kick_comment_show_emotes':True,
  'kick_ng_words':[],'kick_ng_users':[],'kick_use_shared_ng_words':True,
  'kick_default_language':'',
- 'kick_watch_tracking':True,'kick_auto_claim_rewards':True,'twitcasting_comments_enabled':True,'twitcasting_items_enabled':True,'twitcasting_notify':True,
+ 'kick_watch_tracking':True,'kick_auto_claim_rewards':True,'twitcasting_comments_enabled':True,'twitcasting_items_enabled':True,'twitcasting_notify':True,'twitcasting_quality':'high',
  'first_run_complete':False,'hide_anytime':False}
 
 LOGIN_BROWSERS=('auto','edge','chrome','chromium','brave')
@@ -29,6 +29,7 @@ KICK_SVP_MODES=('keep','first','all','off')
 KICK_SVP_FILTERS=('avisynth','vapoursynth')
 KICK_COMMENT_RENDERERS=('overlay','ass')
 KICK_COMMENT_MODES=('flow','bottom')
+TWITCASTING_QUALITIES=('high','medium','low')
 
 def clean_settings(values, fonts=None):
     result=copy.deepcopy(DEFAULTS)
@@ -67,6 +68,7 @@ def clean_settings(values, fonts=None):
     if values.get('kick_svp_filter') in KICK_SVP_FILTERS: result['kick_svp_filter']=values['kick_svp_filter']
     if values.get('kick_comment_renderer') in KICK_COMMENT_RENDERERS: result['kick_comment_renderer']=values['kick_comment_renderer']
     if values.get('kick_comment_mode') in KICK_COMMENT_MODES: result['kick_comment_mode']=values['kick_comment_mode']
+    if values.get('twitcasting_quality') in TWITCASTING_QUALITIES: result['twitcasting_quality']=values['twitcasting_quality']
     lang=values.get('kick_default_language')
     if isinstance(lang,str) and (lang=='' or (lang.isascii() and lang.isalpha() and len(lang)<=8)):
         result['kick_default_language']=lang.lower()

@@ -474,6 +474,49 @@ class TwitCastingPanelTests(unittest.TestCase):
         self.assertIsNone(self.panel.login_button)
         self.panel._update_login_status()  # no window: must not fail
 
+    def test_start_login_reads_saved_credentials_and_opens_browser(self):
+        import tempfile
+        import threading
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import nicoview.twitcasting_ui as ui
+        from nicoview.twitcasting import TwitCastingCredentialStore
+
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            TwitCastingCredentialStore(directory / 'twitcasting-api.dat').save(
+                'dummy-client-id', 'dummy-client-secret')
+            self.app.store = SimpleNamespace(directory=directory)
+            opened = []
+            stopped = threading.Event()
+
+            class FakeReceiver:
+                def __init__(self, state):
+                    self.state = state
+
+                def start(self):
+                    return self
+
+                def wait(self, timeout=300):
+                    stopped.wait(timeout=2)
+                    raise ui.TwitCastingError('キャンセルしました。')
+
+                def close(self):
+                    stopped.set()
+
+            window = self.panel.open_login()
+            self.addCleanup(stopped.set)
+            with patch.object(ui, 'OAuthCallbackReceiver', FakeReceiver), \
+                 patch.object(ui.webbrowser, 'open', opened.append):
+                self.panel.login_button.invoke()
+            self.assertTrue(self.panel._login_busy)
+            self.assertEqual(len(opened), 1)
+            self.assertIn('client_id=dummy-client-id', opened[0])
+            self.assertIn('response_type=token', opened[0])
+            stopped.set()
+            window.close()
+
     def test_url_box_plays_parsed_user_only(self):
         self.panel.url.set('https://twitcasting.tv/some_user')
         self.panel.play_url()
@@ -803,6 +846,28 @@ class LoginTests(unittest.TestCase):
         self.assertEqual(clean_access_token(' dummy-token-value '),
                          'dummy-token-value')
         self.assertEqual(clean_access_token('bad token!'), '')
+        # Real TwitCasting access tokens can exceed 512 chars.
+        long_token = 'a' * 900
+        self.assertEqual(clean_access_token(long_token), long_token)
+
+    def test_prefixed_user_id_is_kept_in_verify_and_supporting(self):
+        from nicoview.twitcasting import clean_user_id, parse_supporting_payload, parse_realtime_payload
+        self.assertEqual(clean_user_id('g:109876543210987654321'), 'g:109876543210987654321')
+        self.assertEqual(clean_user_id('c:some_user'), 'c:some_user')
+        self.assertEqual(clean_user_id('../evil'), '')
+        user, _ = TwitCastingApiClient(
+            session=FakeApiSession(FakeApiResponse({'user': {
+                'id': 'g:109876543210987654321', 'screen_id': 'g:109876543210987654321', 'name': 'Me'}})),
+            access_token='dummy-token-value').verify_credentials()
+        self.assertEqual(user['user_id'], 'g:109876543210987654321')
+        sup, _ = TwitCastingApiClient(
+            session=FakeApiSession(FakeApiResponse({'supporting': [
+                {'id': 'c:caster1', 'screen_id': 'c:caster1', 'name': 'Caster'}]})),
+            access_token='dummy-token-value').supporting(user['user_id'])
+        self.assertEqual(sup, [{'user_id': 'c:caster1', 'user': 'c:caster1', 'author': 'Caster'}])
+        self.assertEqual(parse_supporting_payload({'supporting': [{'id': 'c:caster1', 'screen_id': 'c:caster1', 'name': 'C'}]})[0]['user_id'], 'c:caster1')
+        rt = parse_realtime_payload({'id': '999', 'user_id': 'g:109876543210987654321', 'is_live': True, 'title': 'T'})
+        self.assertEqual(rt[0]['user_id'], 'g:109876543210987654321')
 
     def test_callback_receiver_accepts_fragment_post_only(self):
         import http.client
@@ -1172,3 +1237,115 @@ class PlayerWaitTests(unittest.TestCase):
         self.assertEqual(overlay.add_gift({'flow': flow}), 2)
         self.assertEqual([e['images'][0]['path'][-6:] for e in overlay._active],
                          ['_1.png', '_2.png'])
+
+
+class QualityAndSettingsTests(unittest.TestCase):
+    """Preferred quality selection, TwitCastingSettingsDialog, and All-tab live rows."""
+
+    def test_preferred_quality_and_fallback(self):
+        payload = live_payload()
+        self.assertEqual(
+            parse_stream_payload('some_user', payload, preferred_quality='medium')['quality'],
+            'medium')
+        self.assertEqual(
+            parse_stream_payload('some_user', payload, preferred_quality='low')['quality'],
+            'low')
+        self.assertEqual(
+            parse_stream_payload('some_user', payload, preferred_quality='bogus')['quality'],
+            'high')
+        del payload['tc-hls']['streams']['medium']
+        self.assertEqual(
+            parse_stream_payload('some_user', payload, preferred_quality='medium')['quality'],
+            'high')
+
+    def test_quality_setting_default_and_validation(self):
+        self.assertEqual(clean_settings({})['twitcasting_quality'], 'high')
+        self.assertEqual(clean_settings({'twitcasting_quality': 'medium'})['twitcasting_quality'], 'medium')
+        self.assertEqual(clean_settings({'twitcasting_quality': 'low'})['twitcasting_quality'], 'low')
+        self.assertEqual(clean_settings({'twitcasting_quality': '4k'})['twitcasting_quality'], 'high')
+
+    def test_parse_supporting_keeps_is_live_flag_when_live(self):
+        rows = parse_supporting_payload({'supporting': [
+            {'id': '111', 'screen_id': 'live_user', 'name': '配信中さん', 'is_live': True},
+            {'id': '222', 'screen_id': 'off_user', 'name': 'オフラインさん', 'is_live': False},
+        ]})
+        self.assertEqual(rows, [
+            {'user_id': '111', 'user': 'live_user', 'author': '配信中さん', 'is_live': True},
+            {'user_id': '222', 'user': 'off_user', 'author': 'オフラインさん'},
+        ])
+
+    def test_twitcasting_settings_dialog_round_trip_and_status(self):
+        import tkinter as tk
+        from nicoview.settings_ui import TwitCastingSettingsDialog
+        root = tk.Tk()
+        root.withdraw()
+        saved = []
+        opened = []
+        try:
+            dlg = TwitCastingSettingsDialog(
+                root,
+                clean_settings({'twitcasting_quality': 'medium',
+                                'twitcasting_items_enabled': False}),
+                on_save=saved.append,
+                api_configured=lambda: True,
+                logged_in=lambda: False,
+                on_open_login=lambda: opened.append('login'),
+                on_open_discovery=lambda: opened.append('discovery'))
+            self.assertIn('登録済み', dlg.tc_api_status.get())
+            self.assertIn('未ログイン', dlg.tc_login_status.get())
+            dlg.variables['twitcasting_comments_enabled'].set(False)
+            dlg.variables['twitcasting_notify'].set(False)
+            dlg.variables['twitcasting_quality'].set(dlg.choice_maps['twitcasting_quality']['low'])
+            dlg.save()
+            self.assertEqual(len(saved), 1)
+            self.assertFalse(saved[0]['twitcasting_comments_enabled'])
+            self.assertFalse(saved[0]['twitcasting_items_enabled'])
+            self.assertFalse(saved[0]['twitcasting_notify'])
+            self.assertEqual(saved[0]['twitcasting_quality'], 'low')
+        finally:
+            root.destroy()
+
+    def test_all_tab_shows_and_plays_live_supported_twitcasting_users(self):
+        import tkinter as tk
+        from nicoview.preferences import PreferenceStore
+        from nicoview.studio_ui import StudioApp
+        with tempfile.TemporaryDirectory() as tmp:
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                app = StudioApp(root, store=PreferenceStore(Path(tmp)), background=False)
+                app.twitcasting_supporting = [
+                    {'user_id': '111', 'user': 'live_one', 'author': '配信者1', 'is_live': True},
+                    {'user_id': '222', 'user': 'off_two', 'author': '配信者2'},
+                ]
+                app.refresh_all_list()
+                self.assertIn('twitcasting-live:live_one', app.all_tree.get_children())
+                self.assertNotIn('twitcasting-live:off_two', app.all_tree.get_children())
+
+                # Live start event promotes off_two into the All tab with title.
+                app.twitcasting_handle_live_started({
+                    'user_id': '222', 'user': 'off_two', 'author': '配信者2',
+                    'title': '雑談枠', 'movie_id': '9999'})
+                self.assertIn('twitcasting-live:off_two', app.all_tree.get_children())
+                self.assertEqual(app.all_tree.item('twitcasting-live:off_two', 'values')[2], '雑談枠')
+
+                # Double-clicking starts playback for that user.
+                played = []
+                app.twitcasting_play_user = played.append
+                app.all_tree.selection_set('twitcasting-live:live_one')
+                app._all_double_click(None)
+                self.assertEqual(played, ['live_one'])
+
+                # Marking offline removes the row.
+                app._twitcasting_mark_offline('live_one')
+                self.assertNotIn('twitcasting-live:live_one', app.all_tree.get_children())
+
+                # Opening TwitCasting settings dialog populates status without error.
+                app.open_twitcasting_settings()
+                dlg = app.twitcasting_settings_dialog
+                self.assertIn('未登録', dlg.tc_api_status.get())
+                self.assertIn('未ログイン', dlg.tc_login_status.get())
+                dlg.destroy()
+            finally:
+                app.closed = True
+                root.destroy()

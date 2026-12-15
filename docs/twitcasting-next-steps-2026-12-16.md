@@ -132,3 +132,37 @@ ClientID の登録。手順は Muse の作業メモの「本人がやる ClientI
 - `feature/twitcasting` はまだ GitHub に上げていない。上げて PR を作るかは本人に聞く。
 - Muse の作業メモ `docs/twitcasting-work-memo-2026-12-16.md` は未コミット。
 - 作業フォルダに Muse のテストの残り（`.test-item-cache-…` 2 つと `.test-tmp`）がある。Git には入っていない。消すなら本人に聞く。
+
+## 8. 追記：2026-12-16 08:10 時点（作業を中断）
+
+### 済んだこと
+- 開発者ページにアプリ「NicoLive Studio」を登録した（Scope は Read and Write、Callback URL は `http://127.0.0.1:49321/twitcasting/callback`）。
+- 本人が ClientID と ClientSecret を「番組を探す」窓の API 設定に保存した（`%APPDATA%\NicoLiveViewer\twitcasting-api.dat` がある。値は見ていない）。
+- アプリはソース版で起動中（`pythonw launch.py`）。
+
+### 見つけたバグ（未修正・最初にやること）
+**ツイキャスタブの「ログイン」窓で「ツイキャスにログイン」を押しても、何も起きない。**
+
+- 原因：`twitcasting_ui.py` の `TwitCastingPanel.start_login` が `self._credential_store()` を呼ぶが、このメソッドは `TwitCastingDiscoveryWindow` にしかない（705 行あたり）。`AttributeError` で止まり、`pythonw` なので画面には何も出ない。Muse の最初の実装（`19c8ffa`）からあるバグ。
+- 直し方：`TwitCastingPanel` に、`_token_store` と同じ形で `_credential_store` を足す。
+  ```python
+  def _credential_store(self):
+      store = getattr(self.app, 'store', None)
+      directory = getattr(store, 'directory', None)
+      if directory is None:
+          return None
+      return TwitCastingCredentialStore(directory / 'twitcasting-api.dat')
+  ```
+- テストを足す：`TwitCastingPanelTests` で、API 設定がある状態で `start_login` を呼ぶと `_login_busy` が True になり、`webbrowser.open` が呼ばれることを確かめる（`webbrowser.open` と `OAuthCallbackReceiver` は差し替える）。
+- 再現用のスクリプト（値は出さない）：仮の設定フォルダに `twitcasting-api.dat` をコピーして `StudioApp` を開き、`open_login()` → `login_button.invoke()` を呼び、`root.report_callback_exception` でエラーを拾う。
+- ログインの部品（API 設定の読み込み、許可画面の URL、戻りの受け口 127.0.0.1:49321）は、単体では正常に動くことを確かめた。
+
+### 直したあとの手順
+1. アプリを閉じて起動し直す（自分で起動したものだけ止める。今のアプリは本人の依頼で起動し直したもの）。
+2. 本人に「ログイン」→「ツイキャスにログイン」を押してもらい、ブラウザで許可してもらう。
+3. `twitcasting-token.dat` ができたことと、タブの下に「ツイキャスにログインしました。」が出ることを確かめる（値は見ない）。
+4. そのあと、この文書の「4. 残りの作業」の作業 A から進める。
+
+### コミットの状態
+- この追記と、上のバグの修正は、まだコミットしていない（`c2082cd` が最新）。
+- `feature/twitcasting` は GitHub に未 push。

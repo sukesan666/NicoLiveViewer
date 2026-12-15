@@ -27,7 +27,7 @@ import time
 import uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from urllib.parse import parse_qsl, unquote, urlencode, urlparse, urlunparse
+from urllib.parse import parse_qsl, quote, unquote, urlencode, urlparse, urlunparse
 
 from .playback import asset_path, build_player_args
 from .player_ipc import PlayerIPC
@@ -35,6 +35,7 @@ from .player_ipc import PlayerIPC
 # Plain ids, plus prefixed ones such as c:name (TwitCasting accounts) and
 # g:12345 (Google sign-in); about a third of live broadcasters use these.
 USER_RE = re.compile(r'(?:[a-z]{1,3}:)?[A-Za-z0-9_][A-Za-z0-9_-]{0,63}')
+USER_ID_RE = re.compile(r'(?:\d{1,32}|[a-z]{1,4}:[A-Za-z0-9_-]{1,40})')
 MOVIE_PATH_RE = re.compile(r'/movie/(\d+)')
 WS_URL_RE = re.compile(r'wss://[^\s"\'<>]+')
 QUALITY_ORDER = ('high', 'medium', 'low')
@@ -78,6 +79,12 @@ def _text(value, limit=1000):
     return str(value).strip()[:limit] if isinstance(value, (str, int)) else ''
 
 
+def clean_user_id(value):
+    """TwitCasting user id (digits or prefixed like g:123 / c:name), or ''."""
+    text = _text(value, 48)
+    return text if USER_ID_RE.fullmatch(text) else ''
+
+
 def _stream_url(value):
     if isinstance(value, str):
         return value.strip()
@@ -94,7 +101,7 @@ def _https_twitcasting_url(url):
     return parsed.scheme == 'https' and (host == 'twitcasting.tv' or host.endswith('.twitcasting.tv'))
 
 
-def parse_stream_payload(user, payload):
+def parse_stream_payload(user, payload, preferred_quality='high'):
     """Normalize a streamserver.php reply into a stream dict.
 
     Raises TwitCastingError with a user-facing Japanese message when the
@@ -111,7 +118,9 @@ def parse_stream_payload(user, payload):
     streams = hls.get('streams') if isinstance(hls.get('streams'), dict) else {}
     quality = ''
     hls_url = ''
-    for name in QUALITY_ORDER:
+    order = ((preferred_quality,) + tuple(q for q in QUALITY_ORDER if q != preferred_quality)
+             if preferred_quality in QUALITY_ORDER else QUALITY_ORDER)
+    for name in order:
         candidate = _stream_url(streams.get(name))
         if candidate and _https_twitcasting_url(candidate):
             quality, hls_url = name, candidate
@@ -528,9 +537,10 @@ class TwitCastingClient:
             'https://twitcasting.tv/streamserver.php',
             {'target': user, 'mode': 'client', 'player': 'pc_web'})
 
-    def fetch_stream(self, user):
+    def fetch_stream(self, user, preferred_quality='high'):
         """Live stream dict plus the playlist cookie (name, value) for mpv."""
-        stream = parse_stream_payload(user, self.stream_payload(user))
+        stream = parse_stream_payload(
+            user, self.stream_payload(user), preferred_quality=preferred_quality)
         stream['cookie'] = self.playlist_cookie(stream['hls_url'], stream['movie_id'])
         return stream
 
@@ -781,7 +791,9 @@ class TwitCastingPlayer:
         while not self._stop.is_set():
             try:
                 if not first:
-                    fresh = self.client.fetch_stream(self.stream['user'])
+                    fresh = self.client.fetch_stream(
+                        self.stream['user'],
+                        preferred_quality=self.settings.get('twitcasting_quality', 'high'))
                     fresh['comments_visible'] = self.comments_visible
                     self.stream = fresh
                 self._launch_mpv()
@@ -1037,7 +1049,7 @@ OAUTH_CALLBACK_URL = (f'http://{OAUTH_CALLBACK_HOST}:{OAUTH_CALLBACK_PORT}'
                       f'{OAUTH_CALLBACK_PATH}')
 OAUTH_TOKEN_PATH = OAUTH_CALLBACK_PATH + '/token'
 OAUTH_MAX_EXPIRES_IN = 15552000  # 180 days
-_ACCESS_TOKEN_RE = re.compile(r'[A-Za-z0-9._~+/=-]{8,512}')
+_ACCESS_TOKEN_RE = re.compile(r'[\x21-\x7e]{8,2048}')
 _TOKEN_MAGIC = b'NICOVIEW-TWITCASTING-TOKEN-1\0'
 COMMENT_POST_MAX_CHARS = 140
 
@@ -1072,16 +1084,26 @@ def parse_oauth_params(params, expected_state):
     # TwitCasting reports a cancel as ?result=denied without a state.
     if str(params.get('result') or '') == 'denied':
         raise TwitCastingError('ツイキャスのログインがキャンセルされました。')
+    keys = ','.join(sorted(str(k)[:32] for k in params.keys())) or 'なし'
     state = str(params.get('state') or '')
-    if not state or not hmac.compare_digest(state, str(expected_state or '')):
+    if not state:
         raise TwitCastingError(
-            'ツイキャスのログイン結果を確認できませんでした。'
+            f'ツイキャスのログイン結果を確認できませんでした（stateなし / 受信キー: {keys}）。'
+            'もう一度ログインしてください。')
+    if not hmac.compare_digest(state, str(expected_state or '')):
+        raise TwitCastingError(
+            f'ツイキャスのログイン結果を確認できませんでした（state不一致 / 受信キー: {keys}）。'
             'もう一度ログインしてください。')
     token_type = str(params.get('token_type') or 'bearer').lower()
     token = clean_access_token(params.get('access_token'))
-    if token_type != 'bearer' or not token:
+    if token_type != 'bearer':
         raise TwitCastingError(
-            'ツイキャスのログイン結果を確認できませんでした。'
+            f'ツイキャスのログイン結果を確認できませんでした（token_type不正 / 受信キー: {keys}）。'
+            'もう一度ログインしてください。')
+    if not token:
+        raw_len = len(str(params.get('access_token') or ''))
+        raise TwitCastingError(
+            f'ツイキャスのログイン結果を確認できませんでした（token形式エラー: 長さ{raw_len} / 受信キー: {keys}）。'
             'もう一度ログインしてください。')
     try:
         expires_in = int(params.get('expires_in') or OAUTH_MAX_EXPIRES_IN)
@@ -1107,7 +1129,7 @@ class TwitCastingTokenStore:
         payload = json.dumps({
             'access_token': token,
             'expires_at': float(expires_at or 0),
-            'user_id': _text(user_id, 32) if str(user_id).isdigit() else '',
+            'user_id': clean_user_id(user_id),
             'screen_id': parse_user(screen_id),
             'name': _text(name, 200),
         }).encode()
@@ -1138,9 +1160,7 @@ class TwitCastingTokenStore:
             return {
                 'access_token': token,
                 'expires_at': float(data.get('expires_at') or 0),
-                'user_id': (data['user_id'] if isinstance(
-                    data.get('user_id'), str)
-                    and data['user_id'].isdigit() else ''),
+                'user_id': clean_user_id(data.get('user_id')),
                 'screen_id': parse_user(data.get('screen_id')),
                 'name': _text(data.get('name'), 200),
             }
@@ -1162,14 +1182,20 @@ _CALLBACK_PAGE = """<!doctype html>
     new URLSearchParams(part).forEach(function (value, key) { body[key] = value; });
   });
   history.replaceState(null, '', location.pathname);
-  fetch(location.pathname + '/token', {
+  fetch(location.pathname.replace(/\\/$/, '') + '/token', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify(body)
   }).then(function (response) {
-    document.getElementById('msg').textContent = response.ok
-      ? 'ログイン結果をアプリへ渡しました。このタブを閉じてください。'
-      : 'ログイン結果を渡せませんでした。アプリでもう一度ログインしてください。';
+    if (response.ok) {
+      document.getElementById('msg').textContent =
+        'ログイン結果をアプリへ渡しました。このタブを閉じてください。';
+      return;
+    }
+    return response.text().then(function (text) {
+      document.getElementById('msg').textContent =
+        text || 'ログイン結果を渡せませんでした。アプリでもう一度ログインしてください。';
+    });
   }).catch(function () {
     document.getElementById('msg').textContent =
       'ログイン結果を渡せませんでした。アプリでもう一度ログインしてください。';
@@ -1220,7 +1246,7 @@ class OAuthCallbackReceiver:
                 self.wfile.write(data)
 
             def do_GET(self):
-                if urlparse(self.path).path != OAUTH_CALLBACK_PATH:
+                if urlparse(self.path).path.rstrip('/') != OAUTH_CALLBACK_PATH:
                     self._send(404, 'not found', 'text/plain; charset=utf-8')
                     return
                 self._send(200, _CALLBACK_PAGE, 'text/html; charset=utf-8')
@@ -1247,7 +1273,7 @@ class OAuthCallbackReceiver:
                 except TwitCastingError as exc:
                     receiver._error = str(exc)
                     receiver._done.set()
-                    self._send(400, 'login failed',
+                    self._send(400, receiver._error,
                                'text/plain; charset=utf-8')
                     return
                 except (ValueError, UnicodeError):
@@ -1347,8 +1373,7 @@ def parse_search_payload(payload):
         rows.append({
             'movie_id': (_text(movie.get('id'), 32)
                          if str(movie.get('id') or '').isdigit() else ''),
-            'user_id': (_text(caster.get('id'), 32)
-                        if str(caster.get('id') or '').isdigit() else ''),
+            'user_id': clean_user_id(caster.get('id')),
             'user': user,
             'author': _text(caster.get('name'), 200) or user,
             'title': _text(movie.get('title') or movie.get('subtitle'), 500),
@@ -1522,8 +1547,7 @@ class TwitCastingApiClient:
             raise TwitCastingError(
                 'ツイキャスのログインを確認できませんでした。')
         return {
-            'user_id': (_text(user.get('id'), 32)
-                        if str(user.get('id') or '').isdigit() else ''),
+            'user_id': clean_user_id(user.get('id')),
             'screen_id': parse_user(user.get('screen_id')),
             'name': _text(user.get('name'), 200),
         }, remaining
@@ -1536,8 +1560,8 @@ class TwitCastingApiClient:
         """
         if not self.access_token:
             raise TwitCastingError('ツイキャスにログインしてください。')
-        user_id = str(user_id or '').strip()
-        if not user_id.isdigit() or len(user_id) > 20:
+        user_id = clean_user_id(user_id)
+        if not user_id:
             raise TwitCastingError(
                 'ツイキャスのログインを確認できませんでした。'
                 'もう一度ログインしてください。')
@@ -1545,7 +1569,7 @@ class TwitCastingApiClient:
         for page in range(SUPPORTING_MAX_PAGES):
             try:
                 response = self.session.get(
-                    f'{API_BASE}/users/{user_id}/supporting',
+                    f'{API_BASE}/users/{quote(user_id, safe=":")}/supporting',
                     params={'offset': page * SUPPORTING_PAGE_SIZE,
                             'limit': SUPPORTING_PAGE_SIZE},
                     timeout=10,
@@ -1675,12 +1699,14 @@ def parse_supporting_payload(payload):
             continue
         user = item.get('user') if isinstance(item.get('user'), dict) else item
         screen_id = parse_user(_text(user.get('screen_id'), 64))
-        user_id = (_text(user.get('id'), 32)
-                   if str(user.get('id') or '').isdigit() else '')
+        user_id = clean_user_id(user.get('id'))
         if not screen_id and not user_id:
             continue
-        users.append({'user_id': user_id, 'user': screen_id,
-                      'author': _text(user.get('name'), 200) or screen_id})
+        entry = {'user_id': user_id, 'user': screen_id,
+                 'author': _text(user.get('name'), 200) or screen_id}
+        if bool(user.get('is_live')):
+            entry['is_live'] = True
+        users.append(entry)
     return users
 
 
@@ -1727,9 +1753,7 @@ def parse_realtime_payload(payload):
         return [{
             'movie_id': (_text(payload.get('id'), 32)
                          if str(payload.get('id') or '').isdigit() else ''),
-            'user_id': (_text(payload.get('user_id'), 32)
-                        if str(payload.get('user_id') or '').isdigit()
-                        else ''),
+            'user_id': clean_user_id(payload.get('user_id')),
             'user': '', 'author': '',
             'title': _text(payload.get('title')
                            or payload.get('subtitle'), 500),

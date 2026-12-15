@@ -938,6 +938,19 @@ ENGLISH = {
     'スタンプ報酬を取得できませんでした: {0}': 'Could not load stamp rewards: {0}',
     '重複ボーナス +{0}分': 'duplicate +{0} min',
     '未ログイン': 'Not logged in',
+    'ツイキャス専用設定': 'TwitCasting settings',
+    'ツイキャス専用設定 — NicoLive Studio': 'TwitCasting settings — NicoLive Studio',
+    'ツイキャスのコメントを表示': 'Show TwitCasting comments',
+    '優先画質': 'Preferred quality',
+    '高画質（high・既定）': 'High (default)',
+    '標準画質（medium）': 'Medium',
+    '低画質（low）': 'Low',
+    'ログイン・API状態': 'Login & API status',
+    'API設定（ClientID / ClientSecret）: 登録済み': 'API credentials (ClientID / ClientSecret): Registered',
+    'API設定（ClientID / ClientSecret）: 未登録': 'API credentials (ClientID / ClientSecret): Not registered',
+    'ログイン窓を開く': 'Open login window',
+    '番組を探す（API設定）を開く': 'Open Find streams (API settings)',
+    'ツイキャスはライブ配信の再生・コメント・アイテム表示・通知に対応しています（録画・アーカイブ・合言葉・メンバー限定は対象外）。\nコメントのフォント・文字サイズ・NG設定は一般設定と共通です。': 'TwitCasting supports live playback, comments, item display, and notifications (recording, archives, password-protected, and members-only streams are excluded).\nComment font, size, and NG lists are shared with general settings.',
 }
 
 # Only application messages use tr(); titles and user content are shown directly.
