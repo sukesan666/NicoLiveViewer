@@ -248,3 +248,94 @@ class KickIconTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class FakeKickClient:
+    groups = [{'name': 'Global', 'emotes': [{'id': '37226', 'name': 'KEKW', 'subscribers_only': False}]}]
+    sent = []
+    error = None
+
+    def __init__(self, cookies=None):
+        pass
+
+    def emotes(self, slug):
+        return self.groups
+
+    def send_message(self, chatroom_id, content):
+        if FakeKickClient.error:
+            raise kick_ui.KickError(FakeKickClient.error)
+        FakeKickClient.sent.append((chatroom_id, content))
+        return True
+
+    def close(self):
+        pass
+
+
+class KickPostWindowTests(KickUiTestCase):
+    def setUp(self):
+        super().setUp()
+        import tempfile
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.app.store = SimpleNamespace(directory=temp.name)
+        self.app.kick_session_store = SimpleNamespace(load=lambda: [])
+        FakeKickClient.sent = []
+        FakeKickClient.error = None
+        self.window = kick_ui.KickPostWindow(
+            self.root, self.app, {'slug': 'aa', 'author': 'AA', 'chatroom_id': 668},
+            client_factory=FakeKickClient)
+        self.addCleanup(self.window.close)
+
+    def pump(self, condition):
+        import time
+        deadline = time.time() + 5
+        while not condition() and time.time() < deadline:
+            self.window._poll()
+            self.root.update()
+            time.sleep(0.02)
+        self.assertTrue(condition())
+
+    def test_stamps_load_into_tabs_and_click_inserts_the_name(self):
+        self.pump(lambda: self.window.names)
+        self.assertEqual(self.window.book.tab(0, 'text'), 'Global')
+        self.window.insert(FakeKickClient.groups[0]['emotes'][0])
+        self.assertEqual(self.window.text.get(), ':KEKW: ')
+
+    def test_submit_sends_names_as_stamps_and_clears_the_line(self):
+        self.pump(lambda: self.window.names)
+        self.window.text.set('hello :KEKW:')
+        self.window.submit()
+        self.assertFalse(self.window.send('again'))  # one post at a time
+        self.pump(lambda: FakeKickClient.sent and not self.window.text.get())
+        self.assertEqual(FakeKickClient.sent, [(668, 'hello [emote:37226:KEKW]')])
+        self.assertIn('投稿しました', self.window.status.get())
+
+    def test_double_click_sends_the_stamp_alone_and_keeps_typed_text(self):
+        self.pump(lambda: self.window.names)
+        emote = FakeKickClient.groups[0]['emotes'][0]
+        self.window.text.set('typing')
+        self.window.insert(emote)
+        self.window.send_stamp(emote)
+        self.pump(lambda: FakeKickClient.sent)
+        self.assertEqual(FakeKickClient.sent, [(668, '[emote:37226:KEKW]')])
+        self.assertEqual(self.window.text.get(), 'typing')
+
+    def test_errors_are_shown_and_text_is_kept(self):
+        FakeKickClient.error = 'Slow mode is on.'
+        self.window.text.set('hi')
+        self.window.submit()
+        self.pump(lambda: 'Slow mode' in self.window.status.get())
+        self.assertEqual(self.window.text.get(), 'hi')
+        self.window.text.set('   ')
+        self.window.sending = False
+        self.assertFalse(self.window.send('   '))
+
+    def test_panel_opens_one_window_per_playing_stream(self):
+        self.app.playing = [('aa', {'slug': 'aa', 'author': 'AA', 'chatroom_id': 668})]
+        self.panel.refresh()
+        with patch.object(kick_ui, 'KickPostWindow') as post:
+            self.panel.post_selected()
+            self.assertIn('選んで', self.app.status.get())
+            self.panel.tree.selection_set('aa')
+            self.panel.post_selected()
+            post.assert_called_once()

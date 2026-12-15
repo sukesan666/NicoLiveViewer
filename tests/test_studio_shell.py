@@ -356,3 +356,46 @@ class PlatformTabTests(unittest.TestCase):
                                     book.tab(index, 'text'))
             self.assertLess(book.winfo_rooty(), root.winfo_rooty() + 60,
                             book.tab(index, 'text'))
+
+
+class KickPlayerEventTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = tk.Tk()
+        self.root.withdraw()
+        self.app = StudioApp(self.root, PreferenceStore(self.temp.name), FakeController, background=False)
+
+    def tearDown(self):
+        self.app.shutdown()
+        self.temp.cleanup()
+
+    def player(self, running=True, state='playing'):
+        class Player:
+            def __init__(self):
+                self.stream = {'slug': 'someone', 'author': 'Someone', 'title': 't'}
+                self.running = running
+                self.state = state
+
+            def stop(self):
+                self.running = False
+        return Player()
+
+    def test_guard_events_update_status_and_state(self):
+        player = self.player(state='reconnecting')
+        self.app.kick_players['someone'] = player
+        self.app.kick_player_event('someone', player, 'reconnecting')
+        self.assertIn('Someone', self.app.status.get())
+        self.assertIn('再接続', self.app.status.get())
+        self.assertEqual(self.app.kick_running()[0][1]['state'], 'reconnecting')
+
+    def test_ended_message_survives_cleanup_and_stale_players_are_ignored(self):
+        player = self.player(running=False, state='ended')
+        self.app.kick_players['someone'] = player
+        self.app.kick_running()  # the panel tick cleans up the closed player
+        self.app.kick_player_event('someone', player, 'ended')
+        self.assertIn('終了', self.app.status.get())
+        self.app.status.set('')
+        newer = self.player()
+        self.app.kick_players['someone'] = newer
+        self.app.kick_player_event('someone', player, 'failed')
+        self.assertEqual(self.app.status.get(), '')

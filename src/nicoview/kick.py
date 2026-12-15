@@ -284,6 +284,65 @@ class KickClient:
         except ValueError:
             raise KickError('Kickの応答を読み取れませんでした。') from None
 
+    def emotes(self, slug):
+        """Stamp groups usable in a channel's chat, in Kick's own order:
+        [{'name': 'xqc' | 'Global' | 'Emojis', 'emotes': [{'id', 'name',
+        'subscribers_only'}]}]."""
+        slug = parse_slug(slug)
+        if not slug:
+            raise KickError('Kickの配信者名またはURLを確認してください。')
+        data = self._get(f'https://kick.com/emotes/{slug}')
+        groups = []
+        for group in data if isinstance(data, list) else []:
+            if not isinstance(group, dict):
+                continue
+            items = []
+            for emote in group.get('emotes') or []:
+                if not isinstance(emote, dict):
+                    continue
+                emote_id, name = _int(emote.get('id')), _text(emote.get('name'), 60)
+                if emote_id and re.fullmatch(r'[A-Za-z0-9_]{1,60}', name or ''):
+                    items.append({'id': str(emote_id), 'name': name,
+                                  'subscribers_only': bool(emote.get('subscribers_only'))})
+            label = _text(group.get('name') or group.get('slug'), 60)
+            if items and label:
+                groups.append({'name': label, 'emotes': items})
+        return groups
+
+    def send_message(self, chatroom_id, content):
+        """Post one chat line as the logged-in user (stamps as [emote:id:name])."""
+        content = str(content or '').replace('\r', ' ').replace('\n', ' ').strip()
+        if not content:
+            raise KickError('コメントを入力してください。')
+        if len(content) > MESSAGE_LIMIT:
+            raise KickError(f'コメントは{MESSAGE_LIMIT}文字以内にしてください。')
+        if not _int(chatroom_id):
+            raise KickError('この配信のチャット欄が見つかりません。')
+        if not has_kick_session(self.cookies):
+            raise KickLoginRequired('コメント投稿にはKickへのログインが必要です。')
+        headers = dict(HEADERS, **self.auth_headers())
+        headers.update({'Content-Type': 'application/json', 'Accept': 'application/json'})
+        try:
+            response = self.http.post(
+                f'https://kick.com/api/v2/messages/send/{_int(chatroom_id)}',
+                json={'content': content, 'type': 'message', 'message_ref': str(uuid.uuid4())},
+                headers=headers, timeout=(5, 15), allow_redirects=False)
+        except requests.RequestException:
+            raise KickError('Kickに接続できませんでした。投稿されたか分からないため、チャット欄を確認してください。') from None
+        if response.status_code in (200, 201):
+            return True
+        try:
+            body = response.json()
+        except ValueError:
+            body = {}
+        detail = kick_error_text(body)
+        if response.status_code in (401, 419) or 'not authenticated' in detail.lower():
+            raise KickLoginRequired('Kickのログインが切れています。Kickタブからログインし直してください。')
+        if response.status_code == 429:
+            raise KickError('投稿が速すぎます。少し待ってから送ってください。')
+        raise KickError(f'Kickが投稿を受け付けませんでした: {detail}' if detail
+                        else f'Kickが投稿を受け付けませんでした。(HTTP {response.status_code})')
+
     def channel(self, slug):
         slug = parse_slug(slug)
         if not slug:
@@ -407,6 +466,33 @@ class KickClient:
 KICK_COOKIE_NAMES = ('session_token', 'kick_session', 'laravel_session',
                      'auth_token', 'remember_web', 'XSRF-TOKEN')
 _MAGIC = b'NICOVIEW-KICK-SESSION-1\0'
+
+
+MESSAGE_LIMIT = 500
+
+
+def kick_error_text(body):
+    """Kick's own error message from a JSON error response, shortened."""
+    if not isinstance(body, dict):
+        return ''
+    status = body.get('status') if isinstance(body.get('status'), dict) else {}
+    text = body.get('message') or status.get('message') or ''
+    errors = body.get('errors')
+    if isinstance(errors, dict):
+        for value in errors.values():
+            if isinstance(value, list) and value:
+                text = value[0]
+                break
+    return _text(text, 200)
+
+
+def expand_emote_names(text, emotes):
+    """Turn :name: into Kick's [emote:id:name] for stamps in emotes
+    ({name: id}); unknown names stay as typed."""
+    def replace(match):
+        emote_id = emotes.get(match.group(1))
+        return f'[emote:{emote_id}:{match.group(1)}]' if emote_id else match.group(0)
+    return re.sub(r':([A-Za-z0-9_]{1,60}):', replace, str(text or ''))
 
 
 def clean_kick_cookies(cookies):
@@ -1152,12 +1238,60 @@ def mpc_be_args(player, playback_url, subtitle_path=None, title='',
     return args
 
 
+PLAYER_STATES = ('playing', 'reconnecting', 'ended')
+
+
+def playlist_status(url, session=None):
+    """(HTTP status, #EXT-X-MEDIA-SEQUENCE) of a live media playlist.
+
+    Status 0 means the request itself failed (network trouble)."""
+    http = session or requests
+    try:
+        response = http.get(url, headers={'User-Agent': HEADERS['User-Agent']},
+                            timeout=(5, 10), allow_redirects=False)
+    except requests.RequestException:
+        return 0, None
+    if response.status_code != 200:
+        return response.status_code, None
+    for line in response.text.splitlines():
+        if line.startswith('#EXT-X-MEDIA-SEQUENCE:'):
+            return 200, line.split(':', 1)[1].strip()
+    return 200, None
+
+
 class KickPlayer:
-    """One MPC-BE instance plus its comment renderer (Win32 overlay or ASS)."""
+    """One MPC-BE instance plus its comment renderer (Win32 overlay or ASS).
+
+    A guard thread keeps the stream going and notices its end:
+    - the best-quality playlist URL carries a signed token and the stream
+      can stall, so the playlist is re-read every CHECK_SECONDS; when it
+      fails or stops advancing the channel is read again, and MPC-BE is
+      reopened with a fresh URL while the stream is live (auto recover);
+    - a crash of MPC-BE (non-zero exit) is recovered the same way, while a
+      normal exit means the user closed it and nothing is reopened;
+    - an offline push from the chat socket, or a channel read that says
+      offline, ends playback ('ended'), optionally closing MPC-BE.
+    Events go to on_event(kind): 'reconnecting', 'recovered', 'failed',
+    'ended', plus 'live' (True/False) from the chat socket."""
+
+    CHECK_SECONDS = 30
+    STALL_CHECKS = 3
+    OFFLINE_GRACE = 20
+    MAX_RESTARTS = 5
+    RESTART_WINDOW = 600
 
     def __init__(self, stream, player_path, subtitle_dir, on_event=None,
-                 settings=None, is_first_stream=True):
+                 settings=None, is_first_stream=True, cookies=None):
         self.stream = stream
+        self.cookies = cookies
+        self.state = 'playing'
+        self._lock = threading.RLock()
+        self._stopping = threading.Event()
+        self._wake = threading.Event()
+        self._offline_hint = threading.Event()
+        self._guard = None
+        self._http = None
+        self._restarts = []
         self.player_path = player_path
         self.on_event = on_event or (lambda kind, data=None: None)
         self.settings = dict(settings) if isinstance(settings, dict) else None
@@ -1221,25 +1355,30 @@ class KickPlayer:
                     self.overlay = None
                 self.subtitle.write([])
             elif not self.overlay and os.name == 'nt':
-                from .kick_overlay import Win32CommentOverlay
-                self.overlay = Win32CommentOverlay(
-                    getattr(self.proc, 'pid', 0), self.settings,
-                    is_alive=lambda: self.running).start()
+                self.overlay = self._new_overlay(getattr(self.proc, 'pid', 0))
                 self.subtitle.write([])
         if (not was_enabled or renderer_changed) and self.running \
                 and not self.chat and self.stream.get('chatroom_id'):
             if self.comment_renderer == 'overlay' and not self.overlay and os.name == 'nt':
-                from .kick_overlay import Win32CommentOverlay
-                self.overlay = Win32CommentOverlay(
-                    getattr(self.proc, 'pid', 0), self.settings,
-                    is_alive=lambda: self.running).start()
+                self.overlay = self._new_overlay(getattr(self.proc, 'pid', 0))
             self.chat = KickChat(self.stream, self._on_comment,
-                                 on_live=lambda live: self.on_event('live', live))
+                                 on_live=self._on_live)
             self.chat.start()
 
     @property
     def running(self):
+        """True while MPC-BE is open, and during a reconnect."""
+        if self.state == 'reconnecting' and not self._stopping.is_set():
+            return True
         return bool(self.proc and self.proc.poll() is None)
+
+    @property
+    def auto_recover(self):
+        return bool((self.settings or {}).get('kick_auto_recover', True))
+
+    @property
+    def close_on_end(self):
+        return bool((self.settings or {}).get('kick_close_on_end', True))
 
     def start(self):
         if self.running:
@@ -1257,37 +1396,184 @@ class KickPlayer:
         # comment renderer to ASS, or enabling comments, mid-playback
         # works without restarting MPC-BE.
         self.subtitle.write([])
-        sub_arg = self.subtitle.path
-        s = self.settings or {}
-        svp_mgr = s.get('kick_svp_manager_path', '')
+        self._launch(url)
         try:
-            self.proc = subprocess.Popen(
-                mpc_be_args(self.player_path, url, sub_arg,
-                            fullscreen=bool(s.get('kick_fullscreen', False)),
-                            monitor=s.get('kick_monitor', 0)),
-                env=svp_clean_environment(svp_mgr),
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except OSError:
-            raise KickError('MPC-BEを起動できませんでした。設定のパスを確認してください。') from None
-        try:
-            if self.comments_enabled and self.comment_renderer == 'overlay' and os.name == 'nt':
-                from .kick_overlay import Win32CommentOverlay
-                self.overlay = Win32CommentOverlay(
-                    getattr(self.proc, 'pid', 0), self.settings,
-                    is_alive=lambda: self.running).start()
             if self.comments_enabled and self.stream.get('chatroom_id'):
                 self.chat = KickChat(self.stream, self._on_comment,
-                                     on_live=lambda live: self.on_event('live', live))
+                                     on_live=self._on_live)
                 self.chat.start()
         except Exception:
             self.stop()
             raise
+        self._guard = threading.Thread(target=self._guard_loop, daemon=True,
+                                       name='kick-player-guard')
+        self._guard.start()
         return self
 
-    def _format_comment(self, comment):
+    def _launch(self, url):
+        """Open MPC-BE on url and attach the comment overlay to it."""
+        s = self.settings or {}
+        try:
+            proc = subprocess.Popen(
+                mpc_be_args(self.player_path, url, self.subtitle.path,
+                            fullscreen=bool(s.get('kick_fullscreen', False)),
+                            monitor=s.get('kick_monitor', 0)),
+                env=svp_clean_environment(s.get('kick_svp_manager_path', '')),
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            raise KickError('MPC-BEを起動できませんでした。設定のパスを確認してください。') from None
+        with self._lock:
+            self.proc = proc
+            if self._stopping.is_set():
+                self._terminate(proc)
+                return
+            try:
+                if self.comments_enabled and self.comment_renderer == 'overlay' and os.name == 'nt':
+                    self.overlay = self._new_overlay(getattr(proc, 'pid', 0))
+            except Exception:
+                self._terminate(proc)
+                raise
+
+    def _new_overlay(self, pid):
+        from .kick_overlay import EmoteStore, Win32CommentOverlay
+        emotes = EmoteStore.shared(self.subtitle.path.parent.parent / 'kick-emotes')
+        return Win32CommentOverlay(pid, self.settings, is_alive=lambda: self.running,
+                                   emotes=emotes).start()
+
+    @staticmethod
+    def _terminate(proc):
+        if proc and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+    def _on_live(self, live):
+        if not live:
+            self._offline_hint.set()
+            self._wake.set()
+        self.on_event('live', live)
+
+    # --- guard: auto recover and end-of-stream detection ---------------
+
+    def _channel(self):
+        """Fresh channel info, or None when Kick could not be read."""
+        client = KickClient(self.cookies)
+        try:
+            return client.channel(self.stream['slug'])
+        except Exception:
+            return None
+        finally:
+            client.close()
+
+    def _session(self):
+        if self._http is None:
+            self._http = requests.Session()
+        return self._http
+
+    def _guard_loop(self):
+        stalled, last_seq = 0, None
+        try:
+            while not self._stopping.is_set():
+                self._wake.wait(self.CHECK_SECONDS)
+                self._wake.clear()
+                if self._stopping.is_set() or self.state == 'ended':
+                    return
+                proc = self.proc
+                code = proc.poll() if proc else 0
+                if code is not None:
+                    # 0: the user closed MPC-BE. Otherwise it crashed.
+                    if code == 0 or not self.auto_recover or not self._recover():
+                        return
+                    stalled, last_seq = 0, None
+                    continue
+                if self._offline_hint.is_set():
+                    self._offline_hint.clear()
+                    # Kick also sends offline on short encoder drops.
+                    if self._stopping.wait(self.OFFLINE_GRACE):
+                        return
+                    info = self._channel()
+                    if info is not None and not info.get('is_live'):
+                        self._end()
+                        return
+                status, seq = playlist_status(self.stream.get('playback_url', ''),
+                                              self._session())
+                if status == 200 and seq is not None and seq != last_seq:
+                    stalled, last_seq = 0, seq
+                    continue
+                if status == 0:
+                    continue  # our own network trouble: try again later
+                stalled += 1 if status == 200 else self.STALL_CHECKS
+                if stalled < self.STALL_CHECKS:
+                    continue
+                stalled, last_seq = 0, None
+                info = self._channel()
+                if info is None:
+                    continue
+                if not info.get('is_live') or not info.get('playback_url'):
+                    self._end()
+                    return
+                if self.auto_recover and not self._recover(info):
+                    return
+        except Exception:
+            return
+
+    def _recover(self, info=None):
+        """Reopen MPC-BE on a fresh best-quality URL; False when given up."""
+        now = time.monotonic()
+        self._restarts = [t for t in self._restarts if now - t < self.RESTART_WINDOW]
+        if len(self._restarts) >= self.MAX_RESTARTS:
+            self.on_event('failed')
+            return False
+        self._restarts.append(now)
+        info = info or self._channel()
+        if info is None:
+            return True  # Kick unreachable right now: retry on the next check
+        if not info.get('is_live') or not info.get('playback_url'):
+            self._end()
+            return False
+        url = best_variant_url(info['playback_url'], self._session())
+        with self._lock:
+            if self._stopping.is_set():
+                return False
+            self.state = 'reconnecting'
+            old, overlay = self.proc, self.overlay
+            self.overlay = None
+        self.on_event('reconnecting')
+        if overlay:
+            overlay.stop()
+        self._terminate(old)
+        self.stream = dict(self.stream, playback_url=url,
+                           title=info.get('title') or self.stream.get('title', ''))
+        try:
+            self._launch(url)
+        except KickError:
+            self.state = 'playing'
+            self.on_event('failed')
+            return False
+        self.state = 'playing'
+        if self._stopping.is_set():
+            return False
+        self.on_event('recovered')
+        return True
+
+    def _end(self):
+        self.state = 'ended'
+        self.on_event('ended')
+        if self.close_on_end:
+            self.stop()
+
+    def _format_comment(self, comment, keep_emotes=False):
+        """Display text after NG filtering; '' when the comment is hidden.
+
+        keep_emotes returns the [emote:id:name] tokens (for the overlay,
+        which draws stamp images) instead of :name: placeholders."""
+        raw = ''
         if isinstance(comment, dict):
             author = str(comment.get('author') or '').strip()
             text = str(comment.get('text') or '').strip()
+            raw = str(comment.get('raw') or '').strip()
         else:
             author, text = '', str(comment or '').strip()
         if not text:
@@ -1306,6 +1592,8 @@ class KickPlayer:
             text = re.sub(r':[A-Za-z0-9_+-]{1,40}:', '', text).strip()
             if not text:
                 return ''
+        elif keep_emotes and raw:
+            text = raw
         if s.get('kick_comment_show_author', False) and author:
             text = f'{author}: {text}'
         return text
@@ -1313,7 +1601,7 @@ class KickPlayer:
     def _on_comment(self, comment):
         if not self.comments_enabled:
             return
-        text = self._format_comment(comment)
+        text = self._format_comment(comment, keep_emotes=bool(self.overlay))
         if not text:
             return
         if self.overlay:
@@ -1332,16 +1620,25 @@ class KickPlayer:
                 self.subtitle.add(text)
 
     def stop(self):
+        self._stopping.set()
+        self._wake.set()
         if self.chat:
             self.chat.stop()
             self.chat = None
-        if self.overlay:
-            self.overlay.stop()
-            self.overlay = None
-        if self.running:
+        with self._lock:
+            overlay, self.overlay = self.overlay, None
+            proc = self.proc
+        if overlay:
+            overlay.stop()
+        if proc and proc.poll() is None:
             try:
-                self.proc.terminate()
+                proc.terminate()
             except OSError:
+                pass
+        if self._http is not None:
+            try:
+                self._http.close()
+            except Exception:
                 pass
         self.subtitle.cleanup()
 
@@ -1515,12 +1812,14 @@ def parse_chat_message(payload):
     if not isinstance(payload, dict):
         return None
     sender = payload.get('sender') if isinstance(payload.get('sender'), dict) else {}
-    content = _text(payload.get('content'), 500)
-    content = re.sub(r'\[emote:\d+:([^\]]+)\]', r':\1:', content)
+    raw = _text(payload.get('content'), 500)
+    # 'text' names stamps as :name: (subtitles, NG words); 'raw' keeps the
+    # [emote:id:name] tokens so the overlay can draw the stamp images.
+    content = re.sub(r'\[emote:\d+:([^\]]+)\]', r':\1:', raw)
     if not content:
         return None
     return {'author': _text(sender.get('username'), 100), 'text': content,
-            'id': _text(payload.get('id'), 100)}
+            'raw': raw, 'id': _text(payload.get('id'), 100)}
 
 
 def pusher_connection(client, channel_id=None):

@@ -16,8 +16,9 @@ import webbrowser
 
 from .catalog import thumbnail_bytes
 from .i18n import tr
-from .kick import LANGUAGES, KickClient, KickError, filter_streams, parse_slug
-from .layout import ScrollableTree, fit_window, zoom_factor
+from .kick import (LANGUAGES, KickClient, KickError, KickLoginRequired, expand_emote_names,
+                   filter_streams, parse_slug)
+from .layout import ScrollPage, ScrollableTree, fit_window, zoom_factor
 
 # The streamer column is the tree column (#0) so it can carry the user icon.
 POPULAR_COLUMNS = (('badge', '種別', 70), ('title', 'タイトル', 420),
@@ -577,6 +578,14 @@ class KickFollowedView(ttk.Frame):
             menu.grab_release()
 
 
+STATE_LABELS = {'playing': '再生中', 'reconnecting': '再接続中', 'ended': '配信終了'}
+
+
+def kick_state_label(state):
+    """Japanese source text for a KickPlayer state (pass through tr())."""
+    return STATE_LABELS.get(state, '再生中')
+
+
 class KickPanel(ttk.Frame):
     """The Kick tab, laid out like the Niconico tab: a URL box with play,
     navigation buttons, and the list of Kick streams playing now. Finding
@@ -618,6 +627,9 @@ class KickPanel(ttk.Frame):
         ttk.Button(controls, text=tr('停止'), command=self.stop_selected).pack(side='left', padx=(0, 7))
         ttk.Button(controls, text=tr('既定のブラウザで表示する'),
                    command=self.open_selected).pack(side='left', padx=(0, 7))
+        ttk.Button(controls, text=tr('コメント投稿'),
+                   command=self.post_selected).pack(side='left', padx=(0, 7))
+        self.posts = {}
         ttk.Label(footer, textvariable=app.status, style='Muted.TLabel',
                   wraplength=950).pack(anchor='w', pady=(6, 0))
         self._shown = None
@@ -643,7 +655,8 @@ class KickPanel(ttk.Frame):
 
     def refresh(self):
         playing = self.app.kick_running()
-        key = tuple((slug, stream.get('title', '')) for slug, stream in playing)
+        key = tuple((slug, stream.get('title', ''), stream.get('state', 'playing'))
+                    for slug, stream in playing)
         if key == self._shown:
             return
         self._shown = key
@@ -651,7 +664,7 @@ class KickPanel(ttk.Frame):
         self.tree.delete(*self.tree.get_children())
         for slug, stream in playing:
             self.tree.insert('', 'end', iid=slug, text=author_label(stream), values=(
-                'Kick', stream.get('title', ''), tr('再生中')))
+                'Kick', stream.get('title', ''), tr(kick_state_label(stream.get('state')))))
         if selected and self.tree.exists(selected):
             self.tree.selection_set(selected)
         self.icons.show([(slug, stream.get('icon', '')) for slug, stream in playing])
@@ -679,6 +692,7 @@ class KickPanel(ttk.Frame):
         self.tree.focus(row)
         menu = tk.Menu(self.tree, tearoff=False)
         menu.add_command(label=tr('既定のブラウザで表示する'), command=self.open_selected)
+        menu.add_command(label=tr('コメント投稿'), command=self.post_selected)
         menu.add_separator()
         menu.add_command(label=tr('停止'), command=self.stop_selected)
         try:
@@ -686,13 +700,265 @@ class KickPanel(ttk.Frame):
         finally:
             menu.grab_release()
 
+    def post_selected(self):
+        slug = self.selected_slug()
+        playing = dict(self.app.kick_running())
+        if not slug or slug not in playing:
+            self.app.status.set(tr('コメントを投稿する配信を「再生中」から選んでください。'))
+            return
+        window = self.posts.get(slug)
+        if window and not window.closed:
+            window.window.deiconify()
+            window.window.lift()
+            return
+        self.posts[slug] = KickPostWindow(self.winfo_toplevel(), self.app, playing[slug])
+
     def close(self):
         if self._closed:
             return
         self._closed = True
         self.icons.close()
+        for window in self.posts.values():
+            window.close()
         try:
             self.after_cancel(self._timer)
+        except tk.TclError:
+            pass
+
+
+class KickPostWindow:
+    """Kick chat box for one playing stream.
+
+    A text line with a send button, and the stamps usable in that chat
+    (channel, Global, Emojis). Clicking a stamp inserts :name: into the
+    line, double-clicking sends that stamp on its own; :name: of a listed
+    stamp is sent as Kick's [emote:id:name]."""
+
+    STAMP_PX = 32
+    COLUMNS = 10
+    POLL_MS = 150
+    COOLDOWN_MS = 1500
+
+    def __init__(self, root, app, stream, client_factory=KickClient):
+        self.app = app
+        self.stream = stream
+        self.client_factory = client_factory
+        self.closed = False
+        self.sending = False
+        self.names = {}          # stamp name -> id
+        self.photos = {}         # stamp id -> PhotoImage (kept referenced)
+        self.waiting = []        # (label, emote) whose image is not shown yet
+        self.results = queue.Queue()
+        self._timers = set()
+        from .kick_overlay import EmoteStore
+        self.store = EmoteStore.shared(Path(app.store.directory) / 'kick-emotes')
+        author = stream.get('author') or stream.get('slug', '')
+        self.window = tk.Toplevel(root)
+        self.window.title(tr('Kickにコメント投稿 — {0}').format(author))
+        self.topmost = tk.BooleanVar(self.window, value=True)
+        self.window.attributes('-topmost', True)
+        frame = ttk.Frame(self.window, padding=10)
+        frame.pack(fill='both', expand=True)
+        family = tkfont.nametofont('TkDefaultFont').actual('family')
+        ttk.Label(frame, text=tr('投稿先: {0}').format(author)).pack(anchor='w')
+        row = ttk.Frame(frame)
+        row.pack(fill='x', pady=(6, 4))
+        self.text = tk.StringVar(self.window)
+        self.entry = ttk.Entry(row, textvariable=self.text, font=(family, 12))
+        self.entry.pack(side='left', fill='x', expand=True, padx=(0, 8))
+        self.entry.bind('<Return>', self.submit)
+        _attach_entry_menu(self.entry)
+        self.button = ttk.Button(row, text=tr('投稿'), style='Accent.TButton', command=self.submit)
+        self.button.pack(side='left')
+        bar = ttk.Frame(frame)
+        bar.pack(fill='x')
+        ttk.Checkbutton(bar, text=tr('最前面'), variable=self.topmost,
+                        command=lambda: self.window.attributes('-topmost', self.topmost.get())
+                        ).pack(side='right')
+        self.status = tk.StringVar(self.window, value=tr(
+            'Enterで投稿。スタンプはクリックで挿入、ダブルクリックでそのまま投稿します。'))
+        ttk.Label(bar, textvariable=self.status, style='Muted.TLabel',
+                  wraplength=520).pack(side='left', anchor='w')
+        self.book = ttk.Notebook(frame)
+        self.book.pack(fill='both', expand=True, pady=(8, 0))
+        self.loading = ttk.Label(self.book, text=tr('スタンプを読み込んでいます…'), padding=12)
+        self.book.add(self.loading, text=tr('スタンプ'))
+        self.window.protocol('WM_DELETE_WINDOW', self.close)
+        self.entry.focus_set()
+        fit_window(self.window, 600, 420, flex=self.book)
+        threading.Thread(target=self._load_emotes, daemon=True, name='kick-emote-list').start()
+        self._later(self.POLL_MS, self._poll)
+
+    # --- background work, results come back through self.results ---------
+
+    def _client(self):
+        return self.client_factory(self.app.kick_session_store.load())
+
+    def _load_emotes(self):
+        client = self._client()
+        try:
+            self.results.put(('emotes', client.emotes(self.stream['slug'])))
+        except Exception as exc:
+            self.results.put(('emotes_error', str(exc)))
+        finally:
+            client.close()
+
+    def _send(self, content):
+        client = self._client()
+        try:
+            client.send_message(self.stream.get('chatroom_id'), content)
+            self.results.put(('sent', None))
+        except KickLoginRequired as exc:
+            self.results.put(('send_error', str(exc)))
+        except Exception as exc:
+            self.results.put(('send_error', str(exc)))
+        finally:
+            client.close()
+
+    def _poll(self):
+        if self.closed:
+            return
+
+        try:
+            while True:
+                kind, data = self.results.get_nowait()
+                if kind == 'emotes':
+                    self._show_emotes(data)
+                elif kind == 'emotes_error':
+                    self.loading.configure(text=tr('スタンプを読み込めませんでした: {0}').format(tr(data)))
+                elif kind == 'sent':
+                    self.text.set('')
+                    self.status.set(tr('投稿しました。'))
+                    self._later(self.COOLDOWN_MS, self._ready)
+                elif kind == 'send_error':
+                    self.status.set(tr(data)[:300])
+                    self._later(self.COOLDOWN_MS, self._ready)
+        except queue.Empty:
+            pass
+        self._show_ready_images()
+        self._later(self.POLL_MS, self._poll)
+
+    def _later(self, ms, callback):
+        """window.after, remembered so close() can cancel every pending call."""
+        if self.closed:
+            return
+        def run():
+            self._timers.discard(timer)
+            if not self.closed:
+                callback()
+        try:
+            timer = self.window.after(ms, run)
+        except tk.TclError:
+            self.closed = True
+            return
+        self._timers.add(timer)
+
+    def _ready(self):
+        if self.closed:
+            return
+        self.sending = False
+        self.button.configure(state='normal')
+
+    # --- sending ----------------------------------------------------------
+
+    def submit(self, event=None):
+        self.send(self.text.get())
+        return 'break'
+
+    def send(self, text):
+        if self.closed or self.sending:
+            return False
+        content = expand_emote_names(str(text or '').strip(), self.names)
+        if not content:
+            self.status.set(tr('コメントを入力してください。'))
+            return False
+        if not self.stream.get('chatroom_id'):
+            self.status.set(tr('この配信のチャット欄が見つかりません。'))
+            return False
+        self.sending = True
+        self.button.configure(state='disabled')
+        self.status.set(tr('送信中…'))
+        threading.Thread(target=self._send, args=(content,), daemon=True,
+                         name='kick-post').start()
+        return True
+
+    # --- stamps -------------------------------------------------------------
+
+    def _show_emotes(self, groups):
+        self.book.forget(self.loading)
+        self.loading.destroy()
+        if not groups:
+            empty = ttk.Label(self.book, text=tr('使えるスタンプがありません。'), padding=12)
+            self.book.add(empty, text=tr('スタンプ'))
+            return
+        size = max(16, int(self.STAMP_PX * zoom_factor(self.window)))
+        # With an image, a Label's width/height are pixels: a blank image of
+        # the stamp size keeps every cell square while the real one loads.
+        self.blank = tk.PhotoImage(master=self.window, width=size, height=size)
+        for group in groups:
+            page = ScrollPage(self.book)
+            self.book.add(page, text=group['name'])
+            for index, emote in enumerate(group['emotes']):
+                self.names.setdefault(emote['name'], emote['id'])
+                cell = tk.Label(page.inner, text=emote['name'][:6], cursor='hand2',
+                                image=self.blank, width=size, height=size, compound='center',
+                                font=(tkfont.nametofont('TkDefaultFont').actual('family'), 7))
+                cell.grid(row=index // self.COLUMNS, column=index % self.COLUMNS, padx=2, pady=2)
+                cell.bind('<Button-1>', lambda e, em=emote: self.insert(em))
+                cell.bind('<Double-Button-1>', lambda e, em=emote: self.send_stamp(em))
+                cell.bind('<Enter>', lambda e, em=emote: self.status.set(
+                    f":{em['name']}:" + (tr('（サブスク限定）') if em['subscribers_only'] else '')))
+                self.waiting.append((cell, emote, size))
+                self.store.request(emote['id'])
+            page.refresh()
+
+    def _show_ready_images(self):
+        if not self.waiting:
+            return
+        still = []
+        for cell, emote, size in self.waiting:
+            path = self.store.path(emote['id'])
+            if not path:
+                if not self.store.failed(emote['id']):
+                    still.append((cell, emote, size))
+                continue
+            try:
+                photo = tk.PhotoImage(master=self.window, file=str(path))
+                factor = max(1, -(-max(photo.width(), photo.height()) // size))
+                if factor > 1:
+                    photo = photo.subsample(factor)
+            except tk.TclError:
+                continue  # a format Tk cannot read: keep the name label
+            self.photos[emote['id']] = photo
+            try:
+                cell.configure(image=photo, text='', width=size, height=size)
+            except tk.TclError:
+                pass
+        self.waiting = still
+
+    def insert(self, emote):
+        self.entry.insert('insert', f":{emote['name']}: ")
+        self.entry.focus_set()
+
+    def send_stamp(self, emote):
+        # The single click before the double click inserted :name: too.
+        current = self.text.get().replace(f":{emote['name']}: ", '', 1)
+        self.text.set(current)
+        if self.send(f"[emote:{emote['id']}:{emote['name']}]") and current.strip():
+            self.status.set(tr('送信中…（入力中の文は残しています）'))
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        for timer in list(self._timers):
+            try:
+                self.window.after_cancel(timer)
+            except tk.TclError:
+                pass
+        self._timers.clear()
+        try:
+            self.window.destroy()
         except tk.TclError:
             pass
 

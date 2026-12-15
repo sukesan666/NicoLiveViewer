@@ -218,6 +218,8 @@ class KickSettingsDialog(_SettingsBase):
         self._entry(page,'kick_svp_manager_path',tr('SVP Manager 実行ファイル（空欄で自動検出）'),file=True)
         self._check(page,'kick_fullscreen',tr('フルスクリーンで再生を開始する'))
         self._slider(page,'kick_monitor',tr('再生するモニター番号（0 で既定）'),0,4)
+        self._check(page,'kick_auto_recover',tr('再生が止まったら自動で再接続する'))
+        self._check(page,'kick_close_on_end',tr('配信が終わったら MPC-BE を閉じる'))
         ttk.Label(page,text=tr('再生開始時に描画エンジン・字幕自動再読込・SVP外部フィルタをMPC-BEへ反映します。設定変更時はMPC-BEを閉じた状態で保存すると確実です。'),wraplength=640).grid(row=page.grid_size()[1],column=0,columnspan=3,sticky='w',pady=10)
         self.refresh_kick_status()
     def _build_comment_page(self,page):

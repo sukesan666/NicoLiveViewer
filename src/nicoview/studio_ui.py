@@ -35,7 +35,7 @@ from .push_registration import FollowSubscriptions, session_fingerprint
 from .kick import (KickClient, KickError, KickLiveWatcher, KickLoginRequired, KickPlayer, best_variant_url,
                    KickSessionStore, configure_mpc_be, find_mpc_be, is_mpc_be_running, kick_live_actions,
                    kick_watch_targets, parse_slug, start_svp_manager)
-from .kick_ui import KickDiscoveryWindow, KickPanel, render_followed, show_followed_error
+from .kick_ui import KickDiscoveryWindow, KickPanel, kick_state_label, render_followed, show_followed_error
 
 MODE={'play':'再生','record':'録画','both':'再生＋録画'}
 STATE={'waiting':'待機','queued':'起動待ち','started':'実行済み','ended':'終了','disabled':'無効'}
@@ -698,6 +698,8 @@ class StudioApp:
                 self.kick_refresh_followed()
             elif kind=='kick_status':
                 self.status.set(data[:200])
+            elif kind=='kick_player':
+                self.kick_player_event(*data)
             elif kind=='kick_play_ready':
                 slug,stream,error=data
                 self._kick_connecting.discard(slug)
@@ -980,7 +982,7 @@ class StudioApp:
                     active_kick.add(slug)
                     tree.insert('','end',iid='kickplay:'+slug,values=(
                         'Kick',player.stream.get('author',''),
-                        player.stream.get('title',''),tr('再生中')))
+                        player.stream.get('title',''),tr(kick_state_label(player.state))))
             for stream in self.kick_followed:
                 if stream.get('is_live') and stream['slug'] not in active_kick:
                     tree.insert('','end',iid='kick:'+stream['slug'],values=(
@@ -1096,9 +1098,14 @@ class StudioApp:
             if svp_mode=='all' or (svp_mode=='first' and is_first):
                 try:start_svp_manager(self.settings.get('kick_svp_manager_path',''))
                 except KickError:pass
+        holder=[]
+        def on_event(kind,data=None):
+            if holder:self.events.put(('kick_player',(slug,holder[0],kind,data)))
         player=KickPlayer(stream,self.kick_mpc_path(),
-                          self.store.directory/'kick-comments',
-                          settings=self.settings,is_first_stream=is_first)
+                          self.store.directory/'kick-comments',on_event=on_event,
+                          settings=self.settings,is_first_stream=is_first,
+                          cookies=self.kick_session_store.load())
+        holder.append(player)
         try:
             player.start()
         except Exception as exc:
@@ -1114,6 +1121,28 @@ class StudioApp:
                             image_url=stream.get('thumbnail') or stream.get('icon') or None)
         self.update_sleep();self.refresh_all_list()
 
+    KICK_PLAYER_MESSAGES={
+        'reconnecting':'Kickの再生が止まったため再接続しています: {0}',
+        'recovered':'Kickの配信に再接続しました: {0}',
+        'failed':'Kickの配信に再接続できませんでした: {0}',
+        'ended':'Kickの配信が終了しました: {0}'}
+
+    def kick_player_event(self,slug,player,kind,data=None):
+        """Status line and list refresh for one player's guard events."""
+        current=self.kick_players.get(slug)
+        # An ended player that closed MPC-BE may already be cleaned up by
+        # the panel's tick; its 'ended' message still belongs to this slug.
+        if self.closed or (current is not player and not (kind=='ended' and current is None)):return
+        message=self.KICK_PLAYER_MESSAGES.get(kind)
+        if not message:return
+        self.status.set(tr(message).format(player.stream.get('author',slug))[:300])
+        if kind=='ended':
+            for s in self.kick_followed:
+                if s.get('slug')==slug:s['is_live']=False
+        self.kick_running()
+        if self.kick_panel:self.kick_panel.refresh()
+        self.refresh_all_list()
+
     def _kick_restore_svp_after_all_stopped(self):
         if not self.kick_players and self.settings.get('kick_svp_mode')=='first' and not is_mpc_be_running():
             configure_mpc_be(self.settings,self.kick_mpc_path(),is_first_stream=True)
@@ -1125,7 +1154,8 @@ class StudioApp:
         if ended:
             self._kick_restore_svp_after_all_stopped()
             self.update_sleep();self.refresh_all_list()
-        return [(slug,player.stream) for slug,player in self.kick_players.items()]
+        return [(slug,dict(player.stream,state=player.state))
+                for slug,player in self.kick_players.items()]
 
     def kick_stop(self,slug):
         player=self.kick_players.pop(slug,None)

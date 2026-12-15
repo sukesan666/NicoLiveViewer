@@ -1,6 +1,8 @@
 import json
+import ctypes
 import os
 import tempfile
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -717,3 +719,326 @@ class KickMpcAndDialogTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class FakeProc:
+    def __init__(self, code=None):
+        self.code = code
+        self.terminated = False
+
+    def poll(self):
+        return self.code
+
+    def terminate(self):
+        self.terminated = True
+        self.code = 1 if self.code is None else self.code
+
+    def wait(self, timeout=None):
+        return self.code
+
+
+class KickPlayerGuardTests(unittest.TestCase):
+    """Auto recover and end-of-stream detection, driven without threads."""
+
+    def make(self, playlist=(), channel=(), settings=None):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.events = []
+        stream = {'slug': 'someone', 'author': 'Someone', 'playback_url': 'https://cdn/old.m3u8',
+                  'title': 'old', 'chatroom_id': 0}
+        player = kick.KickPlayer(stream, __file__, self.temp.name,
+                            on_event=lambda kind, data=None: self.events.append(kind),
+                            settings=dict({'kick_comments_enabled': False}, **(settings or {})))
+        player.CHECK_SECONDS = 0
+        player.OFFLINE_GRACE = 0
+        player.proc = FakeProc()
+        self.launched = []
+
+        def launch(url):
+            self.launched.append(url)
+            player.proc = FakeProc()
+        player._launch = launch
+        script = list(playlist)
+
+        def status(url, session=None):
+            if not script:
+                player._stopping.set()
+                return 0, None
+            return script.pop(0)
+        channels = list(channel)
+        player._channel = lambda: channels.pop(0) if channels else None
+        patcher = patch.object(kick, 'playlist_status', side_effect=status)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        variant = patch.object(kick, 'best_variant_url', side_effect=lambda url, *_: url + '#best')
+        variant.start()
+        self.addCleanup(variant.stop)
+        return player
+
+    LIVE = {'is_live': True, 'playback_url': 'https://cdn/new.m3u8', 'title': 'new'}
+    OFFLINE = {'is_live': False, 'playback_url': ''}
+
+    def test_stalled_playlist_reopens_mpc_be_on_a_fresh_url(self):
+        player = self.make(playlist=[(200, '1'), (200, '1'), (200, '1'), (200, '1')],
+                           channel=[self.LIVE])
+        old = player.proc
+        player._guard_loop()
+        self.assertTrue(old.terminated)
+        self.assertEqual(self.launched, ['https://cdn/new.m3u8#best'])
+        self.assertEqual(self.events, ['reconnecting', 'recovered'])
+        self.assertEqual(player.stream['title'], 'new')
+        self.assertEqual(player.state, 'playing')
+
+    def test_advancing_playlist_does_nothing(self):
+        player = self.make(playlist=[(200, str(n)) for n in range(6)])
+        player._guard_loop()
+        self.assertEqual((self.launched, self.events), ([], []))
+
+    def test_failed_playlist_and_offline_channel_ends_and_closes_mpc_be(self):
+        player = self.make(playlist=[(404, None)], channel=[self.OFFLINE])
+        proc = player.proc
+        player._guard_loop()
+        self.assertEqual(self.events, ['ended'])
+        self.assertEqual(player.state, 'ended')
+        self.assertTrue(proc.terminated)
+        self.assertFalse(player.running)
+
+    def test_end_can_leave_mpc_be_open(self):
+        player = self.make(playlist=[(404, None)], channel=[self.OFFLINE],
+                           settings={'kick_close_on_end': False})
+        player._guard_loop()
+        self.assertEqual(self.events, ['ended'])
+        self.assertFalse(player.proc.terminated)
+
+    def test_network_trouble_is_not_treated_as_a_stall(self):
+        player = self.make(playlist=[(0, None)] * 5)
+        player._guard_loop()
+        self.assertEqual(self.events, [])
+
+    def test_user_closing_mpc_be_is_not_reopened(self):
+        player = self.make(playlist=[(200, '1')])
+        player.proc = FakeProc(code=0)
+        player._guard_loop()
+        self.assertEqual((self.launched, self.events), ([], []))
+
+    def test_crashed_mpc_be_is_reopened_while_live(self):
+        player = self.make(playlist=[], channel=[self.LIVE])
+        player.proc = FakeProc(code=3)
+        player._guard_loop()
+        self.assertEqual(self.launched, ['https://cdn/new.m3u8#best'])
+        self.assertEqual(self.events, ['reconnecting', 'recovered'])
+
+    def test_offline_push_is_confirmed_before_ending(self):
+        player = self.make(playlist=[(200, '1'), (200, '2')], channel=[self.LIVE])
+        player._on_live(False)  # a short encoder drop: channel still live
+        player._guard_loop()
+        self.assertEqual(self.events, ['live'])
+        player = self.make(playlist=[(200, '1')], channel=[self.OFFLINE])
+        player._on_live(False)
+        player._guard_loop()
+        self.assertEqual(self.events, ['live', 'ended'])
+
+    def test_recovery_gives_up_after_too_many_restarts(self):
+        player = self.make(playlist=[(404, None)] * 3, channel=[self.LIVE] * 3)
+        player.MAX_RESTARTS = 2
+        player._guard_loop()
+        self.assertEqual(self.events, ['reconnecting', 'recovered',
+                                       'reconnecting', 'recovered', 'failed'])
+
+    def test_auto_recover_off_leaves_a_stalled_stream_alone(self):
+        player = self.make(playlist=[(404, None), (404, None)], channel=[self.LIVE, self.LIVE],
+                           settings={'kick_auto_recover': False})
+        player._guard_loop()
+        self.assertEqual((self.launched, self.events), ([], []))
+
+    def test_running_stays_true_while_reconnecting(self):
+        player = self.make()
+        player.proc = FakeProc(code=1)
+        player.state = 'reconnecting'
+        self.assertTrue(player.running)
+        player.stop()
+        self.assertFalse(player.running)
+
+    def test_playlist_status_reads_media_sequence(self):
+        class Http:
+            def __init__(self, status, text):
+                self.status, self.text = status, text
+
+            def get(self, url, **_):
+                return SimpleNamespace(status_code=self.status, text=self.text)
+        patch.stopall()
+        self.assertEqual(kick.playlist_status('u', Http(200, '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:42\n')),
+                         (200, '42'))
+        self.assertEqual(kick.playlist_status('u', Http(403, '')), (403, None))
+
+
+def solid_png(width, height, rgb):
+    import struct
+    import zlib
+    raw = b''.join(b'\x00' + bytes(rgb) * width for _ in range(height))
+
+    def chunk(kind, data):
+        return (struct.pack('>I', len(data)) + kind + data
+                + struct.pack('>I', zlib.crc32(kind + data) & 0xFFFFFFFF))
+    return (b'\x89PNG\r\n\x1a\n'
+            + chunk(b'IHDR', struct.pack('>IIBBBBB', width, height, 8, 2, 0, 0, 0))
+            + chunk(b'IDAT', zlib.compress(raw)) + chunk(b'IEND', b''))
+
+
+class KickEmoteTests(unittest.TestCase):
+    def test_split_emotes(self):
+        from nicoview.kick_overlay import split_emotes
+        self.assertEqual(split_emotes('hi [emote:37226:KEKW] lol [emote:1:x]'),
+                         [('text', 'hi '), ('emote', '37226', 'KEKW'), ('text', ' lol '),
+                          ('emote', '1', 'x')])
+        self.assertEqual(split_emotes('plain'), [('text', 'plain')])
+        self.assertEqual(split_emotes('[emote:abc:x]'), [('text', '[emote:abc:x]')])
+
+    def test_chat_message_keeps_raw_tokens(self):
+        comment = parse_chat_message({'content': 'hi [emote:1:KEKW]', 'sender': {'username': 'a'}})
+        self.assertEqual(comment['raw'], 'hi [emote:1:KEKW]')
+
+    def test_overlay_text_keeps_stamps_and_subtitles_get_names(self):
+        with tempfile.TemporaryDirectory() as directory:
+            player = kick.KickPlayer({'slug': 'x', 'playback_url': 'https://example.com/a.m3u8'},
+                                     'mpc-be64.exe', directory, settings=clean_settings({}))
+            comment = {'author': 'a', 'text': 'hi :KEKW:', 'raw': 'hi [emote:1:KEKW]'}
+            self.assertEqual(player._format_comment(comment, keep_emotes=True), 'hi [emote:1:KEKW]')
+            self.assertEqual(player._format_comment(comment), 'hi :KEKW:')
+            player.settings['kick_comment_show_emotes'] = False
+            self.assertEqual(player._format_comment(comment, keep_emotes=True), 'hi')
+            player.settings['kick_ng_words'] = ['kekw']
+            self.assertEqual(player._format_comment(comment, keep_emotes=True), '')
+
+    def test_engine_gives_stamps_width_and_parts(self):
+        from nicoview.kick_overlay import CommentOverlayEngine
+        engine = CommentOverlayEngine(size=40)
+        self.assertGreater(engine._estimate_width('a [emote:1:LONGNAMELONGNAME]', 40),
+                           engine._estimate_width('a', 40))
+        self.assertLess(engine._estimate_width('[emote:1:LONGNAMELONGNAME]', 40),
+                        engine._estimate_width('LONGNAMELONGNAME', 40))
+        engine.add('hi [emote:5:x]', now=1.0)
+        engine.add('plain', now=1.0)
+        frame = engine.frame(1920, 1080, now=1.1)
+        self.assertEqual(frame[0]['parts'], [('text', 'hi '), ('emote', '5', 'x')])
+        self.assertIsNone(frame[1]['parts'])
+
+    def test_emote_store_downloads_once_and_remembers_failures(self):
+        from nicoview.kick_overlay import EmoteStore
+        calls = []
+
+        def fetch(emote_id):
+            calls.append(emote_id)
+            return solid_png(2, 2, (255, 0, 0)) if emote_id == '7' else None
+        with tempfile.TemporaryDirectory() as directory:
+            store = EmoteStore(directory, fetch=fetch)
+            for emote_id in ('7', '7', '8', 'bad'):
+                store.request(emote_id)
+            deadline = time.time() + 5
+            while (store._pending or not store.path('7')) and time.time() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(store.path('7'))
+            self.assertIsNone(store.path('8'))
+            self.assertTrue(store.failed('8'))
+            store.request('7')
+            store.request('8')
+            time.sleep(0.1)
+            self.assertEqual(sorted(calls), ['7', '8'])
+
+    @unittest.skipUnless(os.name == 'nt', 'GDI+ overlay is Windows only')
+    def test_overlay_draws_stamp_image_beside_text(self):
+        from nicoview import kick_overlay
+        with tempfile.TemporaryDirectory() as directory:
+            store = kick_overlay.EmoteStore(directory)
+            (Path(directory) / '9.img').write_bytes(solid_png(32, 32, (255, 0, 0)))
+            canvas = kick_overlay._GdipCanvas()
+            try:
+                item = {'text': 'ab [emote:9:x]', 'parts': kick_overlay.split_emotes('ab [emote:9:x]'),
+                        'x': 10.0, 'y': 10.0, 'size': 40.0, 'font': 'Meiryo', 'opacity': 100,
+                        'outline': 1.0, 'center': False}
+                canvas.render(None, 0, 0, 400, 80, [item], emotes=store)
+                pixels = ctypes.string_at(canvas.bits.value, 400 * 80 * 4)
+                red = [(i // 4) % 400 for i in range(0, len(pixels), 4)
+                       if pixels[i + 2] > 200 and pixels[i + 1] < 40 and pixels[i] < 40
+                       and pixels[i + 3] > 200]
+                self.assertTrue(red, 'stamp image was not drawn')
+                self.assertGreater(min(red), 40, 'stamp should sit after the text')
+            finally:
+                canvas.close()
+
+
+class KickEmoteFetchTests(unittest.TestCase):
+    def test_fetch_trusts_image_signature_not_content_type(self):
+        from nicoview import kick_overlay
+
+        class Response:
+            def __init__(self, data, status=200):
+                self.status_code, self.data = status, data
+                self.headers = {'content-type': 'binary/octet-stream'}
+
+            def iter_content(self, size):
+                yield self.data
+
+            def close(self):
+                pass
+        png = solid_png(1, 1, (0, 0, 0))
+        for data, status, expected in ((png, 200, png), (b'GIF89a...', 200, b'GIF89a...'),
+                                       (b'RIFF....WEBP', 200, None), (b'<html>', 200, None),
+                                       (png, 404, None)):
+            with patch('requests.get', return_value=Response(data, status)):
+                self.assertEqual(kick_overlay.EmoteStore._fetch('1'), expected)
+
+
+class KickPostTests(unittest.TestCase):
+    class Http:
+        def __init__(self, response):
+            self.response = response
+            self.sent = None
+
+        def post(self, url, json=None, headers=None, **_):
+            self.sent = (url, json, headers)
+            return self.response
+
+        def close(self):
+            pass
+
+    def test_send_posts_as_the_logged_in_user(self):
+        http = self.Http(FakeResponse(200, {}))
+        self.assertTrue(KickClient(LOGGED_IN, session=http).send_message(668, ' hi [emote:1:KEKW] '))
+        url, body, headers = http.sent
+        self.assertEqual(url, 'https://kick.com/api/v2/messages/send/668')
+        self.assertEqual((body['content'], body['type']), ('hi [emote:1:KEKW]', 'message'))
+        self.assertTrue(body['message_ref'])
+        self.assertEqual(headers['Authorization'], 'Bearer 123|AbC')
+
+    def test_send_reports_kick_errors(self):
+        rejected = FakeResponse(422, {'message': 'The given data was invalid.',
+                                      'errors': {'content': ['Slow mode is on.']}})
+        with self.assertRaises(KickError) as caught:
+            KickClient(LOGGED_IN, session=self.Http(rejected)).send_message(1, 'x')
+        self.assertIn('Slow mode is on.', str(caught.exception))
+        for response in (FakeResponse(401, {}), FakeResponse(403, {'message': 'User is not authenticated.'})):
+            with self.assertRaises(KickLoginRequired):
+                KickClient(LOGGED_IN, session=self.Http(response)).send_message(1, 'x')
+        with self.assertRaises(KickError):
+            KickClient(LOGGED_IN, session=self.Http(FakeResponse(429, {}))).send_message(1, 'x')
+
+    def test_send_checks_before_posting(self):
+        http = self.Http(FakeResponse(200, {}))
+        for chatroom, text, cookies in ((1, '  ', LOGGED_IN), (1, 'x' * 501, LOGGED_IN),
+                                        (0, 'x', LOGGED_IN), (1, 'x', [])):
+            with self.assertRaises(KickError):
+                KickClient(cookies, session=http).send_message(chatroom, text)
+        self.assertIsNone(http.sent)
+
+    def test_stamp_groups_and_name_expansion(self):
+        data = [{'slug': 'xqc', 'emotes': [{'id': 5, 'name': 'xqcL', 'subscribers_only': True},
+                                           {'id': 6, 'name': 'bad name'}]},
+                {'name': 'Global', 'emotes': [{'id': 37226, 'name': 'KEKW', 'subscribers_only': False}]},
+                {'name': 'Empty', 'emotes': []}]
+        groups = KickClient(session=FakeHttp(FakeResponse(200, data))).emotes('xqc')
+        self.assertEqual(groups, [
+            {'name': 'xqc', 'emotes': [{'id': '5', 'name': 'xqcL', 'subscribers_only': True}]},
+            {'name': 'Global', 'emotes': [{'id': '37226', 'name': 'KEKW', 'subscribers_only': False}]}])
+        self.assertEqual(kick.expand_emote_names('lol :KEKW: :nope: 12:30:00', {'KEKW': '37226'}),
+                         'lol [emote:37226:KEKW] :nope: 12:30:00')

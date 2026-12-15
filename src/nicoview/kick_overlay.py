@@ -11,8 +11,127 @@ import ctypes
 from ctypes import wintypes as W
 import math
 import os
+from pathlib import Path
+import queue
+import re
 import threading
 import time
+
+# Kick chat carries stamps (emotes) inline as [emote:<id>:<name>].
+EMOTE_TOKEN = re.compile(r'\[emote:(\d{1,12}):([^\[\]]{1,60})\]')
+EMOTE_URL = 'https://files.kick.com/emotes/{0}/fullsize'
+EMOTE_MAX_BYTES = 2 * 1024 * 1024
+EMOTE_SCALE = 1.15  # stamp height relative to the font size
+IMAGE_SIGNATURES = (b'\x89PNG\r\n\x1a\n', b'GIF87a', b'GIF89a', b'\xff\xd8\xff', b'BM')
+
+
+def split_emotes(text):
+    """[('text', str) | ('emote', id, name)] for a chat line."""
+    parts, last = [], 0
+    for match in EMOTE_TOKEN.finditer(text or ''):
+        if match.start() > last:
+            parts.append(('text', text[last:match.start()]))
+        parts.append(('emote', match.group(1), match.group(2)))
+        last = match.end()
+    if last < len(text or ''):
+        parts.append(('text', text[last:]))
+    return parts
+
+
+class EmoteStore:
+    """Kick stamp images cached on disk, downloaded one at a time off-thread.
+
+    path(id) returns the cached file once it exists; request(id) queues a
+    download. Failed ids are not retried during this run."""
+
+    _shared = {}
+    _shared_lock = threading.Lock()
+
+    @classmethod
+    def shared(cls, directory):
+        key = str(Path(directory).resolve())
+        with cls._shared_lock:
+            store = cls._shared.get(key)
+            if store is None:
+                store = cls._shared[key] = cls(directory)
+            return store
+
+    def __init__(self, directory, fetch=None):
+        self.directory = Path(directory)
+        self.fetch = fetch or self._fetch
+        self._queue = queue.Queue()
+        self._pending = set()
+        self._failed = set()
+        self._lock = threading.Lock()
+        self._thread = None
+
+    def _file(self, emote_id):
+        return self.directory / f'{emote_id}.img'
+
+    def path(self, emote_id):
+        emote_id = str(emote_id)
+        if not emote_id.isdigit():
+            return None
+        target = self._file(emote_id)
+        return target if target.is_file() else None
+
+    def request(self, emote_id):
+        emote_id = str(emote_id)
+        if not emote_id.isdigit() or self.path(emote_id):
+            return
+        with self._lock:
+            if emote_id in self._pending or emote_id in self._failed:
+                return
+            self._pending.add(emote_id)
+            self._queue.put(emote_id)
+            if not self._thread or not self._thread.is_alive():
+                self._thread = threading.Thread(target=self._run, daemon=True,
+                                                name='kick-emotes')
+                self._thread.start()
+
+    def failed(self, emote_id):
+        return str(emote_id) in self._failed
+
+    def _run(self):
+        while True:
+            try:
+                emote_id = self._queue.get(timeout=30)
+            except queue.Empty:
+                return
+            ok = False
+            try:
+                data = self.fetch(emote_id)
+                if data:
+                    self.directory.mkdir(parents=True, exist_ok=True)
+                    tmp = self._file(emote_id).with_suffix('.part')
+                    tmp.write_bytes(data)
+                    tmp.replace(self._file(emote_id))
+                    ok = True
+            except Exception:
+                ok = False
+            with self._lock:
+                self._pending.discard(emote_id)
+                if not ok:
+                    self._failed.add(emote_id)
+
+    @staticmethod
+    def _fetch(emote_id):
+        import requests
+        response = requests.get(EMOTE_URL.format(emote_id), timeout=(5, 15),
+                                headers={'User-Agent': 'Mozilla/5.0'}, stream=True)
+        try:
+            if response.status_code != 200:
+                return None
+            data = b''
+            for chunk in response.iter_content(65536):
+                data += chunk
+                if len(data) > EMOTE_MAX_BYTES:
+                    return None
+            # Kick serves some stamps as binary/octet-stream, so trust the
+            # file's own signature: only formats GDI+ can draw are kept.
+            return data if data.startswith(IMAGE_SIGNATURES) else None
+        finally:
+            response.close()
 
 
 class CommentOverlayEngine:
@@ -106,9 +225,14 @@ class CommentOverlayEngine:
     @staticmethod
     def _estimate_width(text, font_size):
         # CJK / wide glyphs ~1.0em, ASCII ~0.58em; slight safety margin prevents overlap.
+        # A stamp is drawn about EMOTE_SCALE em square.
         units = 0.0
-        for ch in text:
-            units += 0.62 if ord(ch) < 128 else 1.02
+        for part in split_emotes(text):
+            if part[0] == 'emote':
+                units += EMOTE_SCALE + 0.1
+                continue
+            for ch in part[1]:
+                units += 0.62 if ord(ch) < 128 else 1.02
         return max(font_size, units * font_size)
 
     def _active_duration_locked(self, now):
@@ -150,6 +274,8 @@ class CommentOverlayEngine:
         # 1080p logical canvas: kick_comment_size maps 1:1 to pixels at 1080p.
         font_size = float(self.size)
         width = self._estimate_width(text, font_size)
+        parts = split_emotes(text)
+        parts = parts if any(p[0] == 'emote' for p in parts) else None
         natural_row_h = max(font_size + 14.0, 48.0)
         max_row_h = max(32.0, (h - 36.0) / max(1, self.lanes))
         row_h = min(natural_row_h, max_row_h)
@@ -196,7 +322,7 @@ class CommentOverlayEngine:
             self.comments.append({
                 'text': text, 'at': now, 'duration': cur_duration,
                 'y': chosen, 'size': font_size, 'font': self.font,
-                'width': width, 'flow': True,
+                'width': width, 'parts': parts, 'flow': True,
                 'opacity': self.opacity, 'outline': self.outline,
             })
         else:
@@ -212,7 +338,7 @@ class CommentOverlayEngine:
             self.comments.append({
                 'text': text, 'at': now, 'duration': self.duration,
                 'y': chosen, 'size': font_size, 'font': self.font,
-                'width': width, 'flow': False,
+                'width': width, 'parts': parts, 'flow': False,
                 'opacity': self.opacity, 'outline': self.outline,
             })
         return True
@@ -250,6 +376,7 @@ class CommentOverlayEngine:
                         center = True
                     result.append({
                         'text': c['text'],
+                        'parts': c.get('parts'),
                         'x': x_logical * scale,
                         'y': c['y'] * scale,
                         'size': max(10.0, c['size'] * scale),
@@ -483,6 +610,8 @@ class _GdipCanvas:
         self.width = 0
         self.height = 0
         self.families = {}
+        self.images = {}      # emote id -> (GpImage, width, height) or None
+        self.advances = {}    # (text, font, size) -> pixel advance
         self.fmt = ctypes.c_void_p()
         self.center_fmt = ctypes.c_void_p()
         # 0x1000 = NoWrap, 0x0800 = MeasureTrailingSpaces
@@ -522,6 +651,13 @@ class _GdipCanvas:
         g.GdipDeleteBrush.argtypes = [vp]
         g.GdipDrawPath.argtypes = [vp, vp, vp]
         g.GdipFillPath.argtypes = [vp, vp, vp]
+        g.GdipGetPathWorldBounds.argtypes = [vp, ctypes.POINTER(_RectF), vp, vp]
+        g.GdipLoadImageFromFile.argtypes = [W.LPCWSTR, pvp]
+        g.GdipGetImageWidth.argtypes = [vp, ctypes.POINTER(W.UINT)]
+        g.GdipGetImageHeight.argtypes = [vp, ctypes.POINTER(W.UINT)]
+        g.GdipDrawImageRectI.argtypes = [vp, vp, ctypes.c_int, ctypes.c_int,
+                                         ctypes.c_int, ctypes.c_int]
+        g.GdipSetInterpolationMode.argtypes = [vp, ctypes.c_int]
 
     def _ensure_size(self, width, height):
         if width == self.width and height == self.height and self.bitmap:
@@ -561,7 +697,127 @@ class _GdipCanvas:
         self.families[name] = fam
         return fam
 
-    def render(self, hwnd, x, y, width, height, items, opacity=100):
+    def _draw_text(self, graphics, text, item, x, center_width=0):
+        """White bold text with a black outline at (x, item['y'])."""
+        if not text:
+            return
+        fam = self._font_family(item['font'])
+        path = ctypes.c_void_p()
+        if self.gdip.GdipCreatePath(0, ctypes.byref(path)) != 0:
+            return
+        try:
+            if center_width and self.center_fmt.value:
+                rect = _RectF(0.0, float(item['y']), float(center_width), 0.0)
+                fmt = self.center_fmt
+            else:
+                rect = _RectF(float(x), float(item['y']), 0.0, 0.0)
+                fmt = self.fmt
+            self.gdip.GdipAddPathString(path, text, len(text), fam, 1,  # 1 = Bold
+                                        float(item['size']), ctypes.byref(rect), fmt)
+            outline_w = float(item['outline']) * 2.0
+            if outline_w >= 0.5:
+                pen = ctypes.c_void_p()
+                if self.gdip.GdipCreatePen1(0xFF000000, outline_w, 2, ctypes.byref(pen)) == 0:
+                    try:
+                        self.gdip.GdipSetPenLineJoin(pen, 2)  # Round
+                        self.gdip.GdipDrawPath(graphics, pen, path)
+                    finally:
+                        self.gdip.GdipDeletePen(pen)
+            brush = ctypes.c_void_p()
+            if self.gdip.GdipCreateSolidFill(0xFFFFFFFF, ctypes.byref(brush)) == 0:
+                try:
+                    self.gdip.GdipFillPath(graphics, brush, path)
+                finally:
+                    self.gdip.GdipDeleteBrush(brush)
+        finally:
+            self.gdip.GdipDeletePath(path)
+
+    def _advance(self, text, item):
+        """Pixel width a text run takes, spaces included (cached)."""
+        size = float(item['size'])
+        key = (text, item['font'], round(size, 1))
+        cached = self.advances.get(key)
+        if cached is not None:
+            return cached
+        core = text.strip()
+        spaces = (len(text) - len(text.lstrip())) + (len(text) - len(text.rstrip()))
+        width = spaces * size * 0.3
+        if core:
+            path = ctypes.c_void_p()
+            if self.gdip.GdipCreatePath(0, ctypes.byref(path)) == 0:
+                try:
+                    rect = _RectF(0.0, 0.0, 0.0, 0.0)
+                    self.gdip.GdipAddPathString(path, core, len(core), self._font_family(item['font']),
+                                                1, size, ctypes.byref(rect), self.fmt)
+                    bounds = _RectF()
+                    if self.gdip.GdipGetPathWorldBounds(path, ctypes.byref(bounds), None, None) == 0:
+                        width += max(0.0, bounds.X) + max(0.0, bounds.Width) + size * 0.08
+                finally:
+                    self.gdip.GdipDeletePath(path)
+        if len(self.advances) > 2000:
+            self.advances.clear()
+        self.advances[key] = width
+        return width
+
+    def _image(self, emote_id, emotes):
+        """Loaded GDI+ stamp image, None while missing or unreadable."""
+        if emote_id in self.images:
+            return self.images[emote_id]
+        path = emotes.path(emote_id) if emotes else None
+        if not path:
+            return None
+        image = ctypes.c_void_p()
+        if self.gdip.GdipLoadImageFromFile(str(path), ctypes.byref(image)) != 0 or not image.value:
+            self.images[emote_id] = None  # e.g. WebP: GDI+ cannot read it
+            return None
+        w, h = W.UINT(), W.UINT()
+        self.gdip.GdipGetImageWidth(image, ctypes.byref(w))
+        self.gdip.GdipGetImageHeight(image, ctypes.byref(h))
+        if not w.value or not h.value:
+            self.gdip.GdipDisposeImage(image)
+            self.images[emote_id] = None
+            return None
+        if len(self.images) > 400:
+            self._dispose_images()
+        self.images[emote_id] = (image, w.value, h.value)
+        return self.images[emote_id]
+
+    def _draw_parts(self, graphics, item, canvas_width, emotes):
+        """Text runs and stamp images side by side on one line."""
+        size = float(item['size'])
+        stamp_h = size * EMOTE_SCALE
+        runs = []
+        for part in item['parts']:
+            if part[0] == 'text':
+                runs.append(('text', part[1], self._advance(part[1], item)))
+                continue
+            image = self._image(part[1], emotes)
+            if image:
+                runs.append(('image', image, stamp_h * image[1] / image[2] + size * 0.1))
+            elif emotes and emotes.failed(part[1]):
+                label = f':{part[2]}:'
+                runs.append(('text', label, self._advance(label, item)))
+            else:
+                runs.append(('gap', None, stamp_h + size * 0.1))  # still downloading
+        total = sum(run[2] for run in runs)
+        x = max(18.0, (canvas_width - total) / 2.0) if item.get('center') else float(item['x'])
+        top = float(item['y']) + size * 0.08
+        for kind, value, advance in runs:
+            if kind == 'text':
+                self._draw_text(graphics, value, item, x)
+            elif kind == 'image':
+                image, w, h = value
+                self.gdip.GdipDrawImageRectI(graphics, image, int(x), int(top),
+                                             max(1, int(stamp_h * w / h)), max(1, int(stamp_h)))
+            x += advance
+
+    def _dispose_images(self):
+        for entry in self.images.values():
+            if entry:
+                self.gdip.GdipDisposeImage(entry[0])
+        self.images.clear()
+
+    def render(self, hwnd, x, y, width, height, items, opacity=100, emotes=None):
         self._ensure_size(width, height)
         if not self.bits.value or not self.gp_bitmap.value:
             return
@@ -573,44 +829,15 @@ class _GdipCanvas:
                     self.gdip.GdipSetPageUnit(graphics, 2)           # UnitPixel (DPI-independent)
                     self.gdip.GdipSetSmoothingMode(graphics, 4)      # AntiAlias
                     self.gdip.GdipSetTextRenderingHint(graphics, 4)  # AntiAlias
-                    # Draw at full 0xFF alpha onto the PARGB buffer so white fill
-                    # cleanly replaces the inner half of the black outline; overall
-                    # translucency is applied uniformly via SourceConstantAlpha below.
-                    fill_argb = 0xFFFFFFFF
-                    out_argb = 0xFF000000
+                    # Text is drawn at full alpha (see _draw_text); overall
+                    # translucency is applied via SourceConstantAlpha below.
+                    self.gdip.GdipSetInterpolationMode(graphics, 7)  # HighQualityBicubic
                     for item in items:
-                        fam = self._font_family(item['font'])
-                        path = ctypes.c_void_p()
-                        if self.gdip.GdipCreatePath(0, ctypes.byref(path)) != 0:
-                            continue
-                        try:
-                            if item.get('center') and self.center_fmt.value:
-                                rect = _RectF(0.0, float(item['y']), float(width), 0.0)
-                                fmt = self.center_fmt
-                            else:
-                                rect = _RectF(float(item['x']), float(item['y']), 0.0, 0.0)
-                                fmt = self.fmt
-                            text = item['text']
-                            self.gdip.GdipAddPathString(
-                                path, text, len(text), fam, 1,  # 1 = Bold
-                                float(item['size']), ctypes.byref(rect), fmt)
-                            outline_w = float(item['outline']) * 2.0
-                            if outline_w >= 0.5:
-                                pen = ctypes.c_void_p()
-                                if self.gdip.GdipCreatePen1(out_argb, outline_w, 2, ctypes.byref(pen)) == 0:
-                                    try:
-                                        self.gdip.GdipSetPenLineJoin(pen, 2)  # Round
-                                        self.gdip.GdipDrawPath(graphics, pen, path)
-                                    finally:
-                                        self.gdip.GdipDeletePen(pen)
-                            brush = ctypes.c_void_p()
-                            if self.gdip.GdipCreateSolidFill(fill_argb, ctypes.byref(brush)) == 0:
-                                try:
-                                    self.gdip.GdipFillPath(graphics, brush, path)
-                                finally:
-                                    self.gdip.GdipDeleteBrush(brush)
-                        finally:
-                            self.gdip.GdipDeletePath(path)
+                        if item.get('parts'):
+                            self._draw_parts(graphics, item, width, emotes)
+                        else:
+                            self._draw_text(graphics, item['text'], item, float(item['x']),
+                                            center_width=width if item.get('center') else 0)
                 finally:
                     self.gdip.GdipDeleteGraphics(graphics)
         sca = max(1, min(255, round(int(opacity) * 255 / 100)))
@@ -623,6 +850,7 @@ class _GdipCanvas:
             self.mem_dc, ctypes.byref(pt_src), 0, ctypes.byref(blend), _ULW_ALPHA)
 
     def close(self):
+        self._dispose_images()
         for fam in self.families.values():
             if fam.value:
                 self.gdip.GdipDeleteFontFamily(fam)
@@ -668,9 +896,10 @@ def _ensure_window_class():
 class Win32CommentOverlay:
     """Click-through transparent comment overlay window tracking one MPC-BE process."""
 
-    def __init__(self, pid, settings=None, is_alive=None):
+    def __init__(self, pid, settings=None, is_alive=None, emotes=None):
         self.pid = int(pid or 0)
         self.is_alive = is_alive
+        self.emotes = emotes
         self.engine = CommentOverlayEngine(**self._engine_kwargs(settings))
         self._stop = threading.Event()
         self._rect = (0, 0, 1920, 1080)
@@ -697,6 +926,9 @@ class Win32CommentOverlay:
 
     def add(self, text):
         _, _, w, h = self._rect
+        if self.emotes:
+            for match in EMOTE_TOKEN.finditer(text or ''):
+                self.emotes.request(match.group(1))  # fetch while it waits to appear
         self.engine.add(text, pixel_w=w, pixel_h=h)
 
     def clear(self):
@@ -800,7 +1032,8 @@ class Win32CommentOverlay:
 
                 items = self.engine.frame(w, h, now=now)
                 if items or drawn_nonempty:
-                    canvas.render(hwnd, x, y, w, h, items, opacity=self.engine.opacity)
+                    canvas.render(hwnd, x, y, w, h, items, opacity=self.engine.opacity,
+                                  emotes=self.emotes)
                     drawn_nonempty = bool(items)
                     interval = 1.0 / max(1, self.engine.fps)
                 else:
