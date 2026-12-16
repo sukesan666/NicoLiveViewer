@@ -1263,8 +1263,10 @@ class StudioApp:
         if not user:
             self.status.set(tr('ツイキャスの配信者名またはURLを確認してください。'));return
         self.twitcasting_running()
-        existing=self.twitcasting_players.get(user)
-        if user in self._twitcasting_connecting or (existing and existing.running):
+        user_key=user.casefold()
+        connecting=any(u.casefold()==user_key for u in self._twitcasting_connecting)
+        playing=any(u.casefold()==user_key and p.running for u,p in self.twitcasting_players.items())
+        if connecting or playing:
             self.status.set(tr('このツイキャス配信は再生中です。'));return
         player_path=self.settings.get('player_path','')
         if not player_path or not Path(player_path).is_file():
@@ -1453,8 +1455,14 @@ class StudioApp:
         if self.closed or self.closing:return
         if not self.settings.get('twitcasting_notify',True):return
         user=parse_twitcasting_user(row.get('user',''))
-        if not user:return
         row_uid=str(row.get('user_id') or '')
+        if not user and row_uid:
+            matched=next((e for e in self.twitcasting_supporting if e.get('user_id')==row_uid and e.get('user')),None)
+            if matched:
+                user=parse_twitcasting_user(matched.get('user',''))
+                if not row.get('author') and matched.get('author'):
+                    row=dict(row,author=matched['author'])
+        if not user:return
         user_key=user.casefold()
         changed=False
         for entry in self.twitcasting_supporting:
@@ -2250,6 +2258,7 @@ class StudioApp:
         kick_mpc_keys=('kick_mpc_be_path','kick_auto_reload_subtitles','kick_video_renderer',
                        'kick_svp_mode','kick_svp_filter','kick_svp_manager_path')
         kick_mpc_changed=any(values[k]!=self.settings[k] for k in kick_mpc_keys)
+        tc_notify_changed=bool(values.get('twitcasting_notify',True))!=bool(self.settings.get('twitcasting_notify',True))
         self.settings=self.store.save_settings(values);self.comments_enabled.set(values['enabled'])
         for job in self.jobs.values():
             old=job['settings'];new=dict(values);new['svp_enabled']=old['svp_enabled']
@@ -2260,13 +2269,18 @@ class StudioApp:
             player.apply_settings(self.settings)
         for player in list(self.twitcasting_players.values()):
             player.apply_settings(self.settings)
+        if self.twitcasting_players:
+            if self.twitcasting_panel:self.twitcasting_panel.refresh()
+            self.refresh_all_list()
         if self.kick_rewards_window and self.kick_rewards_window.alive:
             self.kick_rewards_window.auto_claim_var.set(bool(self.settings.get('kick_auto_claim_rewards',True)))
         for host in list(self.game_windows.values()):
             if not getattr(host,'overlay',False):host.set_topmost(self.settings.get('game_topmost',True))
         if kick_mpc_changed and not is_mpc_be_running():
             configure_mpc_be(self.settings,self.kick_mpc_path(),is_first_stream=True)
-        self.apply_theme();self.update_sleep();self.kick_restart_watcher();self.twitcasting_refresh_notifications()
+        self.apply_theme();self.update_sleep();self.kick_restart_watcher()
+        if tc_notify_changed:
+            self.twitcasting_refresh_notifications()
         restart=values['language']!=get_language() or values['ui_scale']!=round(zoom_factor(self.root)*100)
         self.status.set(tr('設定を保存しました。言語と画面の拡大率はソフトの再起動後に適用されます。') if restart else tr('設定を保存しました。画質と再生ソフトの変更は次の再生から適用されます。'))
     def apply_theme(self):

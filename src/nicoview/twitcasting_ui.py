@@ -341,11 +341,12 @@ class TwitCastingPanel(ttk.Frame):
         destination = stream.get('author') or user
         title = stream.get('title') or ''
         # Always confirm destination and text before writing as the user.
+        dialog_parent = window.window if window is not None and window.alive else self
         confirmed = messagebox.askyesno(
             tr('ツイキャスへコメント投稿'),
             tr('次の内容で投稿しますか？\n\n送り先: {0}（{1}）\n'
                '番組: {2}\n\n{3}').format(destination, user, title, comment),
-            parent=self)
+            parent=dialog_parent)
         if not confirmed:
             return
         self._post_busy = True
@@ -1038,42 +1039,51 @@ class TwitCastingDiscoveryWindow(ttk.Frame):
             return
 
         def work():
-            missing = []
-            for iid, url in wanted:
-                if cancel.is_set():
-                    return
-                try:
-                    raw = thumbnail_bytes(url, cache_only=True)
-                except Exception:
-                    raw = None
-                if raw:
-                    png = thumbnail_png(raw, ffmpeg)
-                    if png:
-                        self._thumb_queue.put((iid, url, png))
-                        continue
-                missing.append((iid, url))
-            for iid, url in missing:
-                if cancel.is_set():
-                    return
-                try:
-                    raw = thumbnail_bytes(url, cancel=cancel)
-                except Exception:
-                    raw = None
-                if raw:
-                    png = thumbnail_png(raw, ffmpeg)
-                    if png and not cancel.is_set():
-                        self._thumb_queue.put((iid, url, png))
+            try:
+                missing = []
+                for iid, url in wanted:
+                    if cancel.is_set():
+                        return
+                    try:
+                        raw = thumbnail_bytes(url, cache_only=True)
+                    except Exception:
+                        raw = None
+                    if raw:
+                        png = thumbnail_png(raw, ffmpeg)
+                        if png:
+                            self._thumb_queue.put((cancel, iid, url, png))
+                            continue
+                    missing.append((iid, url))
+                for iid, url in missing:
+                    if cancel.is_set():
+                        return
+                    try:
+                        raw = thumbnail_bytes(url, cancel=cancel)
+                    except Exception:
+                        raw = None
+                    if raw:
+                        png = thumbnail_png(raw, ffmpeg)
+                        if png and not cancel.is_set():
+                            self._thumb_queue.put((cancel, iid, url, png))
+            finally:
+                self._thumb_queue.put((cancel, None, '', b''))
 
         threading.Thread(target=work, daemon=True,
                          name='twitcasting-thumbnails').start()
-        self.after(100, self._poll_thumbnails)
+        self.after(100, lambda c=cancel: self._poll_thumbnails(c))
 
-    def _poll_thumbnails(self):
-        if self._closed:
+    def _poll_thumbnails(self, cancel=None):
+        if self._closed or (cancel is not None and cancel.is_set()):
             return
+        done = False
         try:
             while True:
-                iid, url, png = self._thumb_queue.get_nowait()
+                item_cancel, iid, url, png = self._thumb_queue.get_nowait()
+                if cancel is not None and item_cancel is not cancel:
+                    continue
+                if iid is None:
+                    done = True
+                    continue
                 try:
                     image = tk.PhotoImage(data=png, master=self)
                 except tk.TclError:
@@ -1088,8 +1098,8 @@ class TwitCastingDiscoveryWindow(ttk.Frame):
                     self.discovery_tree.item(iid, image=image)
         except queue.Empty:
             pass
-        if not self._thumb_cancel.is_set():
-            self.after(200, self._poll_thumbnails)
+        if not done and not self._thumb_cancel.is_set():
+            self.after(200, lambda c=cancel: self._poll_thumbnails(c))
 
     def _discovery_context(self, event):
         row = self.discovery_tree.identify_row(event.y)

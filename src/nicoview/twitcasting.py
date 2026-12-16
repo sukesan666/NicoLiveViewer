@@ -335,7 +335,8 @@ class GiftImageCache:
             if url in self._memory:
                 return self._memory[url]
             result = self._load(url)
-            self._memory[url] = result
+            if result is not None:
+                self._memory[url] = result
             return result
 
     def _load(self, url):
@@ -651,6 +652,7 @@ class TwitCastingPlayer:
         self._lock = threading.Lock()
         self._seen_comment_ids = []
         self._comment_generation = 0
+        self._comment_socket = None
         self._pipe_path = None
         self._threads = []
 
@@ -675,9 +677,15 @@ class TwitCastingPlayer:
         self._close_player()
 
     def apply_settings(self, settings):
+        old_allowed = bool(self.settings.get('twitcasting_comments_enabled', True)
+                           and self.settings.get('enabled', True))
         self.settings = dict(settings)
-        if not settings.get('twitcasting_comments_enabled', True) or not settings.get('enabled', True):
+        new_allowed = bool(settings.get('twitcasting_comments_enabled', True)
+                           and settings.get('enabled', True))
+        if not new_allowed:
             self.set_comments_visible(False)
+        elif not old_allowed and new_allowed:
+            self.set_comments_visible(True)
         self.items_visible = bool(settings.get('twitcasting_items_enabled', True))
         self.stream['items_visible'] = self.items_visible
         if not self.items_visible:
@@ -769,6 +777,12 @@ class TwitCastingPlayer:
 
     def _close_player(self):
         self._gift_overlay.clear()
+        sock, self._comment_socket = self._comment_socket, None
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
         ipc, self.ipc = self.ipc, None
         if ipc:
             ipc.close()
@@ -795,6 +809,7 @@ class TwitCastingPlayer:
                         self.stream['user'],
                         preferred_quality=self.settings.get('twitcasting_quality', 'high'))
                     fresh['comments_visible'] = self.comments_visible
+                    fresh['items_visible'] = self.items_visible
                     self.stream = fresh
                 self._launch_mpv()
             except TwitCastingError as exc:
@@ -823,6 +838,7 @@ class TwitCastingPlayer:
                 target=self._comment_loop, args=(self._comment_generation,),
                 daemon=True, name='twitcasting-comments')
             comment_thread.start()
+            session_started = time.monotonic()
             result = self._wait_player()
             self._close_player()
             if self._stop.is_set():
@@ -835,6 +851,8 @@ class TwitCastingPlayer:
                 # not reopen the player.
                 self._finish('closed')
                 return
+            if time.monotonic() - session_started >= 30.0:
+                backoff = 2.0
             # mpv exited on its own: relaunch only while still live.
             self.state = 'reconnecting'
             self.stream['state'] = 'reconnecting'
@@ -906,6 +924,7 @@ class TwitCastingPlayer:
     def _receive_comments(self, url, generation):
         import websocket
         socket = websocket.create_connection(url, timeout=15)
+        self._comment_socket = socket
         try:
             socket.settimeout(5)
             while not self._stop.is_set() and generation == self._comment_generation:
@@ -920,6 +939,8 @@ class TwitCastingPlayer:
                 for gift in parse_gift_payload(payload):
                     self._deliver_gift(gift)
         finally:
+            if self._comment_socket is socket:
+                self._comment_socket = None
             try:
                 socket.close()
             except Exception:

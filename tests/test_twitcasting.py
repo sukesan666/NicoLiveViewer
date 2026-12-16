@@ -1346,6 +1346,76 @@ class QualityAndSettingsTests(unittest.TestCase):
                 self.assertIn('未登録', dlg.tc_api_status.get())
                 self.assertIn('未ログイン', dlg.tc_login_status.get())
                 dlg.destroy()
+
+                # Bare Realtime row without screen_id resolves via user_id in supporting list.
+                app.twitcasting_supporting = [
+                    {'user_id': 'g:777', 'user': 'bare_user', 'author': '配信者B'},
+                ]
+                app.twitcasting_handle_live_started({
+                    'user_id': 'g:777', 'user': '', 'author': '',
+                    'title': 'IDのみ通知', 'movie_id': '8888'})
+                self.assertIn('twitcasting-live:bare_user', app.all_tree.get_children())
+                self.assertEqual(app.all_tree.item('twitcasting-live:bare_user', 'values')[2], 'IDのみ通知')
+            finally:
+                app.closed = True
+                root.destroy()
+
+    def test_player_apply_settings_restores_comments_when_reenabled(self):
+        from nicoview.twitcasting import TwitCastingPlayer
+        player = TwitCastingPlayer(
+            {'user': 'some_user', 'movie_id': '1', 'hls_url': 'https://x.twitcasting.tv/a.m3u8'},
+            'mpv.exe', clean_settings({'twitcasting_comments_enabled': True}))
+        self.assertTrue(player.comments_visible)
+        player.apply_settings(clean_settings({'twitcasting_comments_enabled': False}))
+        self.assertFalse(player.comments_visible)
+        player.apply_settings(clean_settings({'twitcasting_comments_enabled': True}))
+        self.assertTrue(player.comments_visible)
+
+    def test_gift_image_cache_does_not_permanently_cache_failures(self):
+        from nicoview.twitcasting import GiftImageCache
+        calls = [0]
+
+        class FlakySession:
+            def get(self, url, timeout=10):
+                calls[0] += 1
+                class Resp:
+                    status_code = 500 if calls[0] == 1 else 200
+                    content = b'\x89PNG\r\n\x1a\n' + b'\x00\x00\x00\x0dIHDR' + struct.pack('>II', 2, 2) + b'\x00' * 16
+                return Resp()
+
+        def fake_runner(cmd, **kwargs):
+            Path(cmd[-1]).write_bytes(b'\x00' * (2 * 2 * 4))
+            class Completed:
+                returncode = 0
+            return Completed()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = GiftImageCache(session=FlakySession(), cache_dir=tmp,
+                                   ffmpeg_path='ffmpeg', runner=fake_runner)
+            url = 'https://twitcasting.tv/img/gift_retry.png'
+            self.assertIsNone(cache.get(url))
+            res = cache.get(url)
+            self.assertIsNotNone(res)
+            self.assertEqual(calls[0], 2)
+
+    def test_apply_settings_skips_twitcasting_refresh_when_notify_unchanged(self):
+        import tkinter as tk
+        from nicoview.preferences import PreferenceStore
+        from nicoview.studio_ui import StudioApp
+        with tempfile.TemporaryDirectory() as tmp:
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                app = StudioApp(root, store=PreferenceStore(Path(tmp)), background=False)
+                refreshes = []
+                app.twitcasting_refresh_notifications = lambda manual=False: refreshes.append(manual)
+                v = dict(app.settings)
+                v['volume'] = 50
+                app.apply_settings(v)
+                self.assertEqual(refreshes, [])
+                v['twitcasting_notify'] = False
+                app.apply_settings(v)
+                self.assertEqual(len(refreshes), 1)
             finally:
                 app.closed = True
                 root.destroy()
