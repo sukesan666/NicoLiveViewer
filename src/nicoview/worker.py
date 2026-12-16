@@ -578,7 +578,29 @@ class Worker:
         self.auth.close()
 
 
+def hide_child_consoles():
+    """Start every child process of this worker without a console window.
+
+    The worker itself runs without a console, so on Windows a console
+    program it starts (the ffmpeg that streamlink uses to record, and its
+    -version check) would open a window of its own.  streamlink does not
+    pass creationflags, so make CREATE_NO_WINDOW the default here; calls
+    that pass their own creationflags keep them.  Only this worker process
+    is affected.
+    """
+    flag=getattr(subprocess,'CREATE_NO_WINDOW',0)
+    if not flag or getattr(subprocess.Popen,'_nicoview_no_window',False):return
+    base=subprocess.Popen
+    class NoWindowPopen(base):
+        _nicoview_no_window=True
+        def __init__(self,*args,**kwargs):
+            if not kwargs.get('creationflags'):kwargs['creationflags']=flag
+            super().__init__(*args,**kwargs)
+    subprocess.Popen=NoWindowPopen
+
+
 def main():
+    hide_child_consoles()
     lock=threading.Lock()
     def emit(event):
         with lock:
