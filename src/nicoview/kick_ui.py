@@ -601,8 +601,6 @@ class KickPanel(ttk.Frame):
                    command=app.open_kick_discovery).pack(side='left', padx=(0, 8))
         ttk.Button(nav, text=tr('スタンプ報酬・レベル'),
                    command=getattr(app, 'open_kick_rewards', lambda: None)).pack(side='left', padx=(0, 8))
-        ttk.Button(nav, text=tr('Kick専用設定'),
-                   command=getattr(app, 'open_kick_settings', lambda: None)).pack(side='left', padx=(0, 8))
         ttk.Button(nav, text=tr('Kickにログイン'), command=app.kick_login).pack(side='right')
         self.gamification_var = tk.StringVar(self, value='')
         ttk.Label(self, textvariable=self.gamification_var, style='Muted.TLabel',
