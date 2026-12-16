@@ -849,6 +849,14 @@ class TwitCastingPlayer:
         if process and process.poll() is None:
             try:
                 process.terminate()
+                try:
+                    process.wait(timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    try:
+                        process.wait(timeout=1.0)
+                    except subprocess.TimeoutExpired:
+                        pass
             except OSError:
                 pass
         if self._pipe_path:
@@ -949,6 +957,10 @@ class TwitCastingPlayer:
                 # anything else is a crash worth a relaunch.
                 return 'closed' if code == 0 else 'stalled'
             snapshot = self.ipc.snapshot() if self.ipc else {}
+            if self._win_overlay is not None and isinstance(snapshot, dict):
+                self._win_overlay.set_playback_state(
+                    paused=snapshot.get('pause') is True,
+                    speed=snapshot.get('speed') or 1.0)
             # With --idle=yes mpv stays open at EOF or after a failed open
             # (for example an expired playlist cookie) instead of exiting.
             if snapshot.get('eof-reached'):

@@ -19,7 +19,7 @@ import webbrowser
 from .catalog import thumbnail_bytes
 from .discovery_ui import thumbnail_png
 from .i18n import tr
-from .layout import ScrollableTree, enable_tree_sorting, zoom_factor
+from .layout import ScrollableTree, enable_tree_sorting, reapply_tree_sort, zoom_factor
 from .twitcasting import (COMMENT_POST_MAX_CHARS, OAUTH_CALLBACK_URL,
                           OAuthCallbackReceiver, TwitCastingApiClient,
                           TwitCastingCredentialStore, TwitCastingError,
@@ -939,7 +939,7 @@ class TwitCastingDiscoveryWindow(ttk.Frame):
                             continue
                         u = entry['user']
                         author = entry.get('author') or u
-                        title = known_titles.get(u.casefold(), '') or author
+                        title = known_titles.get(u.casefold(), '') or ('@' + u)
                         icon = entry.get('icon', '')
                         rows.append({
                             'movie_id': '',
@@ -1042,6 +1042,7 @@ class TwitCastingDiscoveryWindow(ttk.Frame):
             image = self._discovery_images.get(row.get('thumbnail', ''))
             if image is not None:
                 self.discovery_tree.item(str(index), image=image)
+        reapply_tree_sort(self.discovery_tree)
         self._load_discovery_thumbnails(shown, cancel)
         remaining = getattr(self, '_discovery_remaining', None)
         if not self._discovery_rows:

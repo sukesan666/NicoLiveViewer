@@ -139,13 +139,7 @@ def enable_tree_sorting(tree, numeric_cols=()):
     state = {'col': None, 'rev': False}
     tree._sort_state = state
 
-    def sort_by(col):
-        if state['col'] == col:
-            rev = not state['rev']
-        else:
-            rev = col in numeric_set
-        state['col'] = col
-        state['rev'] = rev
+    def _apply(col, rev):
         is_num = col in numeric_set
         children = list(tree.get_children(''))
         children.sort(
@@ -163,9 +157,30 @@ def enable_tree_sorting(tree, numeric_cols=()):
                 label += ' ▼' if rev else ' ▲'
             tree.heading(c, text=label)
 
+    def sort_by(col):
+        if state['col'] == col:
+            rev = not state['rev']
+        else:
+            rev = col in numeric_set
+        state['col'] = col
+        state['rev'] = rev
+        _apply(col, rev)
+
+    def reapply():
+        if state['col'] is not None:
+            _apply(state['col'], state['rev'])
+
+    tree._reapply_sort = reapply
     for col in cols:
         tree.heading(col, command=lambda c=col: sort_by(c))
     return sort_by
+
+
+def reapply_tree_sort(tree):
+    """Re-apply the active header click sort after rows are refreshed."""
+    fn = getattr(tree, '_reapply_sort', None)
+    if callable(fn):
+        fn()
 
 
 class ScrollPage(ttk.Frame):

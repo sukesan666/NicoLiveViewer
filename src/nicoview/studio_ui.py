@@ -26,7 +26,7 @@ from .settings_ui import SettingsDialog, KickSettingsDialog, TwitCastingSettings
 from .ui import App as LoginApp, app_dir, find_player
 from .url import normalize_url, web_url_for_item
 from . import svp
-from .layout import enable_tree_sorting, fit_window, initialize_zoom, zoom_container, zoom_factor, WindowMemory, AutoScrollbar, ScrollableTree
+from .layout import enable_tree_sorting, fit_window, initialize_zoom, reapply_tree_sort, zoom_container, zoom_factor, WindowMemory, AutoScrollbar, ScrollableTree
 from .theme_ui import MenuBar, theme_widgets
 
 from .webpush import WebPushClient
@@ -1203,6 +1203,7 @@ class StudioApp:
                     tree.insert('','end',iid='twitcasting-live:'+tc_user,values=(
                         tr('ツイキャス'),entry.get('author') or tc_user,
                         entry.get('title',''),tr('配信中')))
+            reapply_tree_sort(tree)
         except tk.TclError:
             pass
 

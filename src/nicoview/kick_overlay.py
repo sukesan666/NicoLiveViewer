@@ -269,9 +269,9 @@ class CommentOverlayEngine:
                                  maxlen=self.pending.maxlen)
 
     def has_active(self, now=None):
-        now = time.monotonic() if now is None else now
         with self._lock:
-            return bool(self.pending) or any(now - c['at'] < c['duration'] for c in self.comments)
+            t = self._virtual_now_locked() if now is None else now
+            return bool(self.pending) or any(t - c['at'] < c['duration'] for c in self.comments)
 
     @staticmethod
     def _logical_canvas(pixel_w, pixel_h):

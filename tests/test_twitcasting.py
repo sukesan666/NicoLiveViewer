@@ -1485,6 +1485,12 @@ class QualityAndSettingsTests(unittest.TestCase):
             self.assertEqual(tree.get_children(''), ('b', 'a', 'c'))
             self.assertEqual(tree.heading('elapsed', 'text'), '経過')
             self.assertTrue(tree.heading('#0', 'text').endswith('▲'))
+
+            # Re-applying sort after inserting a new row keeps the active order
+            from nicoview.layout import reapply_tree_sort
+            tree.insert('', 'end', iid='d', text='000_top', values=('1', '1分'))
+            reapply_tree_sort(tree)
+            self.assertEqual(tree.get_children(''), ('d', 'b', 'a', 'c'))
         finally:
             root.destroy()
 

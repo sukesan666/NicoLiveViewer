@@ -555,11 +555,11 @@ class Worker:
                     except subprocess.TimeoutExpired:self.player.kill()
                 try:self.player.stdin.close()
                 except (OSError,ValueError):pass
-            if self.win_overlay:self.win_overlay.stop();self.win_overlay=None
             if self.ipc:self.ipc.close();self.ipc=None
             if getattr(self,'pipe_path',None):
                 self.pipe_path.unlink(missing_ok=True);self.pipe_path=None
             if self.overlay_thread:self.overlay_thread.join(timeout=1)
+            if self.win_overlay:self.win_overlay.stop();self.win_overlay=None
             if self.source:
                 try:self.source.close()
                 except Exception:pass
