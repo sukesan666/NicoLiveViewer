@@ -12,7 +12,7 @@ from tkinter import ttk, messagebox
 from datetime import datetime
 from .catalog import Catalog, CatalogError, thumbnail_bytes
 from .thumbnail_cache import THUMBNAIL_LIMIT
-from .layout import fit_window, zoom_container, zoom_factor, ScrollableTree
+from .layout import enable_tree_sorting, fit_window, zoom_container, zoom_factor, ScrollableTree
 import webbrowser
 from .url import web_url_for_item
 
@@ -73,6 +73,7 @@ class _Selector:
         self.tree.heading('#0',text=tr('番組 / ユーザー'),anchor='w');self.tree.column('#0',width=490,minwidth=250,anchor='w')
         for name,label,width in [('author',tr('放送者'),130),('start',tr('開始予定'),130),('status',tr('状態'),90)]:
             self.tree.heading(name,text=label,anchor='w');self.tree.column(name,width=width,minwidth=70,anchor='w')
+        enable_tree_sorting(self.tree)
         def scrolled(first,last):
             body.scrollbar.set(first,last)
             children=self.tree.get_children()

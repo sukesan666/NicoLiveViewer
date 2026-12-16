@@ -26,7 +26,7 @@ from .settings_ui import SettingsDialog, KickSettingsDialog, TwitCastingSettings
 from .ui import App as LoginApp, app_dir, find_player
 from .url import normalize_url, web_url_for_item
 from . import svp
-from .layout import fit_window, initialize_zoom, zoom_container, zoom_factor, WindowMemory, AutoScrollbar, ScrollableTree
+from .layout import enable_tree_sorting, fit_window, initialize_zoom, zoom_container, zoom_factor, WindowMemory, AutoScrollbar, ScrollableTree
 from .theme_ui import MenuBar, theme_widgets
 
 from .webpush import WebPushClient
@@ -236,6 +236,7 @@ class StudioApp:
                                 ('title',tr('番組'),470),('state',tr('状態'),180)]:
             self.all_tree.heading(key,text=label,anchor='w')
             self.all_tree.column(key,width=width,minwidth=60,stretch=key=='title',anchor='w')
+        enable_tree_sorting(self.all_tree)
         self.all_tree.bind('<Double-1>',self._all_double_click)
         self.all_tree.bind('<Button-3>',self._all_context)
         body=ttk.Frame(self.platform_book,padding=24)
@@ -256,6 +257,7 @@ class StudioApp:
         self.tree=frame.tree
         for key,label,width in [('badge',tr('種別'),80),('mode',tr('操作'),110),('title',tr('番組'),470),('state',tr('状態'),245)]:
             self.tree.heading(key,text=label,anchor='w');self.tree.column(key,width=width,minwidth=70,stretch=key!='mode',anchor='w')
+        enable_tree_sorting(self.tree)
         self.tree.bind('<<TreeviewSelect>>',lambda e:self.refresh_selection())
         def job_context(event):
             row=self.tree.identify_row(event.y)
@@ -1278,7 +1280,9 @@ class StudioApp:
         if connecting or playing:
             self.status.set(tr('このツイキャス配信は再生中です。'));return
         player_path=self.settings.get('player_path','')
-        if not player_path or not Path(player_path).is_file():
+        svp_want=bool(self.settings.get('twitcasting_svp_enabled',False))
+        svp_path=self.settings.get('svp_player_path','') or svp.find_player()
+        if not (player_path and Path(player_path).is_file()) and not (svp_want and svp_path and Path(svp_path).is_file()):
             self.status.set(tr('設定から mpv の場所を指定してください。'));return
         self._twitcasting_connecting.add(user)
         self.status.set(tr('ツイキャスの配信に接続しています…'))
@@ -1302,8 +1306,14 @@ class StudioApp:
         holder=[]
         def on_event(kind,data=None):
             if holder:self.events.put(('twitcasting_player',(user,holder[0],kind,data)))
+        svp_in_use=(any(j['controller'].busy and j['settings'].get('svp_enabled') for j in self.jobs.values())
+                    or any(p.running and getattr(p,'use_svp',False) for p in self.twitcasting_players.values()))
+        use_svp=bool(self.settings.get('twitcasting_svp_enabled',False) and not svp_in_use)
+        if use_svp and os.name=='nt':
+            try:start_svp_manager(self.settings.get('kick_svp_manager_path',''))
+            except KickError:pass
         player=TwitCastingPlayer(stream,self.settings.get('player_path',''),
-                                 self.settings,on_event=on_event)
+                                 self.settings,on_event=on_event,use_svp=use_svp)
         holder.append(player)
         self.twitcasting_players[user]=player
         player.start()
@@ -2220,6 +2230,7 @@ class StudioApp:
         listing=ScrollableTree(content,columns=('title','position','date'),show='headings',selectmode='browse')
         tree=listing.tree
         for key,label,width,align in [('title',tr('番組'),500,'w'),('position',tr('再開位置'),100,'e'),('date',tr('最終視聴'),160,'w')]:tree.heading(key,text=label,anchor=align);tree.column(key,width=width,anchor=align)
+        enable_tree_sorting(tree,numeric_cols=('position',))
         listing.pack(fill='both',expand=True,padx=16,pady=16)
         rows=copy.deepcopy(self.history)
         for i,h in enumerate(rows):

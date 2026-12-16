@@ -29,6 +29,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import parse_qsl, quote, unquote, urlencode, urlparse, urlunparse
 
+from . import svp
 from .kick_overlay import Win32CommentOverlay, mpv_overlay_settings, use_win32_overlay
 from .playback import asset_path, build_player_args
 from .player_ipc import PlayerIPC
@@ -613,9 +614,10 @@ class TwitCastingClient:
         return url
 
 
-def mpv_args(player_path, pipe, stream):
+def mpv_args(player_path, pipe, stream, svp_enabled=False):
     """mpv arguments for one TwitCasting stream (cookie value not logged)."""
-    args = build_player_args(player_path, pipe, asset_path('comments.lua'))
+    args = build_player_args(player_path, pipe, asset_path('comments.lua'),
+                             svp_enabled=svp_enabled)
     # build_player_args ends with '-' (stdin); the HLS URL replaces it below.
     args = [arg for arg in args if arg != '-' and not arg.startswith('--title=')]
     title = stream.get('title') or stream.get('author') or stream.get('user', '')
@@ -637,12 +639,13 @@ class TwitCastingPlayer:
     'recovered', 'ended' and 'failed'.
     """
 
-    def __init__(self, stream, player_path, settings, on_event=None, client=None):
+    def __init__(self, stream, player_path, settings, on_event=None, client=None, use_svp=False):
         self.stream = dict(stream)
         self.player_path = player_path
         self.settings = dict(settings)
         self.on_event = on_event or (lambda kind, data=None: None)
         self.client = client or TwitCastingClient()
+        self.use_svp = bool(use_svp)
         self.state = 'playing'
         self.comments_visible = bool(settings.get('twitcasting_comments_enabled', True)
                                      and settings.get('enabled', True))
@@ -773,19 +776,37 @@ class TwitCastingPlayer:
         self._send_ipc(['set_property', 'mute', self.muted])
 
     def _launch_mpv(self):
-        if os.name == 'nt':
-            pipe = r'\\.\pipe\nicoview-twitcasting-' + uuid.uuid4().hex
+        use_svp = self.use_svp
+        if use_svp:
+            try:
+                path = svp.player_path(self.settings.get('svp_player_path', ''))
+                svp.check_pipe_available()
+            except ValueError as exc:
+                raise TwitCastingError(str(exc)) from exc
+            pipe = svp.PIPE
             self._pipe_path = None
+            env = svp.player_environment()
         else:
-            pipe = str(Path(tempfile.gettempdir()) / f'nicoview-twitcasting-{uuid.uuid4().hex}.sock')
-            self._pipe_path = Path(pipe)
-        args = mpv_args(self.player_path, pipe, self.stream)
+            path = self.player_path
+            if os.name == 'nt':
+                pipe = r'\\.\pipe\nicoview-twitcasting-' + uuid.uuid4().hex
+                self._pipe_path = None
+            else:
+                pipe = str(Path(tempfile.gettempdir()) / f'nicoview-twitcasting-{uuid.uuid4().hex}.sock')
+                self._pipe_path = Path(pipe)
+            env = None
+        args = mpv_args(path, pipe, self.stream, svp_enabled=use_svp)
         self.process = subprocess.Popen(
             args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, env=env,
             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         self.ipc = PlayerIPC(pipe)
         self.ipc.connect(self._stop)
+        if use_svp:
+            try:
+                svp.verify_server(self.ipc, self.process.pid)
+            except ValueError as exc:
+                raise TwitCastingError(str(exc)) from exc
         self.ipc.observe()
         self._send_ipc(['observe_property', 101, 'osd-width'])
         self._send_ipc(['observe_property', 102, 'osd-height'])

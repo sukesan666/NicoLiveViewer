@@ -394,6 +394,7 @@ class TwitCastingSettingsDialog(_SettingsBase):
         self._check(page,'twitcasting_comments_enabled',tr('ツイキャスのコメントを表示'))
         self._check(page,'twitcasting_items_enabled',tr('ツイキャスのアイテムを表示'))
         self._check(page,'twitcasting_notify',tr('サポート中のツイキャス配信開始を通知（クリックで再生）'))
+        self._check(page,'twitcasting_svp_enabled',tr('最初の再生だけ SVP を利用'))
         self._mapped_choice(page,'twitcasting_quality',tr('優先画質'),{
             'high':tr('高画質（high・既定）'),
             'medium':tr('標準画質（medium）'),

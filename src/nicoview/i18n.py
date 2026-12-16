@@ -953,6 +953,10 @@ ENGLISH = {
     'ツイキャスはライブ配信の再生・コメント・アイテム表示・通知に対応しています（録画・アーカイブ・合言葉・メンバー限定は対象外）。\nコメントのフォント・文字サイズ・NG設定は一般設定と共通です。': 'TwitCasting supports live playback, comments, item display, and notifications (recording, archives, password-protected, and members-only streams are excluded).\nComment font, size, and NG lists are shared with general settings.',
     'NicoJK方式 オーバーレイ描画（共通・推奨）': 'NicoJK-style overlay rendering (unified, recommended)',
     'mpv 内蔵 OSD（従来方式）': 'mpv built-in OSD (legacy)',
+    'フォロー中の番組': 'Followed streams',
+    'フォロー中の番組を見るには、ツイキャスタブからログインしてください。': 'Log in from the TwitCasting tab to see followed streams.',
+    '現在配信中のフォロー中ユーザーはいません。': 'No followed users are currently live.',
+    'Enterで投稿 / 1〜140文字 / 送る前に送り先と中身の確認が出ます\n公式API仕様のためログイン中のアカウント名義で投稿されます（匿名非対応）': 'Press Enter to post / 1–140 chars / destination and text are confirmed before sending\nPosts under your signed-in account per official API limits (anonymous posting unsupported)',
 }
 
 # Only application messages use tr(); titles and user content are shown directly.

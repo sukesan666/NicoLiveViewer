@@ -107,6 +107,67 @@ class ScrollableTree(ttk.Frame):
         self.scrollbar.grid_remove()
 
 
+def _tree_sort_key(text, numeric=False):
+    import re
+    s = str(text or '').strip()
+    if numeric:
+        if not s:
+            return (1, 0.0, '')
+        if re.fullmatch(r'[\d,]+(?:\.\d+)?', s):
+            return (0, float(s.replace(',', '')), '')
+        m = re.fullmatch(r'(\d+)\s*(?:分|m)', s)
+        if m:
+            return (0, float(m.group(1)) * 60.0, '')
+        m = re.fullmatch(r'(\d+):(\d{2})(?::(\d{2}))?', s)
+        if m:
+            a, b, c = int(m.group(1)), int(m.group(2)), m.group(3)
+            secs = a * 3600 + b * 60 + int(c) if c is not None else a * 3600 + b * 60
+            return (0, float(secs), '')
+        return (1, 0.0, s.casefold())
+    return (0, s.casefold()) if s else (1, '')
+
+
+def enable_tree_sorting(tree, numeric_cols=()):
+    """Enable click-to-sort on every visible column header of a ttk.Treeview."""
+    numeric_set = set(numeric_cols or ())
+    show = str(tree.cget('show'))
+    cols = (['#0'] if 'tree' in show else []) + list(tree['columns'])
+    base_labels = {
+        col: str(tree.heading(col, 'text') or '').rstrip(' ▲▼')
+        for col in cols
+    }
+    state = {'col': None, 'rev': False}
+    tree._sort_state = state
+
+    def sort_by(col):
+        if state['col'] == col:
+            rev = not state['rev']
+        else:
+            rev = col in numeric_set
+        state['col'] = col
+        state['rev'] = rev
+        is_num = col in numeric_set
+        children = list(tree.get_children(''))
+        children.sort(
+            key=lambda iid: _tree_sort_key(
+                tree.item(iid, 'text') if col == '#0' else tree.set(iid, col),
+                numeric=is_num,
+            ),
+            reverse=rev,
+        )
+        for idx, iid in enumerate(children):
+            tree.move(iid, '', idx)
+        for c in cols:
+            label = base_labels[c]
+            if c == col:
+                label += ' ▼' if rev else ' ▲'
+            tree.heading(c, text=label)
+
+    for col in cols:
+        tree.heading(col, command=lambda c=col: sort_by(c))
+    return sort_by
+
+
 class ScrollPage(ttk.Frame):
     def __init__(self,master):
         super().__init__(master)

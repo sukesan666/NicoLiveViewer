@@ -19,7 +19,7 @@ import webbrowser
 from .catalog import thumbnail_bytes
 from .discovery_ui import thumbnail_png
 from .i18n import tr
-from .layout import ScrollableTree, zoom_factor
+from .layout import ScrollableTree, enable_tree_sorting, zoom_factor
 from .twitcasting import (COMMENT_POST_MAX_CHARS, OAUTH_CALLBACK_URL,
                           OAuthCallbackReceiver, TwitCastingApiClient,
                           TwitCastingCredentialStore, TwitCastingError,
@@ -89,9 +89,7 @@ class TwitCastingPanel(ttk.Frame):
                    command=self.play_url).pack(side='left')
         nav = ttk.Frame(self)
         nav.pack(fill='x', pady=(12, 20))
-        for label, command in [(tr('番組を探す'), self.open_discovery),
-                               (tr('サポート中を更新'), self.refresh_supporting)]:
-            ttk.Button(nav, text=label, command=command).pack(side='left', padx=(0, 8))
+        ttk.Button(nav, text=tr('番組を探す'), command=self.open_discovery).pack(side='left', padx=(0, 8))
         ttk.Button(nav, text=tr('ログイン'), command=self.open_login).pack(side='right')
         ttk.Label(self, text=tr('再生中'), font=(family, 13, 'bold')).pack(anchor='w', pady=(0, 8))
         footer = ttk.Frame(self)
@@ -106,6 +104,7 @@ class TwitCastingPanel(ttk.Frame):
                                   ('state', '状態', 160)]:
             self.tree.heading(key, text=tr(label), anchor='w')
             self.tree.column(key, width=width, minwidth=50, stretch=key == 'title', anchor='w')
+        enable_tree_sorting(self.tree)
         self.tree.bind('<<TreeviewSelect>>', lambda e: self.refresh_selection())
         self.tree.bind('<Button-3>', self._context)
         ttk.Label(footer, textvariable=self.detail, style='Muted.TLabel',
@@ -597,8 +596,8 @@ class TwitCastingPostWindow:
         self.panel = panel
         self.window = tk.Toplevel(root)
         self.window.title(tr('コメント投稿'))
-        self.window.geometry('460x170')
-        self.window.minsize(360, 160)
+        self.window.geometry('460x195')
+        self.window.minsize(360, 185)
         self.top = tk.BooleanVar(self.window, value=True)
         self.window.attributes('-topmost', True)
         frame = ttk.Frame(self.window, padding=10)
@@ -618,7 +617,8 @@ class TwitCastingPostWindow:
                                        command=panel.post_comment)
         panel.post_button.pack(side='right')
         ttk.Label(frame, style='Muted.TLabel', wraplength=430, text=tr(
-            'Enterで投稿 / 1〜140文字 / 送る前に送り先と中身の確認が出ます')).pack(anchor='w', pady=(6, 0))
+            'Enterで投稿 / 1〜140文字 / 送る前に送り先と中身の確認が出ます\n'
+            '公式API仕様のためログイン中のアカウント名義で投稿されます（匿名非対応）')).pack(anchor='w', pady=(6, 0))
         self.window.protocol('WM_DELETE_WINDOW', self.close)
         self.retarget(user, stream)
         panel.comment_entry.focus_set()
@@ -724,12 +724,13 @@ class TwitCastingDiscoveryWindow(ttk.Frame):
         ttk.Label(self, text=tr('番組を探す'), font=(family, 13, 'bold')).pack(anchor='w', pady=(0, 8))
         self.discovery_book = ttk.Notebook(self)
         self.discovery_book.pack(fill='x')
-        self._discovery_tabs = [('recommend', 'おすすめ'), ('new', '新着'),
+        self._discovery_tabs = [('supporting', 'フォロー中の番組'),
+                                ('recommend', 'おすすめ'), ('new', '新着'),
                                 ('word', '検索')]
         for _value, label in self._discovery_tabs:
             self.discovery_book.add(ttk.Frame(self.discovery_book),
                                     text=tr(label))
-        self.discovery_type = tk.StringVar(self, value='recommend')
+        self.discovery_type = tk.StringVar(self, value='supporting')
         self._discovery_tab_guard = False
         self.discovery_book.bind('<<NotebookTabChanged>>',
                                  self._on_discovery_tab)
@@ -742,38 +743,19 @@ class TwitCastingDiscoveryWindow(ttk.Frame):
         self._search_button = ttk.Button(self._controls, text=tr('検索'),
                                          command=self.search_discovery)
         self._search_button.pack(side='left', padx=(8, 0))
-        self._filters = ttk.Frame(self)
-        self._filters.pack(fill='x', pady=(8, 4))
-        self._sync_search_bar()
-        self.window.bind('<F5>', lambda e: self.refresh_discovery())
-        filters = self._filters
-        ttk.Label(filters, text=tr('絞り込み')).pack(side='left')
         self.discovery_filter = tk.StringVar(self)
-        filter_entry = ttk.Entry(filters, textvariable=self.discovery_filter,
-                                 width=20)
-        filter_entry.pack(side='left', padx=4)
-        filter_entry.bind('<Return>', lambda e: self._render_discovery())
-        _attach_entry_menu(filter_entry)
-        ttk.Button(filters, text=tr('絞り込み'),
-                   command=self._render_discovery).pack(side='left')
-        ttk.Label(filters, text=tr('並び替え')).pack(side='left', padx=(12, 0))
         self._discovery_sorts = [('recommend', 'おすすめ順'),
                                  ('viewers', '視聴者数順'),
                                  ('comments', 'コメント数順'),
                                  ('newest', '新着順')]
         self.discovery_sort_label = tk.StringVar(
             self, value=tr(self._discovery_sorts[0][1]))
-        sort_box = ttk.Combobox(
-            filters, textvariable=self.discovery_sort_label, width=14,
-            values=[tr(label) for _value, label in self._discovery_sorts],
-            state='readonly')
-        sort_box.pack(side='left', padx=4)
-        sort_box.bind('<<ComboboxSelected>>',
-                      lambda e: self._render_discovery())
         self.discovery_status = tk.StringVar(self)
-        ttk.Label(self, textvariable=self.discovery_status,
-                  style='Muted.TLabel', wraplength=920).pack(
-                      anchor='w', pady=(2, 0))
+        self._status_label = ttk.Label(self, textvariable=self.discovery_status,
+                                       style='Muted.TLabel', wraplength=920)
+        self._status_label.pack(anchor='w', pady=(6, 0))
+        self._sync_search_bar()
+        self.window.bind('<F5>', lambda e: self.refresh_discovery())
         ttk.Label(self, text=tr('おすすめ・新着・検索結果（ダブルクリックで再生）')).pack(anchor='w', pady=(4, 4))
         style = ttk.Style(self)
         style.configure('TwitCastingDiscovery.Treeview',
@@ -798,6 +780,7 @@ class TwitCastingDiscoveryWindow(ttk.Frame):
             self.discovery_tree.heading(key, text=tr(label), anchor=align)
             self.discovery_tree.column(key, width=width, minwidth=50,
                                        stretch=key == 'category', anchor=align)
+        enable_tree_sorting(self.discovery_tree, numeric_cols=('viewers', 'comments', 'elapsed'))
         self.discovery_tree.bind('<Double-1>',
                                  lambda e: self.play_discovery_selected())
         self.discovery_tree.bind('<Return>',
@@ -820,7 +803,7 @@ class TwitCastingDiscoveryWindow(ttk.Frame):
     def _sync_search_bar(self):
         if self.discovery_type.get() == 'word':
             if not self._controls.winfo_manager():
-                self._controls.pack(fill='x', pady=(8, 0), before=self._filters)
+                self._controls.pack(fill='x', pady=(8, 0), before=self._status_label)
         else:
             if self._controls.winfo_manager():
                 self._controls.pack_forget()
@@ -904,7 +887,7 @@ class TwitCastingDiscoveryWindow(ttk.Frame):
         self.discovery_type.set('word')
         self._discovery_tab_guard = True
         try:
-            self.discovery_book.select(2)
+            self.discovery_book.select(3)
         finally:
             self._discovery_tab_guard = False
         self._sync_search_bar()
@@ -922,16 +905,65 @@ class TwitCastingDiscoveryWindow(ttk.Frame):
                 'ツイキャスの番組探しには、開発者ページでアプリを登録して'
                 'ClientIDとClientSecretを設定する必要があります。'))
             return
+        if search_type == 'supporting' and not login:
+            self._discovery_rows = []
+            self._discovery_shown = []
+            self._discovery_remaining = None
+            self.discovery_tree.delete(*self.discovery_tree.get_children())
+            msg = tr('フォロー中の番組を見るには、ツイキャスタブからログインしてください。')
+            self.discovery_status.set(msg)
+            self.app.status.set(msg)
+            return
         self._discovery_busy = True
         self.discovery_status.set(tr('ツイキャスの番組一覧を取得しています…'))
+        known_titles = {
+            str(e.get('user', '')).casefold(): e.get('title', '')
+            for e in (getattr(self.app, 'twitcasting_supporting', None) or [])
+            if e.get('user') and e.get('title')
+        }
 
         def work():
             try:
                 client = TwitCastingApiClient(
                     client_id=client_id, client_secret=client_secret,
                     access_token=login.get('access_token', ''))
-                rows, remaining = client.search_lives(search_type, context)
-                self._discovery_queue.put((rows, remaining, ''))
+                if search_type == 'supporting':
+                    uid = login.get('user_id', '')
+                    if not uid:
+                        verified, _ = client.verify_credentials()
+                        uid = verified.get('user_id', '')
+                    users, remaining = client.supporting(uid)
+                    rows = []
+                    for entry in users:
+                        if not entry.get('is_live') or not entry.get('user'):
+                            continue
+                        u = entry['user']
+                        author = entry.get('author') or u
+                        title = known_titles.get(u.casefold(), '') or author
+                        icon = entry.get('icon', '')
+                        rows.append({
+                            'movie_id': '',
+                            'user_id': entry.get('user_id', ''),
+                            'user': u,
+                            'author': author,
+                            'title': title,
+                            'subtitle': '',
+                            'viewers': 0,
+                            'comments': 0,
+                            'category': '',
+                            'tags': [],
+                            'duration': 0,
+                            'created': 0,
+                            'thumbnail': icon,
+                            'icon': icon,
+                            'protected': False,
+                            'membership': False,
+                            'collabo': False,
+                        })
+                    self._discovery_queue.put((rows, remaining, ''))
+                else:
+                    rows, remaining = client.search_lives(search_type, context)
+                    self._discovery_queue.put((rows, remaining, ''))
             except TwitCastingError as exc:
                 self._discovery_queue.put((None, None, str(exc)))
             except Exception:
@@ -1013,7 +1045,9 @@ class TwitCastingDiscoveryWindow(ttk.Frame):
         self._load_discovery_thumbnails(shown, cancel)
         remaining = getattr(self, '_discovery_remaining', None)
         if not self._discovery_rows:
-            message = tr('該当するライブ配信が見つかりませんでした。')
+            message = (tr('現在配信中のフォロー中ユーザーはいません。')
+                       if self.discovery_type.get() == 'supporting'
+                       else tr('該当するライブ配信が見つかりませんでした。'))
         elif len(shown) != len(self._discovery_rows):
             message = tr('ツイキャスの番組一覧 {0}件中 {1}件を表示しています。').format(
                 len(self._discovery_rows), len(shown))

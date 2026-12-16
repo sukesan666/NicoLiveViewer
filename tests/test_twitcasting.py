@@ -591,7 +591,7 @@ class TwitCastingPanelTests(unittest.TestCase):
         self.assertEqual(
             [window.discovery_book.tab(i, 'text')
              for i in range(len(window._discovery_tabs))],
-            ['おすすめ', '新着', '検索'])
+            ['フォロー中の番組', 'おすすめ', '新着', '検索'])
         # Pressing again reuses the same window.
         self.assertIs(self.panel.open_discovery(), window)
 
@@ -1448,3 +1448,51 @@ class QualityAndSettingsTests(unittest.TestCase):
                 desktop.WindowsNotification._deliver(
                     'T', 'B', ('https://thumb.invalid/1.jpg', 'https://icon.invalid/u.jpg'))
                 self.assertEqual(shown[-1], (Path('C:/fake/studio.ico'), False))
+
+    def test_enable_tree_sorting_numeric_elapsed_and_text(self):
+        import tkinter as tk
+        from tkinter import ttk
+        from nicoview.layout import enable_tree_sorting
+
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            tree = ttk.Treeview(root, columns=('viewers', 'elapsed'), show='tree headings')
+            tree.heading('#0', text='番組')
+            tree.heading('viewers', text='視聴者')
+            tree.heading('elapsed', text='経過')
+            tree.insert('', 'end', iid='a', text='beta', values=('90', '18分'))
+            tree.insert('', 'end', iid='b', text='Alpha', values=('1200', '1:37'))
+            tree.insert('', 'end', iid='c', text='gamma', values=('5', '3分'))
+            sort_by = enable_tree_sorting(tree, numeric_cols=('viewers', 'elapsed'))
+
+            # Numeric column defaults to descending
+            sort_by('viewers')
+            self.assertEqual(tree.get_children(''), ('b', 'a', 'c'))
+            self.assertTrue(tree.heading('viewers', 'text').endswith('▼'))
+
+            # Second click toggles ascending
+            sort_by('viewers')
+            self.assertEqual(tree.get_children(''), ('c', 'a', 'b'))
+            self.assertTrue(tree.heading('viewers', 'text').endswith('▲'))
+
+            # Elapsed sorts 1:37 (97m) > 18分 > 3分
+            sort_by('elapsed')
+            self.assertEqual(tree.get_children(''), ('b', 'a', 'c'))
+
+            # Text column defaults to ascending (case-insensitive)
+            sort_by('#0')
+            self.assertEqual(tree.get_children(''), ('b', 'a', 'c'))
+            self.assertEqual(tree.heading('elapsed', 'text'), '経過')
+            self.assertTrue(tree.heading('#0', 'text').endswith('▲'))
+        finally:
+            root.destroy()
+
+    def test_twitcasting_svp_setting_and_mpv_args(self):
+        self.assertFalse(clean_settings({})['twitcasting_svp_enabled'])
+        self.assertTrue(clean_settings({'twitcasting_svp_enabled': True})['twitcasting_svp_enabled'])
+        self.assertFalse(clean_settings({'twitcasting_svp_enabled': 'yes'})['twitcasting_svp_enabled'])
+        stream = parse_stream_payload('some_user', live_payload())
+        args_svp = mpv_args('mpv.exe', r'\\.\pipe\mpvpipe', stream, svp_enabled=True)
+        self.assertIn('--input-ipc-server=\\\\.\\pipe\\mpvpipe', args_svp)
+        self.assertIn('--hr-seek-framedrop=no', args_svp)
