@@ -286,7 +286,8 @@ class Scheduler:
                         else:
                             added+=1
                             added_programs.append({'title':str(program.get('title') or url)[:300],
-                                                   'mode':mode,'thumbnail':_thumbnail_url(program.get('thumbnail'))})
+                                                   'mode':mode,'thumbnail':_thumbnail_url(program.get('thumbnail')),
+                                                   'icon':_thumbnail_url(program.get('icon'))})
                     rule['seen']=(rule['seen']+[url])[-2000:]
                 rule['search_next_at']=next_official_search(now)
                 rule['message']='予約が上限です。不要な予約を削除してください。' if full else f'定期検索完了・今回{added}件を追加'

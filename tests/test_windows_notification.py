@@ -247,3 +247,11 @@ class NotificationBugfixTests(StudioNotificationEventTests):
                                           image_url='https://cdn.nimg.jp/b.jpg'))
             self.assertFalse(notice.notify('録画を開始しました', '番組', settings,
                                            image_url='https://cdn.nimg.jp/b.jpg'))
+
+
+class ToastAppIconTests(unittest.TestCase):
+    def test_toast_app_icon_is_the_png(self):
+        from nicoview import desktop
+        icon = desktop._toast_icon_path()
+        self.assertEqual(icon.name, 'studio-toast.png')
+        self.assertTrue(icon.read_bytes().startswith(b'\x89PNG'))

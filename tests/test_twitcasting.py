@@ -1535,7 +1535,7 @@ class QualityAndSettingsTests(unittest.TestCase):
 
         with mock.patch.object(desktop, '_thumbnail_file', side_effect=fake_thumb), \
              mock.patch.object(desktop, '_show_winrt_toast', side_effect=fake_toast), \
-             mock.patch.object(desktop, '_app_icon_path', return_value=Path('C:/fake/studio.ico')):
+             mock.patch.object(desktop, '_toast_icon_path', return_value=Path('C:/fake/studio-toast.png')):
             desktop.WindowsNotification._deliver(
                 'T', 'B', ('https://thumb.invalid/1.jpg', 'https://icon.valid/u.jpg'))
             self.assertEqual(shown[-1], (Path('C:/fake/broadcaster.jpg'), True))
@@ -1544,7 +1544,7 @@ class QualityAndSettingsTests(unittest.TestCase):
             with mock.patch.object(desktop, '_thumbnail_file', return_value=(None, None)):
                 desktop.WindowsNotification._deliver(
                     'T', 'B', ('https://thumb.invalid/1.jpg', 'https://icon.invalid/u.jpg'))
-                self.assertEqual(shown[-1], (Path('C:/fake/studio.ico'), False))
+                self.assertEqual(shown[-1], (Path('C:/fake/studio-toast.png'), False))
 
     def test_enable_tree_sorting_numeric_elapsed_and_text(self):
         import tkinter as tk

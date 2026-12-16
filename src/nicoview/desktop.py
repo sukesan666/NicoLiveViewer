@@ -142,6 +142,15 @@ def _app_icon_path():
     except Exception:
         return None
 
+def _toast_icon_path():
+    """App icon for toasts: a PNG (toast images must be PNG/JPEG/GIF)."""
+    try:
+        from .playback import asset_path
+        icon=asset_path('studio-toast.png')
+        return icon if icon.is_file() else _app_icon_path()
+    except Exception:
+        return _app_icon_path()
+
 def _webp_to_png(raw,ffmpeg_path):
     """PNG bytes for a WebP image (toasts cannot show WebP), or None."""
     if not ffmpeg_path or not Path(ffmpeg_path).is_file():return None
@@ -423,7 +432,7 @@ class WindowsNotification:
                 break
         if image_path is not None:
             if _show_winrt_toast(title,body,image_path,hero=True,launch=launch):return True
-        elif _show_winrt_toast(title,body,_app_icon_path(),launch=launch):
+        elif _show_winrt_toast(title,body,_toast_icon_path(),launch=launch):
             return True
         return WindowsNotification._show(title,body,image_bytes)
     @staticmethod

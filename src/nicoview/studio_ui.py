@@ -632,10 +632,15 @@ class StudioApp:
         picked=tuple(dict.fromkeys(u for u in urls if isinstance(u,str) and u.strip()))
         return picked if len(picked)>1 else (picked[0] if picked else None)
 
+    def _job_images(self,job):
+        prog=job.get('program') or {}
+        return self._notify_images(prog.get('thumbnail'),prog.get('icon'))
+
     def notify_windows(self,title,body='',image_url=None,launch=None):
-        # Playback/recording toasts pass the program thumbnail; every other
-        # toast passes None and shows the app icon instead. Kick live-start
-        # toasts carry a protocol launch so a click starts playback.
+        # Image order for every toast: program thumbnail -> broadcaster icon
+        # -> app icon (the last is added by WindowsNotification when the
+        # others are missing or fail). Live-start toasts carry a protocol
+        # launch so a click starts playback.
         try:
             if launch:
                 self.windows_notification.notify(title,body,self.settings,image_url=image_url,launch=launch)
@@ -654,7 +659,8 @@ class StudioApp:
                 # reconnected toasts; notifying here too would triple-toast.
                 if not job['preview'] and not job.get('error_notified') and '再接続を確認しています' not in str(event.get('text','')):
                     job['error_notified']=True
-                    self.notify_windows(tr('エラーが発生しました'),f"{job['title']}\n{text}" if text else job['title'])
+                    self.notify_windows(tr('エラーが発生しました'),f"{job['title']}\n{text}" if text else job['title'],
+                                        image_url=self._job_images(job))
         elif kind=='game_state':
             self.game_state_changed(ident,job,event.get('state'))
         elif kind=='metadata':
@@ -731,12 +737,14 @@ class StudioApp:
                 job['restart_pending']=True;job['state']=tr('再接続待ち');self.root.after(3000*(job['retries']+1),lambda:self.restart(ident))
                 if not job.get('disconnect_notified'):
                     job['disconnect_notified']=True
-                    self.notify_windows(tr('切断しました'),f"{job['title']}\n{tr('再接続を待っています。')}")
+                    self.notify_windows(tr('切断しました'),f"{job['title']}\n{tr('再接続を待っています。')}",
+                                        image_url=self._job_images(job))
             elif job['error'] and not job.get('error_notified') and not job['manual_stop'] and not job['completed'] and not job['preview']:
                 # Reconnects exhausted (or not attempted) after only transient
                 # errors: surface the final failure once.
                 job['error_notified']=True
-                self.notify_windows(tr('エラーが発生しました'),f"{job['title']}\n{job['state']}" if job.get('state') else job['title'])
+                self.notify_windows(tr('エラーが発生しました'),f"{job['title']}\n{job['state']}" if job.get('state') else job['title'],
+                                    image_url=self._job_images(job))
             self.remember(job);self.save_state();self.update_sleep()
             job['controller'].close()
             job['auth_snapshot']=None
@@ -811,7 +819,9 @@ class StudioApp:
             elif kind=='reservations_added':
                 lines=[f"{tr(MODE.get(item.get('mode'),'play'))}: {item.get('title','')}" for item in data[:3]]
                 if len(data)>3:lines.append(tr('ほか{0}件').format(len(data)-3))
-                self.notify_windows(tr('予約を登録しました'),f"{tr('{0}件の予約を自動登録しました。').format(len(data))}\n"+'\n'.join(lines))
+                first=data[0] if data else {}
+                self.notify_windows(tr('予約を登録しました'),f"{tr('{0}件の予約を自動登録しました。').format(len(data))}\n"+'\n'.join(lines),
+                                    image_url=self._notify_images(first.get('thumbnail'),first.get('icon')))
                 self.save_state();self.refresh_reservations()
             elif kind=='push_live_toast':
                 generation,program=data
@@ -844,7 +854,7 @@ class StudioApp:
                         and self.settings.get('kick_notify',True)):
                     self.notify_windows(
                         tr('Kickで配信が始まりました'),
-                        f"{data.get('author','')}\n{data.get('title','')}",
+                        f"{data.get('title','')}\n{data.get('author','')}",
                         image_url=self._notify_images(data.get('thumbnail'),data.get('icon')),
                         launch='nicoview://kick/'+data['slug'])
                 # Only this streamer changed: update its row instead of
@@ -1018,11 +1028,12 @@ class StudioApp:
     def toast_live_started(self,program):
         titles={'official':tr('公式番組が始まりました'),
                 'channels':tr('チャンネルの配信が始まりました'),
-                'users':tr('フォロー中のユーザーが配信を始めました')}
+                'users':tr('ユーザーが配信を始めました')}
         category=category_for_program(program)
         title=str(program.get('title') or program.get('id') or '')
         author=str(program.get('author') or '').strip()
-        body=f'{author}\n{title}' if author and author not in title else title
+        # Live-start toasts (all services): line 1 title, line 2 broadcaster.
+        body=f'{title}\n{author}' if author and author not in title else title
         lv=nico_program_id(program.get('id')) or nico_program_id(program.get('url'))
         self.notify_windows(titles.get(category,tr('配信が始まりました')),body,
                             image_url=self._notify_images(program.get('thumbnail'),program.get('icon')),
@@ -1557,7 +1568,7 @@ class StudioApp:
         if not notify or not self.settings.get('windows_notifications',True):return
         self.notify_windows(
             tr('ツイキャスで配信が始まりました'),
-            f"{row.get('author','') or user}\n{row.get('title','')}",
+            f"{row.get('title','')}\n{row.get('author','') or user}",
             image_url=self._notify_images(row.get('thumbnail'),row.get('icon'),matched_icon),
             launch='nicoview://twitcasting/'+user)
 
