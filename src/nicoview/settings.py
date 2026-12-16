@@ -3,7 +3,7 @@ import json
 import math
 from pathlib import Path
 
-DEFAULTS = {'font':'Meiryo','size':28,'delay':0.0,'enabled':True,'player_path':'','ffmpeg_path':'',
+DEFAULTS = {'font':'Meiryo','size':28,'delay':0.0,'enabled':True,'comment_renderer':'overlay','player_path':'','ffmpeg_path':'',
  'svp_enabled':False,'svp_player_path':'','fps':120,'theme':'dark','ui_scale':100,'volume':100,'muted':False,
  'quality':'best','language':'ja','ng_words':[],'ng_users':[],'comment_offset':0.0,'recording_dir':'',
  'max_jobs':16,'reconnect':True,'inhibit_sleep':False,'startup':False,'tray':False,
@@ -20,7 +20,7 @@ DEFAULTS = {'font':'Meiryo','size':28,'delay':0.0,'enabled':True,'player_path':'
  'kick_comment_fps':120,'kick_comment_show_author':False,'kick_comment_show_emotes':True,
  'kick_ng_words':[],'kick_ng_users':[],'kick_use_shared_ng_words':True,
  'kick_default_language':'',
- 'kick_watch_tracking':True,'kick_auto_claim_rewards':True,
+ 'kick_watch_tracking':True,'kick_auto_claim_rewards':True,'twitcasting_comments_enabled':True,'twitcasting_items_enabled':True,'twitcasting_notify':True,'twitcasting_svp_enabled':False,'twitcasting_quality':'high',
  'first_run_complete':False,'hide_anytime':False}
 
 LOGIN_BROWSERS=('auto','edge','chrome','chromium','brave')
@@ -28,7 +28,9 @@ KICK_VIDEO_RENDERERS=('keep','madvr','mpcvr')
 KICK_SVP_MODES=('keep','first','all','off')
 KICK_SVP_FILTERS=('avisynth','vapoursynth')
 KICK_COMMENT_RENDERERS=('overlay','ass')
+COMMENT_RENDERERS=('overlay','osd')
 KICK_COMMENT_MODES=('flow','bottom')
+TWITCASTING_QUALITIES=('high','medium','low')
 
 def clean_settings(values, fonts=None):
     result=copy.deepcopy(DEFAULTS)
@@ -59,14 +61,16 @@ def clean_settings(values, fonts=None):
                         'live_notify_official','live_notify_channels','live_notify_users','kick_notify',
                         'kick_auto_reload_subtitles','kick_svp_auto_start','kick_fullscreen','kick_auto_recover','kick_close_on_end','game_topmost','game_auto_open','game_overlay',
                         'kick_comments_enabled','kick_show_special','kick_comment_show_author','kick_comment_show_emotes',
-                        'kick_use_shared_ng_words','kick_watch_tracking','kick_auto_claim_rewards'):
+                        'kick_use_shared_ng_words','kick_watch_tracking','kick_auto_claim_rewards','twitcasting_comments_enabled','twitcasting_items_enabled','twitcasting_notify','twitcasting_svp_enabled'):
         if isinstance(values.get(key),bool): result[key]=values[key]
     if values.get('login_browser') in LOGIN_BROWSERS: result['login_browser']=values['login_browser']
     if values.get('kick_video_renderer') in KICK_VIDEO_RENDERERS: result['kick_video_renderer']=values['kick_video_renderer']
     if values.get('kick_svp_mode') in KICK_SVP_MODES: result['kick_svp_mode']=values['kick_svp_mode']
     if values.get('kick_svp_filter') in KICK_SVP_FILTERS: result['kick_svp_filter']=values['kick_svp_filter']
     if values.get('kick_comment_renderer') in KICK_COMMENT_RENDERERS: result['kick_comment_renderer']=values['kick_comment_renderer']
+    if values.get('comment_renderer') in COMMENT_RENDERERS: result['comment_renderer']=values['comment_renderer']
     if values.get('kick_comment_mode') in KICK_COMMENT_MODES: result['kick_comment_mode']=values['kick_comment_mode']
+    if values.get('twitcasting_quality') in TWITCASTING_QUALITIES: result['twitcasting_quality']=values['twitcasting_quality']
     lang=values.get('kick_default_language')
     if isinstance(lang,str) and (lang=='' or (lang.isascii() and lang.isalpha() and len(lang)<=8)):
         result['kick_default_language']=lang.lower()

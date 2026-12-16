@@ -558,3 +558,34 @@ class KickLiveStartTests(unittest.TestCase):
         self.app._kick_last_catchup_at = 1000.0
         self.app.kick_catch_up()
         self.assertEqual(self.app._kick_catchup_due, 1000.0 + self.app.KICK_CATCHUP_SECONDS)
+
+
+class TwitCastingCatchUpTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = tk.Tk()
+        self.root.withdraw()
+        self.app = StudioApp(self.root, PreferenceStore(self.temp.name), FakeController, background=False)
+
+    def tearDown(self):
+        self.app.shutdown()
+        self.temp.cleanup()
+
+    def test_a_reconnect_inside_the_spacing_is_read_later_not_dropped(self):
+        scheduled = []
+        self.app.root.after = lambda ms, fn: scheduled.append((ms, fn)) or 'job'
+        self.app._twitcasting_last_catchup_at = 1000.0
+        reads = []
+        import nicoview.studio_ui as studio
+        original = studio.time.time
+        studio.time.time = lambda: 1100.0
+        try:
+            self.app.twitcasting_catch_up(1090.0)
+            self.app.twitcasting_catch_up(1095.0)  # a second one only widens nothing
+        finally:
+            studio.time.time = original
+        self.assertEqual(len(scheduled), 1)
+        self.assertEqual(scheduled[0][0], 200000)
+        self.app.twitcasting_catch_up = lambda since: reads.append(since)
+        scheduled[0][1]()
+        self.assertEqual(reads, [1090.0])

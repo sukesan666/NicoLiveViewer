@@ -81,7 +81,7 @@ class TranslationTests(unittest.TestCase):
 
     def test_gui_catalog_covers_literals_and_preserves_placeholders(self):
         package = Path(__file__).resolve().parents[1] / 'src/nicoview'
-        for name in ('studio_ui', 'settings_ui', 'ui', 'discovery_ui', 'library_ui', 'post_window', 'web_sync', 'kick_ui'):
+        for name in ('studio_ui', 'settings_ui', 'ui', 'discovery_ui', 'library_ui', 'post_window', 'web_sync', 'kick_ui', 'twitcasting_ui'):
             tree = ast.parse((package / (name + '.py')).read_text(encoding='utf-8'))
             for node in ast.walk(tree):
                 if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)

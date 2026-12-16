@@ -5,7 +5,7 @@ import threading
 import tkinter as tk
 from tkinter import ttk,messagebox
 from .library import scan_library,make_thumbnail
-from .layout import fit_window, zoom_container, ScrollableTree
+from .layout import enable_tree_sorting, fit_window, zoom_container, ScrollableTree
 
 class LibraryWindow(tk.Toplevel):
     def __init__(self,root,recording_dir,history,on_play,on_watched=None,ffmpeg_path=''):
@@ -19,8 +19,9 @@ class LibraryWindow(tk.Toplevel):
         self.query.trace_add('write',lambda *_:self.render())
         listing=ScrollableTree(content,columns=('author','state','resume'),show='tree headings')
         self.tree=listing.tree
-        self.tree.heading('#0',text=tr('番組')); self.tree.heading('author',text=tr('配信者')); self.tree.heading('state',text=tr('状態')); self.tree.heading('resume',text=tr('再開位置'))
-        self.tree.column('#0',width=390); self.tree.column('author',width=150); self.tree.column('state',width=90); self.tree.column('resume',width=90)
+        self.tree.heading('#0',text=tr('番組'),anchor='w'); self.tree.heading('author',text=tr('配信者'),anchor='w'); self.tree.heading('state',text=tr('状態'),anchor='w'); self.tree.heading('resume',text=tr('再開位置'),anchor='e')
+        self.tree.column('#0',width=390,anchor='w'); self.tree.column('author',width=150,anchor='w'); self.tree.column('state',width=90,anchor='w'); self.tree.column('resume',width=90,anchor='e')
+        enable_tree_sorting(self.tree,numeric_cols=('resume',))
         listing.pack(fill='both',expand=True,padx=12); self.tree.bind('<<TreeviewSelect>>',self.preview)
         preview_row=ttk.Frame(content,padding=12); preview_row.pack(fill='x',before=bar)
         self.thumbnail=ttk.Label(preview_row,text=tr('録画を選択するとプレビューを表示')); self.thumbnail.pack(side='left')

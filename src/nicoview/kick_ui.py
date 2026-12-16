@@ -18,7 +18,7 @@ from .catalog import thumbnail_bytes
 from .i18n import tr
 from .kick import (LANGUAGES, KickClient, KickError, KickLoginRequired, expand_emote_names,
                    filter_streams, parse_slug)
-from .layout import ScrollPage, ScrollableTree, fit_window, zoom_factor
+from .layout import ScrollPage, ScrollableTree, enable_tree_sorting, fit_window, zoom_factor
 
 # The streamer column is the tree column (#0) so it can carry the user icon.
 POPULAR_COLUMNS = (('badge', '種別', 70), ('title', 'タイトル', 420),
@@ -53,10 +53,12 @@ def _tree(parent, columns, height):
     frame = ScrollableTree(parent, columns=tuple(key for key, _, _ in columns),
                            show='tree headings', selectmode='browse', height=height)
     frame.tree.heading('#0', text=tr('配信者'), anchor='w')
-    frame.tree.column('#0', width=AUTHOR_WIDTH, minwidth=120, stretch=False)
+    frame.tree.column('#0', width=AUTHOR_WIDTH, minwidth=120, stretch=False, anchor='w')
     for key, label, width in columns:
-        frame.tree.heading(key, text=tr(label))
-        frame.tree.column(key, width=width, minwidth=50, stretch=key == 'title')
+        align = 'e' if key == 'viewers' else ('center' if key in ('notify', 'auto_start') else 'w')
+        frame.tree.heading(key, text=tr(label), anchor=align)
+        frame.tree.column(key, width=width, minwidth=50, stretch=key == 'title', anchor=align)
+    enable_tree_sorting(frame.tree, numeric_cols=('viewers',))
     return frame
 
 
@@ -600,8 +602,6 @@ class KickPanel(ttk.Frame):
                    command=app.open_kick_discovery).pack(side='left', padx=(0, 8))
         ttk.Button(nav, text=tr('スタンプ報酬・レベル'),
                    command=getattr(app, 'open_kick_rewards', lambda: None)).pack(side='left', padx=(0, 8))
-        ttk.Button(nav, text=tr('Kick専用設定'),
-                   command=getattr(app, 'open_kick_settings', lambda: None)).pack(side='left', padx=(0, 8))
         ttk.Button(nav, text=tr('Kickにログイン'), command=app.kick_login).pack(side='right')
         self.gamification_var = tk.StringVar(self, value='')
         ttk.Label(self, textvariable=self.gamification_var, style='Muted.TLabel',

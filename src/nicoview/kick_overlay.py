@@ -6,7 +6,7 @@ scaling under high chat volume, never cutting off active comments mid-scroll)
 rendered onto a click-through Win32 layered window (UpdateLayeredWindow +
 GDI+ stroked text) that tracks MPC-BE's video viewport.
 """
-from collections import deque
+from collections import OrderedDict, deque
 import ctypes
 from ctypes import wintypes as W
 import math
@@ -171,8 +171,36 @@ class CommentOverlayEngine:
         self.outline = 3
         self.fps = 120
         self.delay = 0.0
+        self._paused = False
+        self._speed = 1.0
+        self._clock_real = None
+        self._clock_virt = 0.0
         self.configure(flow=flow, duration=duration, lanes=lanes, font=font,
                        size=size, opacity=opacity, outline=outline, fps=fps, delay=delay)
+
+    def _virtual_now_locked(self, real_now=None):
+        real = time.monotonic() if real_now is None else float(real_now)
+        if self._clock_real is None:
+            self._clock_real = real
+            self._clock_virt = real
+            return self._clock_virt
+        dt = max(0.0, real - self._clock_real)
+        self._clock_real = real
+        if not self._paused:
+            self._clock_virt += dt * self._speed
+        return self._clock_virt
+
+    def set_playback_state(self, paused=False, speed=1.0, real_now=None):
+        """Sync pause and playback speed (for mpv timeshift/local playback)."""
+        with self._lock:
+            self._virtual_now_locked(real_now)
+            self._paused = bool(paused)
+            try:
+                sp = float(speed)
+                if math.isfinite(sp) and sp > 0:
+                    self._speed = max(0.1, min(10.0, sp))
+            except (TypeError, ValueError):
+                pass
 
     def configure(self, flow=None, duration=None, lanes=None, font=None,
                   size=None, opacity=None, outline=None, fps=None, delay=None):
@@ -241,9 +269,9 @@ class CommentOverlayEngine:
                                  maxlen=self.pending.maxlen)
 
     def has_active(self, now=None):
-        now = time.monotonic() if now is None else now
         with self._lock:
-            return bool(self.pending) or any(now - c['at'] < c['duration'] for c in self.comments)
+            t = self._virtual_now_locked() if now is None else now
+            return bool(self.pending) or any(t - c['at'] < c['duration'] for c in self.comments)
 
     @staticmethod
     def _logical_canvas(pixel_w, pixel_h):
@@ -278,14 +306,14 @@ class CommentOverlayEngine:
         text = str(text or '').replace('\r', ' ').replace('\n', ' ').strip()[:300]
         if not text:
             return False
-        now = time.monotonic() if now is None else now
         color = color if _rgb_hex(color) else ''
         comment_id = str(comment_id or '')
         with self._lock:
+            t = self._virtual_now_locked() if now is None else now
             if self.delay > 0.0:
-                self.pending.append((now + self.delay, text, color, comment_id))
+                self.pending.append((t + self.delay, text, color, comment_id))
                 return True
-            return self._insert_locked(text, pixel_w, pixel_h, now, color, comment_id)
+            return self._insert_locked(text, pixel_w, pixel_h, t, color, comment_id)
 
     def _insert_locked(self, text, pixel_w, pixel_h, now, color='', comment_id=''):
         w, h = self._logical_canvas(pixel_w, pixel_h)
@@ -378,27 +406,27 @@ class CommentOverlayEngine:
 
     def frame(self, pixel_w, pixel_h, now=None):
         """Return list of draw commands in pixel coordinates for the current frame."""
-        now = time.monotonic() if now is None else now
         if pixel_w <= 0 or pixel_h <= 0:
             return []
         w, h = self._logical_canvas(pixel_w, pixel_h)
         scale = float(pixel_h) / 1080.0
         result = []
         with self._lock:
+            t = self._virtual_now_locked() if now is None else now
             # Delay can change between arrivals, so pending is not
             # necessarily sorted by ready time; scan all of it.
             waiting = deque()
             while self.pending:
                 ready_at, text, color, comment_id = self.pending.popleft()
-                if ready_at <= now:
-                    if now - ready_at < 10.0:
-                        self._insert_locked(text, pixel_w, pixel_h, now, color, comment_id)
+                if ready_at <= t:
+                    if t - ready_at < 10.0:
+                        self._insert_locked(text, pixel_w, pixel_h, t, color, comment_id)
                 else:
                     waiting.append((ready_at, text, color, comment_id))
             self.pending = waiting
             keep = []
             for c in self.comments:
-                elapsed = now - c['at']
+                elapsed = t - c['at']
                 if elapsed < c['duration']:
                     keep.append(c)
                     if c['flow']:
@@ -569,7 +597,7 @@ def find_mpc_be_windows(pid):
         _user32.GetWindowRect(hwnd, ctypes.byref(r))
         area = max(0, r.right - r.left) * max(0, r.bottom - r.top)
         if area > 0:
-            found.append((cls.value == 'MPC-BE', area, hwnd))
+            found.append((cls.value in ('MPC-BE', 'mpv'), area, hwnd))
         return True
 
     _user32.EnumWindows(_WNDENUMPROC(enum_top), 0)
@@ -646,6 +674,8 @@ class _GdipCanvas:
         self.families = {}
         self.images = {}      # emote id -> (GpImage, width, height) or None
         self.advances = {}    # (text, font, size) -> pixel advance
+        self.sprites = OrderedDict()  # NicoJK-style per-comment bitmap cache -> (GpBitmap, w, h, pad_x, pad_y)
+        self._dirty_rows = None       # (top_row, bottom_row) touched in previous frame
         self.fmt = ctypes.c_void_p()
         self.center_fmt = ctypes.c_void_p()
         # 0x1000 = NoWrap, 0x0800 = MeasureTrailingSpaces
@@ -691,6 +721,7 @@ class _GdipCanvas:
         g.GdipGetImageHeight.argtypes = [vp, ctypes.POINTER(W.UINT)]
         g.GdipDrawImageRectI.argtypes = [vp, vp, ctypes.c_int, ctypes.c_int,
                                          ctypes.c_int, ctypes.c_int]
+        g.GdipDrawImageI.argtypes = [vp, vp, ctypes.c_int, ctypes.c_int]
         g.GdipSetInterpolationMode.argtypes = [vp, ctypes.c_int]
 
     def _ensure_size(self, width, height):
@@ -720,6 +751,7 @@ class _GdipCanvas:
                 self.bits, ctypes.byref(self.gp_bitmap))
         self.width = width
         self.height = height
+        self._dirty_rows = (0, height)
 
     def _font_family(self, name):
         fam = self.families.get(name)
@@ -849,33 +881,154 @@ class _GdipCanvas:
                 self.gdip.GdipDisposeImage(entry[0])
         self.images.clear()
 
+    def _dispose_sprites(self):
+        for entry in self.sprites.values():
+            if entry and entry[0].value:
+                self.gdip.GdipDisposeImage(entry[0])
+        self.sprites.clear()
+
+    def _sprite_key(self, item, emotes):
+        parts = item.get('parts')
+        emote_sig = None
+        if parts:
+            emote_sig = tuple(
+                (p[1], bool(self._image(p[1], emotes)), bool(emotes and emotes.failed(p[1])))
+                for p in parts if p[0] == 'emote'
+            )
+        return (
+            item['text'],
+            item['font'],
+            round(float(item['size']), 1),
+            round(float(item['outline']), 1),
+            item.get('color', ''),
+            emote_sig,
+        )
+
+    def _get_or_bake_sprite(self, item, emotes):
+        """NicoJK-style per-comment pre-rendered GDI+ bitmap (cached)."""
+        key = self._sprite_key(item, emotes)
+        cached = self.sprites.get(key)
+        if cached is not None:
+            self.sprites.move_to_end(key)
+            return cached
+
+        size = float(item['size'])
+        outline = float(item['outline'])
+        pad = max(4, int(math.ceil(outline * 2.0 + 4.0)))
+        parts = item.get('parts')
+        if parts:
+            stamp_h = size * EMOTE_SCALE
+            runs = []
+            for part in parts:
+                if part[0] == 'text':
+                    runs.append(('text', part[1], self._advance(part[1], item)))
+                    continue
+                image = self._image(part[1], emotes)
+                if image:
+                    runs.append(('image', image, stamp_h * image[1] / image[2] + size * 0.1))
+                elif emotes and emotes.failed(part[1]):
+                    label = f':{part[2]}:'
+                    runs.append(('text', label, self._advance(label, item)))
+                else:
+                    runs.append(('gap', None, stamp_h + size * 0.1))
+            content_w = sum(run[2] for run in runs)
+            content_h = max(size * 1.45, stamp_h + size * 0.2)
+        else:
+            runs = None
+            content_w = self._advance(item['text'], item)
+            content_h = size * 1.45
+
+        sw = max(2, min(4096, int(math.ceil(content_w)) + pad * 2))
+        sh = max(2, min(512, int(math.ceil(content_h)) + pad * 2))
+        bmp = ctypes.c_void_p()
+        if self.gdip.GdipCreateBitmapFromScan0(
+                sw, sh, 0, self._PIXEL_FORMAT_32BPP_PARGB, None, ctypes.byref(bmp)) != 0 or not bmp.value:
+            return None
+        g = ctypes.c_void_p()
+        if self.gdip.GdipGetImageGraphicsContext(bmp, ctypes.byref(g)) != 0:
+            self.gdip.GdipDisposeImage(bmp)
+            return None
+        try:
+            self.gdip.GdipSetPageUnit(g, 2)
+            self.gdip.GdipSetSmoothingMode(g, 4)
+            self.gdip.GdipSetTextRenderingHint(g, 4)
+            self.gdip.GdipSetInterpolationMode(g, 7)
+            local_item = dict(item, x=float(pad), y=float(pad), center=False)
+            if runs is not None:
+                cur_x = float(pad)
+                top = float(pad) + size * 0.08
+                stamp_h = size * EMOTE_SCALE
+                for kind, value, advance in runs:
+                    if kind == 'text':
+                        self._draw_text(g, value, local_item, cur_x)
+                    elif kind == 'image':
+                        image, iw, ih = value
+                        self.gdip.GdipDrawImageRectI(
+                            g, image, int(cur_x), int(top),
+                            max(1, int(stamp_h * iw / ih)), max(1, int(stamp_h)))
+                    cur_x += advance
+            else:
+                self._draw_text(g, item['text'], local_item, float(pad))
+        finally:
+            self.gdip.GdipDeleteGraphics(g)
+
+        entry = (bmp, sw, sh, pad, pad, content_w)
+        self.sprites[key] = entry
+        while len(self.sprites) > 256:
+            _, evicted = self.sprites.popitem(last=False)
+            if evicted and evicted[0].value:
+                self.gdip.GdipDisposeImage(evicted[0])
+        return entry
+
     def render(self, hwnd, x, y, width, height, items, opacity=100, emotes=None):
         self._ensure_size(width, height)
         if not self.bits.value or not self.gp_bitmap.value:
             return
-        ctypes.memset(self.bits.value, 0, width * height * 4)
+        # NicoJK-style dirty-row clear: only zero the vertical band drawn last frame.
+        if self._dirty_rows is not None:
+            top_r, bot_r = self._dirty_rows
+            top_r = max(0, min(height, top_r))
+            bot_r = max(top_r, min(height, bot_r))
+            if bot_r > top_r:
+                stride = width * 4
+                ctypes.memset(self.bits.value + top_r * stride, 0, (bot_r - top_r) * stride)
+            self._dirty_rows = None
         # Trim the stamp cache between frames, never while a line is being
         # laid out: its runs may hold images that would be freed.
         if len(self.images) > 400:
             self._dispose_images()
+        min_y, max_y = height, 0
         if items:
             graphics = ctypes.c_void_p()
             if self.gdip.GdipGetImageGraphicsContext(self.gp_bitmap, ctypes.byref(graphics)) == 0:
                 try:
                     self.gdip.GdipSetPageUnit(graphics, 2)           # UnitPixel (DPI-independent)
-                    self.gdip.GdipSetSmoothingMode(graphics, 4)      # AntiAlias
-                    self.gdip.GdipSetTextRenderingHint(graphics, 4)  # AntiAlias
-                    # Text is drawn at full alpha (see _draw_text); overall
-                    # translucency is applied via SourceConstantAlpha below.
-                    self.gdip.GdipSetInterpolationMode(graphics, 7)  # HighQualityBicubic
                     for item in items:
-                        if item.get('parts'):
-                            self._draw_parts(graphics, item, width, emotes)
+                        sprite = self._get_or_bake_sprite(item, emotes)
+                        if sprite is not None:
+                            bmp, sw, sh, pad_x, pad_y, content_w = sprite
+                            if item.get('center'):
+                                draw_x = int(max(18.0, (width - content_w) / 2.0) - pad_x)
+                            else:
+                                draw_x = int(float(item['x']) - pad_x)
+                            draw_y = int(float(item['y']) - pad_y)
+                            self.gdip.GdipDrawImageI(graphics, bmp, draw_x, draw_y)
+                            min_y = min(min_y, draw_y)
+                            max_y = max(max_y, draw_y + sh)
                         else:
-                            self._draw_text(graphics, item['text'], item, float(item['x']),
-                                            center_width=width if item.get('center') else 0)
+                            self.gdip.GdipSetSmoothingMode(graphics, 4)
+                            self.gdip.GdipSetTextRenderingHint(graphics, 4)
+                            self.gdip.GdipSetInterpolationMode(graphics, 7)
+                            if item.get('parts'):
+                                self._draw_parts(graphics, item, width, emotes)
+                            else:
+                                self._draw_text(graphics, item['text'], item, float(item['x']),
+                                                center_width=width if item.get('center') else 0)
+                            min_y, max_y = 0, height
                 finally:
                     self.gdip.GdipDeleteGraphics(graphics)
+        if max_y > min_y:
+            self._dirty_rows = (max(0, min_y), min(height, max_y))
         sca = max(1, min(255, round(int(opacity) * 255 / 100)))
         pt_dst = _POINT(int(x), int(y))
         sz = _SIZE(int(width), int(height))
@@ -886,6 +1039,7 @@ class _GdipCanvas:
             self.mem_dc, ctypes.byref(pt_src), 0, ctypes.byref(blend), _ULW_ALPHA)
 
     def close(self):
+        self._dispose_sprites()
         self._dispose_images()
         for fam in self.families.values():
             if fam.value:
@@ -959,6 +1113,9 @@ class Win32CommentOverlay:
 
     def configure(self, settings):
         self.engine.configure(**self._engine_kwargs(settings))
+
+    def set_playback_state(self, paused=False, speed=1.0):
+        self.engine.set_playback_state(paused=paused, speed=speed)
 
     def add(self, text, color='', comment_id=''):
         _, _, w, h = self._rect
@@ -1069,7 +1226,7 @@ class Win32CommentOverlay:
                     visible = True
                     last_rect = rect
 
-                items = self.engine.frame(w, h, now=now)
+                items = self.engine.frame(w, h)
                 if items or drawn_nonempty:
                     canvas.render(hwnd, x, y, w, h, items, opacity=self.engine.opacity,
                                   emotes=self.emotes)
@@ -1081,3 +1238,27 @@ class Win32CommentOverlay:
         finally:
             canvas.close()
             _user32.DestroyWindow(hwnd)
+
+
+def use_win32_overlay(settings):
+    """True when mpv platforms should use the unified NicoJK-style Win32 overlay."""
+    if os.name != 'nt':
+        return False
+    return (settings or {}).get('comment_renderer', 'overlay') == 'overlay'
+
+
+def mpv_overlay_settings(settings):
+    """Map general app settings (720p size) to Win32CommentOverlay's 1080p settings."""
+    s = settings or {}
+    size_720 = int(s.get('size', 28) or 28)
+    return {
+        'kick_comment_mode': 'flow',
+        'kick_comment_duration': 8.0,
+        'kick_comment_lanes': 12,
+        'kick_comment_font': s.get('font', 'Meiryo'),
+        'kick_comment_size': max(12, min(120, round(size_720 * 1.5))),
+        'kick_comment_opacity': 100,
+        'kick_comment_outline': 3,
+        'kick_comment_fps': int(s.get('fps', 120) or 120),
+        'kick_comment_delay': 0.0,  # Niconico/TwitCasting already apply delay before delivery
+    }

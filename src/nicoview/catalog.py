@@ -47,11 +47,14 @@ def normalize(raw):
     if not math.isfinite(start): start = 0
     provider = p.get('providerType', '')
     thumbnail = p.get('listingThumbnail') or (p.get('screenshot') or {}).get('urlSet', {}).get('small') or (p.get('thumbnail') or {}).get('small', '')
+    supplier_icons = supplier.get('icons') if isinstance(supplier.get('icons'), dict) else {}
+    icon = (supplier_icons.get('uri150x150') or supplier_icons.get('uri50x50')
+            or supplier.get('icon') or group.get('thumbnailUrl') or '')
     channel_id = str(group.get('id') or '') if (group.get('type') == 'channel' or str(group.get('id','')).startswith('ch')) else ''
     if not channel_id and supplier.get('supplierType') == 'channel' and str(supplier.get('programProviderId','')).startswith('ch'):
         channel_id = str(supplier.get('programProviderId'))
     return dict(id=ident, url=BASE+'/watch/'+ident, title=str(p.get('title', ident))[:1000],
-        author=str(supplier.get('name') or group.get('name') or '')[:500], thumbnail=thumbnail,
+        author=str(supplier.get('name') or group.get('name') or '')[:500], thumbnail=thumbnail, icon=icon,
         start=start, status={'RELEASED':'RESERVED','BEFORE_OPEN':'RESERVED'}.get(p.get('status'),p.get('status','UNKNOWN')),
         provider='user' if provider=='community' else provider,
         user_id=str(supplier.get('programProviderId') or '') if provider in ('community','user') else '',
@@ -317,7 +320,7 @@ def thumbnail_bytes(url,cache_only=False,cancel=None):
     """Read disk first; concurrent requests for one URL share one download."""
     try:
         p=urlparse(str(url));host=p.hostname or ''
-        if p.scheme!='https' or p.username or p.password or p.port not in (None,443) or not any(host==d or host.endswith('.'+d) for d in ('nimg.jp','nicovideo.jp','kick.com','amazonaws.com','cloudfront.net')):
+        if p.scheme!='https' or p.username or p.password or p.port not in (None,443) or not any(host==d or host.endswith('.'+d) for d in ('nimg.jp','nicovideo.jp','kick.com','amazonaws.com','cloudfront.net','twitcasting.tv','moi.st')):
             return None
     except ValueError:return None
     clean_old_thumbnails(30)
