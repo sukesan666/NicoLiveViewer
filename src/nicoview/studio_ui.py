@@ -5,6 +5,7 @@ from datetime import datetime
 import os
 from pathlib import Path
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -180,6 +181,8 @@ class StudioApp:
             root.after(2500,self.twitcasting_refresh_notifications)
             pending_user=getattr(root,'_twitcasting_play_user','')
             if pending_user:root.after(800,lambda:self.twitcasting_play_user(pending_user))
+            pending_lv=getattr(root,'_nico_play_program','')
+            if pending_lv:root.after(1500,lambda:self.nico_play_program(pending_lv))
             if not self.settings['first_run_complete']:
                 root.after(400,lambda:FirstRunGuide(root,self.settings,self.apply_settings,self.show_account))
 
@@ -702,15 +705,17 @@ class StudioApp:
                 self.root.after_idle(lambda ident=ident:ident in self.jobs and self.open_game(ident=ident))
             job['ready']=True;job['ever_ready']=True;job['retries']=0;job['disconnect_notified']=False;job['error_notified']=False
             if not job['preview']:
-                # Reservation playback/recording reaches job_ready the same
-                # way as manual starts, so it toasts here too (with the
-                # program thumbnail). Reconnects show the app icon.
+                # Reservation recording reaches job_ready the same way as
+                # manual starts, so it toasts here too; reconnects also carry
+                # the program thumbnail. Playback starts are not toasted.
                 started={'play':tr('再生を開始しました'),'record':tr('録画を開始しました'),'both':tr('再生＋録画を開始しました')}
                 prog=job.get('program') or {}
                 if was_ready:
                     self.notify_windows(tr('再接続しました'),job['title'],
                                         image_url=self._notify_images(prog.get('thumbnail'),prog.get('icon')))
-                else:
+                elif job['mode']!='play':
+                    # Playback start is not toasted (Niconico, Kick and
+                    # TwitCasting alike); recording starts still are.
                     self.notify_windows(started.get(job['mode'],tr('開始しました')),job['title'],
                                         image_url=self._notify_images(prog.get('thumbnail'),prog.get('icon')))
             if job['schedule_id']:
@@ -779,6 +784,12 @@ class StudioApp:
                     user=parse_twitcasting_user(request.read_text(encoding='utf-8').strip())
                     request.unlink(missing_ok=True)
                     if user:self.twitcasting_play_user(user)
+                except OSError:pass
+                request=self.store.directory/'nico-play-request.txt'
+                try:
+                    lv=nico_program_id(request.read_text(encoding='utf-8').strip())
+                    request.unlink(missing_ok=True)
+                    if lv:self.nico_play_program(lv)
                 except OSError:pass
         if self.background and time.monotonic()-self.last_push_check>=1:
             self.last_push_check=time.monotonic();self.ensure_webpush()
@@ -986,6 +997,13 @@ class StudioApp:
                 info=catalog.program(program['url'])
                 for k in ('title','author','thumbnail','icon'):
                     if info.get(k):enriched[k]=info[k]
+                # Right after a start the live screenshot can still be an
+                # all-black frame (about 1.7 KB); show the broadcaster icon then.
+                shot=enriched.get('thumbnail','')
+                if shot and 'screenshot' in shot:
+                    from .catalog import thumbnail_bytes
+                    data=thumbnail_bytes(shot)
+                    if not data or len(data)<3000:enriched.pop('thumbnail',None)
             except Exception:pass
             finally:
                 # A close() failure must not swallow the toast event; the
@@ -1005,8 +1023,19 @@ class StudioApp:
         title=str(program.get('title') or program.get('id') or '')
         author=str(program.get('author') or '').strip()
         body=f'{author}\n{title}' if author and author not in title else title
+        lv=nico_program_id(program.get('id')) or nico_program_id(program.get('url'))
         self.notify_windows(titles.get(category,tr('配信が始まりました')),body,
-                            image_url=self._notify_images(program.get('thumbnail'),program.get('icon')))
+                            image_url=self._notify_images(program.get('thumbnail'),program.get('icon')),
+                            launch=('nicoview://nico/'+lv) if lv else None)
+
+    def nico_play_program(self,lv):
+        """Play a Niconico program from a toast click (nicoview://nico/lv…)."""
+        lv=nico_program_id(lv)
+        if not lv or self.closed or self.closing:return
+        url='https://live.nicovideo.jp/watch/'+lv
+        if any(j.get('url')==url and j['controller'].busy and j.get('mode')=='play' for j in self.jobs.values()):
+            self.status.set(tr('この番組は再生中です。'));return
+        self.launch({'url':url},'play')
 
     def ensure_webpush(self):
         if self.closed or self.closing:return
@@ -1320,14 +1349,7 @@ class StudioApp:
         player.start()
         if self.twitcasting_panel:self.twitcasting_panel.refresh()
         self.status.set(tr('ツイキャスの再生を開始しました: {0}').format(stream.get('author',user))[:300])
-        user_key=user.casefold()
-        sup=next((e for e in self.twitcasting_supporting if str(e.get('user','')).casefold()==user_key),{})
-        disc_rows=(getattr(getattr(self.twitcasting_panel,'discovery_window',None),'_discovery_rows',None) or [])
-        disc=next((r for r in disc_rows if str(r.get('user','')).casefold()==user_key),{})
-        self.notify_windows(tr('ツイキャスの再生を開始しました'),
-                            f"{stream.get('author',user)}\n{stream.get('title','')}",
-                            image_url=self._notify_images(stream.get('thumbnail'),disc.get('thumbnail'),
-                                                          stream.get('icon'),disc.get('icon'),sup.get('icon')))
+        # No toast for a playback start (same for Niconico and Kick).
         self.update_sleep();self.refresh_all_list()
 
     TWITCASTING_PLAYER_MESSAGES={
@@ -1422,7 +1444,9 @@ class StudioApp:
         when settings change -- never on a timer.
         """
         if self.closed or self.closing:return
-        if not self.settings.get('twitcasting_notify',True):
+        if (not self.settings.get('twitcasting_notify',True)
+                and not self.settings.get('twitcasting_follow_auto_start')):
+            # Auto-start users are watched even with notifications off.
             self.twitcasting_stop_notifications()
             self._twitcasting_notify_status(tr('配信開始通知は設定でオフになっています。'))
             return
@@ -1477,9 +1501,25 @@ class StudioApp:
         self._twitcasting_notify_status(tr(
             '配信開始通知: サポート中{0}人の配信開始を待っています。').format(len(users)))
 
+    def twitcasting_toggle_auto_start(self,user):
+        user=parse_twitcasting_user(user)
+        if not user:return
+        auto=set(self.settings.get('twitcasting_follow_auto_start',[]))
+        key=user.casefold()
+        if key in auto:auto.discard(key)
+        else:auto.add(key)
+        values=dict(self.settings);values['twitcasting_follow_auto_start']=sorted(auto)
+        had_watcher=self.twitcasting_watcher is not None
+        self.settings=self.store.save_settings(values)
+        # The watcher runs when notifications are on or someone is set to
+        # auto-start: start it when this toggle made it needed, and close it
+        # when the last auto-start user was removed with notifications off.
+        if not had_watcher and auto:self.twitcasting_refresh_notifications()
+        elif had_watcher and not auto and not self.settings.get('twitcasting_notify',True):
+            self.twitcasting_refresh_notifications()
+
     def twitcasting_handle_live_started(self,row):
         if self.closed or self.closing:return
-        if not self.settings.get('twitcasting_notify',True):return
         user=parse_twitcasting_user(row.get('user',''))
         row_uid=str(row.get('user_id') or '')
         if not user and row_uid:
@@ -1490,6 +1530,9 @@ class StudioApp:
                     row=dict(row,author=matched['author'])
         if not user:return
         user_key=user.casefold()
+        notify=bool(self.settings.get('twitcasting_notify',True))
+        auto_start=user_key in {str(u).casefold() for u in self.settings.get('twitcasting_follow_auto_start',[]) or []}
+        if not notify and not auto_start:return
         changed=False
         matched_icon=''
         for entry in self.twitcasting_supporting:
@@ -1507,7 +1550,11 @@ class StudioApp:
         live_key=(f"twitcasting:{row['movie_id']}" if row.get('movie_id')
                   else f"twitcasting:{user}:{int(time.time()//600)}:{row.get('title','')}")
         if not self.twitcasting_tracker.claim(live_key):return
-        if not self.settings.get('windows_notifications',True):return
+        if auto_start:
+            # Push received: start playback right away (already-playing
+            # streams are ignored by twitcasting_play_user).
+            self.twitcasting_play_user(user)
+        if not notify or not self.settings.get('windows_notifications',True):return
         self.notify_windows(
             tr('ツイキャスで配信が始まりました'),
             f"{row.get('author','') or user}\n{row.get('title','')}",
@@ -1636,9 +1683,7 @@ class StudioApp:
         if player.warnings:
             msg+=' — '+tr(player.warnings[0])
         self.status.set(msg[:300])
-        self.notify_windows(tr('Kickの再生を開始しました'),
-                            f"{stream.get('author','')}\n{stream.get('title','')}",
-                            image_url=self._notify_images(stream.get('thumbnail'),stream.get('icon')))
+        # No toast for a playback start (same for Niconico and TwitCasting).
         self.update_sleep();self.refresh_all_list()
 
     KICK_PLAYER_MESSAGES={
@@ -2010,6 +2055,11 @@ class StudioApp:
                 info=client.channel(stream['slug'])
                 for key in ('title','author','thumbnail','icon'):
                     if info.get(key):enriched[key]=info[key]
+                # The channel info has no live thumbnail; Kick serves a JPEG
+                # one per channel (the icon alone is WebP).
+                channel_id=str(info.get('channel_id') or '')
+                if not enriched.get('thumbnail') and channel_id.isdigit():
+                    enriched['thumbnail']=f'https://web.kick.com/api/v1/channels/{channel_id}/thumbnail.jpeg?height=720'
             except Exception:
                 pass
             finally:
@@ -2495,12 +2545,14 @@ def main():
         if instance_event and ctypes.get_last_error()==183:
             slug=kick_slug_from_argv(sys.argv)
             user=twitcasting_user_from_argv(sys.argv)
-            if slug or user:
+            lv=nico_program_from_argv(sys.argv)
+            if slug or user or lv:
                 try:
                     from .preferences import PreferenceStore
                     store=PreferenceStore();store.directory.mkdir(parents=True,exist_ok=True)
                     if slug:(store.directory/'kick-play-request.txt').write_text(slug,encoding='utf-8')
                     if user:(store.directory/'twitcasting-play-request.txt').write_text(user,encoding='utf-8')
+                    if lv:(store.directory/'nico-play-request.txt').write_text(lv,encoding='utf-8')
                 except OSError:pass
             kernel.SetEvent(instance_event)
             kernel.CloseHandle(instance_event)
@@ -2509,12 +2561,24 @@ def main():
     if instance_event:root._instance_event=instance_event
     root._kick_play_slug=kick_slug_from_argv(sys.argv)
     root._twitcasting_play_user=twitcasting_user_from_argv(sys.argv)
+    root._nico_play_program=nico_program_from_argv(sys.argv)
     StudioApp(root);root.mainloop()
 
 def kick_slug_from_argv(argv):
     for arg in argv[1:]:
         if isinstance(arg,str) and arg.startswith('nicoview://kick/'):
             return parse_slug(arg[len('nicoview://kick/'):].strip('/'))
+    return ''
+
+def nico_program_id(value):
+    """'lv123' from 'lv123', a watch URL or ''; '' when there is none."""
+    match=re.search(r'(?<![A-Za-z0-9])(lv[0-9]{1,15})(?![0-9])',str(value or ''))
+    return match.group(1) if match else ''
+
+def nico_program_from_argv(argv):
+    for arg in argv[1:]:
+        if isinstance(arg,str) and arg.startswith('nicoview://nico/'):
+            return nico_program_id(arg[len('nicoview://nico/'):].strip('/'))
     return ''
 
 def twitcasting_user_from_argv(argv):

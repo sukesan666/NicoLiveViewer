@@ -591,7 +591,7 @@ class TwitCastingPanelTests(unittest.TestCase):
         self.assertEqual(
             [window.discovery_book.tab(i, 'text')
              for i in range(len(window._discovery_tabs))],
-            ['フォロー中の番組', 'おすすめ', '新着', '検索'])
+            ['フォロー中のユーザー', 'おすすめ', '新着', '検索'])
         # Pressing again reuses the same window.
         self.assertIs(self.panel.open_discovery(), window)
 
@@ -636,7 +636,7 @@ class TwitCastingPanelTests(unittest.TestCase):
         rows = [(window.discovery_tree.item(i, 'text'),)
                 + tuple(window.discovery_tree.item(i, 'values'))
                 for i in window.discovery_tree.get_children()]
-        self.assertEqual(rows[0], ('雑談枠 ｜ テロップ', '作者1', '3', '10',
+        self.assertEqual(rows[0], ('雑談枠 ｜ テロップ', '', '作者1', '3', '10',
                                    '1:01', 'talk 雑談', '配信中'))
         self.assertEqual(rows[1][-1], '配信中・コラボ')
         window.discovery_filter.set('歌')
@@ -654,6 +654,68 @@ class TwitCastingPanelTests(unittest.TestCase):
         window.discovery_tree.selection_set('0')
         window.play_discovery_selected()
         self.assertEqual(self.app.played, ['user_two'])
+
+
+class FollowedUsersTabTests(unittest.TestCase):
+    """The discovery window's first tab lists every followed user."""
+
+    setUp = TwitCastingPanelTests.setUp
+
+    def test_followed_tab_lists_all_users_live_first(self):
+        import nicoview.twitcasting_ui as ui
+        window = self.panel.open_discovery()
+        self.panel._login = lambda: {'access_token': 'dummy-token-value',
+                                     'user_id': '1', 'expires_at': 9999999999}
+
+        class FakeClient:
+            def __init__(self, **kwargs):
+                pass
+
+            def supporting(self, uid):
+                return ([{'user_id': '2', 'user': 'off_user', 'author': '休み中'},
+                         {'user_id': '3', 'user': 'live_user', 'author': '配信者',
+                          'is_live': True, 'icon': ''}], 55)
+
+        original = ui.TwitCastingApiClient
+        ui.TwitCastingApiClient = FakeClient
+        self.addCleanup(setattr, ui, 'TwitCastingApiClient', original)
+        window._credential_store = lambda: None
+        window._start_discovery('supporting', '')
+        for _ in range(100):
+            self.root.update()
+            if not window._discovery_busy:
+                break
+            import time
+            time.sleep(0.02)
+        rows = [(window.discovery_tree.item(i, 'text'),)
+                + tuple(window.discovery_tree.item(i, 'values'))
+                for i in window.discovery_tree.get_children()]
+        self.assertEqual([(r[0], r[1], r[2], r[-1]) for r in rows],
+                         [('配信者', '☐', '@live_user', '配信中'),
+                          ('休み中', '☐', '@off_user', 'オフライン')])
+        # The 自動起動 cell (right after the name, like Kick) toggles.
+        toggled = []
+        self.app.settings = {'twitcasting_follow_auto_start': []}
+
+        def toggle(user):
+            toggled.append(user)
+            self.app.settings = {'twitcasting_follow_auto_start': [user.casefold()]}
+        self.app.twitcasting_toggle_auto_start = toggle
+        window.discovery_tree.update_idletasks()
+        x, y, w, h = window.discovery_tree.bbox('1', 'auto_start')
+        event = type('E', (), {'x': x + w // 2, 'y': y + h // 2})()
+        self.assertEqual(window._auto_start_click(event), 'break')
+        self.assertEqual(toggled, ['off_user'])
+        self.assertEqual(window.discovery_tree.set('1', 'auto_start'), '☑')
+        self.assertIn('2人（配信中 1人）', window.discovery_status.get())
+        # An offline user is not played; a live one is.
+        window.discovery_tree.selection_set('1')
+        window.play_discovery_selected()
+        self.assertEqual(self.app.played, [])
+        self.assertIn('配信していません', self.app.status.get())
+        window.discovery_tree.selection_set('0')
+        window.play_discovery_selected()
+        self.assertEqual(self.app.played, ['live_user'])
 
 
 class FakeApiResponse(FakeResponse):
@@ -1360,6 +1422,41 @@ class QualityAndSettingsTests(unittest.TestCase):
                 app.closed = True
                 root.destroy()
 
+    def test_auto_start_users_play_on_live_start_even_with_notifications_off(self):
+        import tkinter as tk
+        from nicoview.preferences import PreferenceStore
+        from nicoview.studio_ui import StudioApp
+        self.assertEqual(clean_settings({'twitcasting_follow_auto_start': [
+            'C:Someone', 'plain_user', 'bad user', 5]})['twitcasting_follow_auto_start'],
+            ['c:someone', 'plain_user'])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                app = StudioApp(root, store=PreferenceStore(Path(tmp)), background=False)
+                refreshed, played, toasts = [], [], []
+                app.twitcasting_refresh_notifications = lambda manual=False: refreshed.append(1)
+                app.twitcasting_play_user = played.append
+                app.notify_windows = lambda *a, **k: toasts.append(a)
+                app.settings = app.store.save_settings(dict(app.settings, twitcasting_notify=False))
+                app.twitcasting_toggle_auto_start('Auto_User')
+                self.assertEqual(app.settings['twitcasting_follow_auto_start'], ['auto_user'])
+                self.assertEqual(refreshed, [1])  # the watcher is started for it
+                app.twitcasting_handle_live_started({'user': 'auto_user', 'movie_id': '1'})
+                app.twitcasting_handle_live_started({'user': 'other_user', 'movie_id': '2'})
+                self.assertEqual(played, ['auto_user'])
+                self.assertEqual(toasts, [])  # notifications are off
+                app.twitcasting_watcher = object()  # pretend it is connected
+                app.twitcasting_toggle_auto_start('auto_user')
+                self.assertEqual(app.settings['twitcasting_follow_auto_start'], [])
+                # Last auto-start user removed with notifications off: the
+                # refresh runs again and closes the unneeded connection.
+                self.assertEqual(refreshed, [1, 1])
+                app.twitcasting_watcher = None
+            finally:
+                app.closed = True
+                root.destroy()
+
     def test_player_apply_settings_restores_comments_when_reenabled(self):
         from nicoview.twitcasting import TwitCastingPlayer
         player = TwitCastingPlayer(
@@ -1431,7 +1528,7 @@ class QualityAndSettingsTests(unittest.TestCase):
             return True
 
         # 1) thumbnail fails download -> falls back to broadcaster icon
-        def fake_thumb(url):
+        def fake_thumb(url, ffmpeg_path=''):
             if url == 'https://thumb.invalid/1.jpg':
                 return None, None
             return Path('C:/fake/broadcaster.jpg'), b'img'

@@ -10,7 +10,7 @@ DEFAULTS = {'font':'Meiryo','size':28,'delay':0.0,'enabled':True,'comment_render
  'sound_play':'','sound_record':'','sound_volume':80,'quiet_enabled':False,'quiet_start':'22:00',
  'quiet_end':'07:00','notification_group_seconds':5,'windows_notifications':True,
  'live_notify_official':True,'live_notify_channels':True,'live_notify_users':True,
- 'kick_mpc_be_path':'','login_browser':'auto','login_browser_path':'','kick_notify':True,'kick_follow_disabled':[],'kick_follow_auto_start':[],
+ 'kick_mpc_be_path':'','login_browser':'auto','login_browser_path':'','kick_notify':True,'kick_follow_disabled':[],'kick_follow_auto_start':[],'twitcasting_follow_auto_start':[],
  'kick_auto_reload_subtitles':True,'kick_video_renderer':'madvr','kick_svp_mode':'keep',
  'kick_svp_filter':'avisynth','kick_svp_auto_start':True,'kick_svp_manager_path':'',
  'kick_fullscreen':False,'kick_monitor':0,'kick_auto_recover':True,'kick_close_on_end':True,'game_topmost':True,'game_auto_open':False,'game_overlay':False,
@@ -86,6 +86,11 @@ def clean_settings(values, fonts=None):
             result[key]=list(dict.fromkeys(
                 x.lower() for x in slugs[:2000]
                 if isinstance(x,str) and _re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_-]{0,63}',x)))
+    users=values.get('twitcasting_follow_auto_start',[])
+    if isinstance(users,list):
+        result['twitcasting_follow_auto_start']=list(dict.fromkeys(
+            x.casefold() for x in users[:2000]
+            if isinstance(x,str) and _re.fullmatch(r'(?:[a-z]{1,3}:)?[a-z0-9_][a-z0-9_-]{0,63}',x.casefold())))
     for key in ('ng_words','ng_users','kick_ng_words','kick_ng_users'):
         items=values.get(key,[])
         if isinstance(items,list): result[key]=list(dict.fromkeys(x[:200] for x in items[:1000] if isinstance(x,str) and x.strip()))

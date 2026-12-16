@@ -724,7 +724,7 @@ class TwitCastingDiscoveryWindow(ttk.Frame):
         ttk.Label(self, text=tr('番組を探す'), font=(family, 13, 'bold')).pack(anchor='w', pady=(0, 8))
         self.discovery_book = ttk.Notebook(self)
         self.discovery_book.pack(fill='x')
-        self._discovery_tabs = [('supporting', 'フォロー中の番組'),
+        self._discovery_tabs = [('supporting', 'フォロー中のユーザー'),
                                 ('recommend', 'おすすめ'), ('new', '新着'),
                                 ('word', '検索')]
         for _value, label in self._discovery_tabs:
@@ -762,7 +762,7 @@ class TwitCastingDiscoveryWindow(ttk.Frame):
                         rowheight=int(62 * zoom_factor(self)))
         frame = ScrollableTree(
             self,
-            columns=('author', 'viewers', 'comments', 'elapsed',
+            columns=('auto_start', 'author', 'viewers', 'comments', 'elapsed',
                      'category', 'state'),
             show='tree headings', selectmode='browse', height=6,
             style='TwitCastingDiscovery.Treeview')
@@ -770,17 +770,20 @@ class TwitCastingDiscoveryWindow(ttk.Frame):
         self.discovery_tree = frame.tree
         self.discovery_tree.heading('#0', text=tr('番組 / ユーザー'), anchor='w')
         self.discovery_tree.column('#0', width=380, minwidth=220, stretch=True, anchor='w')
-        for key, label, width in [('author', '配信者', 160),
+        for key, label, width in [('auto_start', '自動起動', 80),
+                                  ('author', '配信者', 160),
                                   ('viewers', '視聴者', 70),
                                   ('comments', 'コメント数', 80),
                                   ('elapsed', '経過', 70),
                                   ('category', 'カテゴリ／タグ', 200),
                                   ('state', '状態', 130)]:
-            align = 'e' if key in ('viewers', 'comments', 'elapsed') else 'w'
+            align = ('e' if key in ('viewers', 'comments', 'elapsed')
+                     else 'center' if key == 'auto_start' else 'w')
             self.discovery_tree.heading(key, text=tr(label), anchor=align)
             self.discovery_tree.column(key, width=width, minwidth=50,
                                        stretch=key == 'category', anchor=align)
         enable_tree_sorting(self.discovery_tree, numeric_cols=('viewers', 'comments', 'elapsed'))
+        self.discovery_tree.bind('<Button-1>', self._auto_start_click)
         self.discovery_tree.bind('<Double-1>',
                                  lambda e: self.play_discovery_selected())
         self.discovery_tree.bind('<Return>',
@@ -910,7 +913,7 @@ class TwitCastingDiscoveryWindow(ttk.Frame):
             self._discovery_shown = []
             self._discovery_remaining = None
             self.discovery_tree.delete(*self.discovery_tree.get_children())
-            msg = tr('フォロー中の番組を見るには、ツイキャスタブからログインしてください。')
+            msg = tr('フォロー中のユーザーを見るには、ツイキャスタブからログインしてください。')
             self.discovery_status.set(msg)
             self.app.status.set(msg)
             return
@@ -933,20 +936,28 @@ class TwitCastingDiscoveryWindow(ttk.Frame):
                         verified, _ = client.verify_credentials()
                         uid = verified.get('user_id', '')
                     users, remaining = client.supporting(uid)
+                    # Every followed user, live ones first; the list itself
+                    # is the one API read (no per-user lookups).
                     rows = []
                     for entry in users:
-                        if not entry.get('is_live') or not entry.get('user'):
+                        if not entry.get('user'):
                             continue
                         u = entry['user']
                         author = entry.get('author') or u
-                        title = known_titles.get(u.casefold(), '') or ('@' + u)
+                        live = bool(entry.get('is_live'))
+                        title = author
+                        known = known_titles.get(u.casefold(), '') if live else ''
+                        if known and known != author:
+                            title = f'{author} ｜ {known}'
                         icon = entry.get('icon', '')
                         rows.append({
                             'movie_id': '',
                             'user_id': entry.get('user_id', ''),
                             'user': u,
-                            'author': author,
+                            'author': '@' + u,
                             'title': title,
+                            'is_user': True,
+                            'is_live': live,
                             'subtitle': '',
                             'viewers': 0,
                             'comments': 0,
@@ -960,6 +971,7 @@ class TwitCastingDiscoveryWindow(ttk.Frame):
                             'membership': False,
                             'collabo': False,
                         })
+                    rows.sort(key=lambda row: not row['is_live'])
                     self._discovery_queue.put((rows, remaining, ''))
                 else:
                     rows, remaining = client.search_lives(search_type, context)
@@ -1022,6 +1034,8 @@ class TwitCastingDiscoveryWindow(ttk.Frame):
                 state = tr('合言葉付き（対象外）')
             elif row.get('membership'):
                 state = tr('メンバー限定（対象外）')
+            elif row.get('is_user') and not row.get('is_live'):
+                state = tr('オフライン')
             else:
                 state = tr('配信中')
                 if row.get('collabo'):
@@ -1032,9 +1046,12 @@ class TwitCastingDiscoveryWindow(ttk.Frame):
                 title = f'{title} ｜ {subtitle}' if title else subtitle
             category = row.get('category', '')
             tags = ' '.join(row.get('tags') or [])
+            auto_start = ''
+            if row.get('is_user'):
+                auto_start = '☑' if row['user'].casefold() in self._auto_start_users() else '☐'
             self.discovery_tree.insert(
                 '', 'end', iid=str(index), text=title,
-                values=(row.get('author', row.get('user', '')),
+                values=(auto_start, row.get('author', row.get('user', '')),
                         row.get('viewers', 0), row.get('comments', 0),
                         self._elapsed_label(row),
                         ' '.join(part for part in (category, tags) if part),
@@ -1046,9 +1063,13 @@ class TwitCastingDiscoveryWindow(ttk.Frame):
         self._load_discovery_thumbnails(shown, cancel)
         remaining = getattr(self, '_discovery_remaining', None)
         if not self._discovery_rows:
-            message = (tr('現在配信中のフォロー中ユーザーはいません。')
+            message = (tr('フォロー中のユーザーはいません。')
                        if self.discovery_type.get() == 'supporting'
                        else tr('該当するライブ配信が見つかりませんでした。'))
+        elif any(row.get('is_user') for row in self._discovery_rows):
+            live = sum(1 for row in shown if row.get('is_live'))
+            message = tr('フォロー中のユーザー {0}人（配信中 {1}人）を表示しています。').format(
+                len(shown), live)
         elif len(shown) != len(self._discovery_rows):
             message = tr('ツイキャスの番組一覧 {0}件中 {1}件を表示しています。').format(
                 len(self._discovery_rows), len(shown))
@@ -1139,6 +1160,30 @@ class TwitCastingDiscoveryWindow(ttk.Frame):
         if not done and not self._thumb_cancel.is_set():
             self.after(200, lambda c=cancel: self._poll_thumbnails(c))
 
+    def _auto_start_users(self):
+        settings = getattr(self.app, 'settings', None) or {}
+        return {str(u).casefold() for u in settings.get('twitcasting_follow_auto_start', []) or []}
+
+    def _auto_start_click(self, event):
+        # A click on the 自動起動 cell of a followed user toggles it.
+        if self.discovery_tree.identify_column(event.x) != '#1':
+            return None
+        row = self.discovery_tree.identify_row(event.y)
+        try:
+            data = self._discovery_shown[int(row)]
+        except (ValueError, IndexError, TypeError):
+            return None
+        if not data.get('is_user'):
+            return None
+        toggle = getattr(self.app, 'twitcasting_toggle_auto_start', None)
+        if toggle is None:
+            return 'break'
+        toggle(data['user'])
+        self.discovery_tree.set(
+            row, 'auto_start',
+            '☑' if data['user'].casefold() in self._auto_start_users() else '☐')
+        return 'break'
+
     def _discovery_context(self, event):
         row = self.discovery_tree.identify_row(event.y)
         if not row:
@@ -1178,6 +1223,10 @@ class TwitCastingDiscoveryWindow(ttk.Frame):
         if row.get('protected') or row.get('membership'):
             self.app.status.set(tr(
                 '合言葉付き・メンバー限定の配信は対象外です。'))
+            return
+        if row.get('is_user') and not row.get('is_live'):
+            self.app.status.set(tr('{0} は今は配信していません。').format(
+                row.get('title') or row['user']))
             return
         self.app.twitcasting_play_user(row['user'])
 

@@ -142,12 +142,31 @@ def _app_icon_path():
     except Exception:
         return None
 
-def _thumbnail_file(url):
+def _webp_to_png(raw,ffmpeg_path):
+    """PNG bytes for a WebP image (toasts cannot show WebP), or None."""
+    if not ffmpeg_path or not Path(ffmpeg_path).is_file():return None
+    try:
+        result=subprocess.run(
+            [str(ffmpeg_path),'-nostdin','-hide_banner','-loglevel','error','-f','webp_pipe','-i','pipe:0',
+             '-frames:v','1','-f','image2pipe','-vcodec','png','pipe:1'],
+            input=raw,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=8,
+            creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+    except (OSError,subprocess.SubprocessError):
+        return None
+    out=result.stdout
+    return out if result.returncode==0 and out.startswith(b'\x89PNG') and len(out)<8*1024*1024 else None
+
+def _thumbnail_file(url,ffmpeg_path=''):
     """Download (or reuse the disk cache) and return a local image path."""
     try:
         from .catalog import thumbnail_bytes,thumbnail_dir
         raw=thumbnail_bytes(url)
         if not raw:return None,None
+        if raw[8:12]==b'WEBP':
+            # Windows toasts silently drop WebP images (Kick icons are
+            # WebP); convert, or skip so the next candidate is tried.
+            raw=_webp_to_png(raw,ffmpeg_path)
+            if not raw:return None,None
         suffix='.png' if raw.startswith(b'\x89PNG') else '.gif' if raw.startswith(b'GIF') else '.webp' if raw[8:12]==b'WEBP' else '.jpg'
         import hashlib
         folder=thumbnail_dir();folder.mkdir(parents=True,exist_ok=True)
@@ -389,15 +408,17 @@ class WindowsNotification:
                     if (title,body,image_key,launch)==(last_title,last_body,last_image,last_launch) and current-last_at<group: return False
                 self._last=(title,body,image_key,current,launch)
             args=(title,body,image_key,launch) if launch else (title,body,image_key)
-            threading.Thread(target=self._deliver,args=args,daemon=True,name='windows-notification').start()
+            threading.Thread(target=self._deliver,args=args,
+                             kwargs={'ffmpeg_path':str(settings.get('ffmpeg_path','') or '')},
+                             daemon=True,name='windows-notification').start()
             return True
         except Exception:
             return False
     @staticmethod
-    def _deliver(title,body,image_url=None,launch=None):
+    def _deliver(title,body,image_url=None,launch=None,ffmpeg_path=''):
         image_path=None;image_bytes=None
         for url in _image_candidates(image_url):
-            image_path,image_bytes=_thumbnail_file(url)
+            image_path,image_bytes=_thumbnail_file(url,ffmpeg_path)
             if image_path is not None:
                 break
         if image_path is not None:

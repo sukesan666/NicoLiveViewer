@@ -128,24 +128,34 @@ class ToastXmlTests(unittest.TestCase):
 
 
 class ReservationToastTests(StudioNotificationEventTests):
-    def test_reservation_playback_start_toasts_with_thumbnail(self):
-        app = self.make_app(mode='play')
-        job = app.jobs['job1']
-        job['schedule_id'] = 'res1'
+    def _reserved(self, mode):
+        app = self.make_app(mode=mode)
+        app.jobs['job1']['schedule_id'] = 'res1'
         app.scheduler = type('S', (), {'ack': lambda self, *a, **k: None})()
         app.sound = type('S', (), {'notify': lambda self, *a, **k: None})()
         app.save_state = lambda: None
         app.refresh_reservations = lambda: None
+        return app
+
+    def test_playback_start_is_not_toasted(self):
+        app = self._reserved('play')
+        app.handle_event('job1', {'type': 'job_ready'})
+        self.assertEqual(app.sent, [])
+
+    def test_reservation_recording_start_toasts_with_thumbnail(self):
+        app = self._reserved('record')
         app.handle_event('job1', {'type': 'job_ready'})
         self.assertEqual(len(app.sent), 1)
         self.assertEqual(app.sent[0][2], 'https://secure-dcdn.cdn.nimg.jp/thumb.jpg')
 
-    def test_reconnect_toasts_without_thumbnail(self):
+    def test_reconnect_toasts_with_thumbnail(self):
+        # Since the notification image fallback, reconnects carry the
+        # program thumbnail too.
         app = self.make_app(mode='record')
         app.jobs['job1']['ever_ready'] = True
         app.handle_event('job1', {'type': 'job_ready'})
         self.assertEqual(len(app.sent), 1)
-        self.assertIsNone(app.sent[0][2])
+        self.assertEqual(app.sent[0][2], 'https://secure-dcdn.cdn.nimg.jp/thumb.jpg')
 
     def test_recording_completion_toasts_with_thumbnail(self):
         app = self.make_app(mode='record')
