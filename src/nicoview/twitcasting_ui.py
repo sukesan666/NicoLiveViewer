@@ -102,11 +102,11 @@ class TwitCastingPanel(ttk.Frame):
         frame.pack(fill='both', expand=True)
         self.tree = frame.tree
         self.tree.heading('#0', text=tr('配信者'), anchor='w')
-        self.tree.column('#0', width=210, minwidth=120, stretch=False)
+        self.tree.column('#0', width=210, minwidth=120, stretch=False, anchor='w')
         for key, label, width in [('badge', '種別', 80), ('title', '番組', 470),
                                   ('state', '状態', 160)]:
-            self.tree.heading(key, text=tr(label))
-            self.tree.column(key, width=width, minwidth=50, stretch=key == 'title')
+            self.tree.heading(key, text=tr(label), anchor='w')
+            self.tree.column(key, width=width, minwidth=50, stretch=key == 'title', anchor='w')
         self.tree.bind('<<TreeviewSelect>>', lambda e: self.refresh_selection())
         self.tree.bind('<Button-3>', self._context)
         ttk.Label(footer, textvariable=self.detail, style='Muted.TLabel',
@@ -739,22 +739,20 @@ class TwitCastingDiscoveryWindow(ttk.Frame):
         self._discovery_tab_guard = False
         self.discovery_book.bind('<<NotebookTabChanged>>',
                                  self._on_discovery_tab)
-        controls = ttk.Frame(self)
-        controls.pack(fill='x', pady=(8, 0))
+        self._controls = ttk.Frame(self)
         self.search_word = tk.StringVar(self)
-        word_entry = ttk.Entry(controls, textvariable=self.search_word)
-        word_entry.pack(side='left', fill='x', expand=True)
-        word_entry.bind('<Return>', lambda e: self.search_discovery())
-        _attach_entry_menu(word_entry)
-        ttk.Button(controls, text=tr('検索'),
-                   command=self.search_discovery).pack(side='left', padx=(8, 0))
-        ttk.Button(controls, text=tr('読み込み / 更新'),
-                   command=self.refresh_discovery).pack(side='left', padx=(6, 0))
-        ttk.Button(controls, text=tr('ブラウザで表示'),
-                   command=lambda: webbrowser.open(
-                       'https://twitcasting.tv/')).pack(side='left', padx=(6, 0))
-        filters = ttk.Frame(self)
-        filters.pack(fill='x', pady=(8, 4))
+        self._word_entry = ttk.Entry(self._controls, textvariable=self.search_word)
+        self._word_entry.pack(side='left', fill='x', expand=True)
+        self._word_entry.bind('<Return>', lambda e: self.search_discovery())
+        _attach_entry_menu(self._word_entry)
+        self._search_button = ttk.Button(self._controls, text=tr('検索'),
+                                         command=self.search_discovery)
+        self._search_button.pack(side='left', padx=(8, 0))
+        self._filters = ttk.Frame(self)
+        self._filters.pack(fill='x', pady=(8, 4))
+        self._sync_search_bar()
+        self.window.bind('<F5>', lambda e: self.refresh_discovery())
+        filters = self._filters
         ttk.Label(filters, text=tr('絞り込み')).pack(side='left')
         self.discovery_filter = tk.StringVar(self)
         filter_entry = ttk.Entry(filters, textvariable=self.discovery_filter,
@@ -795,16 +793,17 @@ class TwitCastingDiscoveryWindow(ttk.Frame):
         frame.pack(fill='both', expand=True)
         self.discovery_tree = frame.tree
         self.discovery_tree.heading('#0', text=tr('番組 / ユーザー'), anchor='w')
-        self.discovery_tree.column('#0', width=380, minwidth=220, stretch=True)
+        self.discovery_tree.column('#0', width=380, minwidth=220, stretch=True, anchor='w')
         for key, label, width in [('author', '配信者', 160),
                                   ('viewers', '視聴者', 70),
                                   ('comments', 'コメント数', 80),
                                   ('elapsed', '経過', 70),
                                   ('category', 'カテゴリ／タグ', 200),
                                   ('state', '状態', 130)]:
-            self.discovery_tree.heading(key, text=tr(label))
+            align = 'e' if key in ('viewers', 'comments', 'elapsed') else 'w'
+            self.discovery_tree.heading(key, text=tr(label), anchor=align)
             self.discovery_tree.column(key, width=width, minwidth=50,
-                                       stretch=key == 'category')
+                                       stretch=key == 'category', anchor=align)
         self.discovery_tree.bind('<Double-1>',
                                  lambda e: self.play_discovery_selected())
         self.discovery_tree.bind('<Return>',
@@ -824,6 +823,14 @@ class TwitCastingDiscoveryWindow(ttk.Frame):
                    command=lambda: webbrowser.open(DEVELOPER_URL)).pack(side='left')
         self._update_discovery_hint()
 
+    def _sync_search_bar(self):
+        if self.discovery_type.get() == 'word':
+            if not self._controls.winfo_manager():
+                self._controls.pack(fill='x', pady=(8, 0), before=self._filters)
+        else:
+            if self._controls.winfo_manager():
+                self._controls.pack_forget()
+
     def _on_discovery_tab(self, _event=None):
         # Tab switches are user actions, like pressing refresh; the list
         # is never fetched on a timer.
@@ -832,6 +839,7 @@ class TwitCastingDiscoveryWindow(ttk.Frame):
         value = self._discovery_tabs[
             self.discovery_book.index('current')][0]
         self.discovery_type.set(value)
+        self._sync_search_bar()
         if value == 'word' and not self.search_word.get().strip():
             self.discovery_status.set(tr('検索語を入力してください。'))
             return
@@ -905,6 +913,7 @@ class TwitCastingDiscoveryWindow(ttk.Frame):
             self.discovery_book.select(2)
         finally:
             self._discovery_tab_guard = False
+        self._sync_search_bar()
         self._start_discovery('word', word)
 
     def _start_discovery(self, search_type, context):

@@ -57,21 +57,22 @@ class _Selector:
         self.book=ttk.Notebook(content);self.book.pack(fill='x',padx=10,pady=(10,4))
         self.tabs=[(tr('フォローユーザー'),'followed_users'),(tr('フォロー中チャンネル'),'followed_channels'),(tr('今後7日・公式'),'official_week'),(tr('公式タグ'),'official_tag'),(tr('公式キーワード'),'keyword'),(tr('検索'),'search'),('URL / チャンネル','url')] if schedule else [(tr('フォロー中のユーザー'),'following_live_users'),(tr('フォロー中チャンネル'),'followed_channels'),(tr('ユーザーとチャンネルのランキング'),'ranking'),(tr('放送中の公式'),'official_live'),(tr('見逃し'),'missed'),(tr('検索'),'search')]
         for label,_ in self.tabs:self.book.add(ttk.Frame(self.book),text=label)
-        bar=ttk.Frame(content);bar.pack(fill='x',padx=10,pady=5)
+        self._search_bar=ttk.Frame(content)
         self.query=tk.StringVar()
-        self.entry=ttk.Entry(bar,textvariable=self.query);self.entry.pack(side='left',fill='x',expand=True)
+        self.entry=ttk.Entry(self._search_bar,textvariable=self.query)
+        self.entry.pack(side='left',fill='x',expand=True)
         self.entry.bind('<Return>',lambda e:self.request_load(force=True))
-        ttk.Button(bar,text=tr('読み込み / 更新'),command=lambda:self.request_load(force=True)).pack(side='left',padx=(8,0))
-        ttk.Button(bar,text=tr('ブラウザで表示'),command=self.open_in_browser).pack(side='left',padx=(6,0))
+        ttk.Button(self._search_bar,text=tr('検索'),command=lambda:self.request_load(force=True)).pack(side='left',padx=(8,0))
         self.status=tk.StringVar(value='')
-        ttk.Label(content,textvariable=self.status,wraplength=940).pack(fill='x',padx=10,pady=4)
+        self._status_label=ttk.Label(content,textvariable=self.status,wraplength=940)
+        self._status_label.pack(fill='x',padx=10,pady=4)
         ttk.Style(self.window).configure('Discovery.Treeview',rowheight=int(62*zoom_factor(self.window)))
         body=ScrollableTree(content,columns=('author','start','status'),style='Discovery.Treeview',selectmode='extended')
         body.pack(fill='both',expand=True,padx=10)
         self.tree=body.tree
-        self.tree.heading('#0',text=tr('番組 / ユーザー'));self.tree.column('#0',width=490,minwidth=250)
+        self.tree.heading('#0',text=tr('番組 / ユーザー'),anchor='w');self.tree.column('#0',width=490,minwidth=250,anchor='w')
         for name,label,width in [('author',tr('放送者'),130),('start',tr('開始予定'),130),('status',tr('状態'),90)]:
-            self.tree.heading(name,text=label);self.tree.column(name,width=width,minwidth=70)
+            self.tree.heading(name,text=label,anchor='w');self.tree.column(name,width=width,minwidth=70,anchor='w')
         def scrolled(first,last):
             body.scrollbar.set(first,last)
             children=self.tree.get_children()
@@ -93,9 +94,24 @@ class _Selector:
             ttk.Button(actions_row,text=tr('予約と履歴'),command=on_reservations).pack(side='left',padx=3)
         for label,mode in actions:
             ttk.Button(actions_row,text=label,command=lambda m=mode:self.choose(m)).pack(side='left',padx=3)
-        self.book.bind('<<NotebookTabChanged>>',lambda e:self.request_load())
+        self.book.bind('<<NotebookTabChanged>>',self._on_tab_changed)
+        self.window.bind('<F5>',lambda e:self.request_load(force=True))
         self._poll_after=self.window.after(60,self._poll)
+        self._sync_search_bar()
         fit_window(self.window,1000,680,flex=body)
+        self.request_load()
+
+    def _sync_search_bar(self):
+        needs_input=self.kind in ('search','keyword','official_tag','url')
+        if needs_input:
+            if not self._search_bar.winfo_manager():
+                self._search_bar.pack(fill='x',padx=10,pady=5,before=self._status_label)
+        else:
+            if self._search_bar.winfo_manager():
+                self._search_bar.pack_forget()
+
+    def _on_tab_changed(self,_event=None):
+        self._sync_search_bar()
         self.request_load()
 
     @property

@@ -53,10 +53,11 @@ def _tree(parent, columns, height):
     frame = ScrollableTree(parent, columns=tuple(key for key, _, _ in columns),
                            show='tree headings', selectmode='browse', height=height)
     frame.tree.heading('#0', text=tr('配信者'), anchor='w')
-    frame.tree.column('#0', width=AUTHOR_WIDTH, minwidth=120, stretch=False)
+    frame.tree.column('#0', width=AUTHOR_WIDTH, minwidth=120, stretch=False, anchor='w')
     for key, label, width in columns:
-        frame.tree.heading(key, text=tr(label))
-        frame.tree.column(key, width=width, minwidth=50, stretch=key == 'title')
+        align = 'e' if key == 'viewers' else ('center' if key in ('notify', 'auto_start') else 'w')
+        frame.tree.heading(key, text=tr(label), anchor=align)
+        frame.tree.column(key, width=width, minwidth=50, stretch=key == 'title', anchor=align)
     return frame
 
 

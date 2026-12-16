@@ -13,6 +13,7 @@ from pathlib import Path
 from .auth import AuthSession, Cancelled, CodePrompt
 from .comments import Comment, CommentReceiver, decode_game_event
 from .overlay import OverlayQueue
+from .kick_overlay import Win32CommentOverlay, mpv_overlay_settings, use_win32_overlay
 from .playback import asset_path, build_player_args, pump
 from .player_ipc import PlayerIPC
 from .protocol import decode_message
@@ -77,7 +78,7 @@ class Worker:
         self.emit=emit;self.auth=AuthSession.create();self.stop=threading.Event()
         self.thread=None;self.current='';self.prompt=None;self.player=None;self.ipc=None
         self.source=None;self.receiver=None;self.game_receiver=None;self.plugin=None;self.settings=clean_settings({})
-        self.comments=OverlayQueue();self.overlay_thread=None
+        self.comments=OverlayQueue();self.overlay_thread=None;self.win_overlay=None
         self.can_post=False
         self.timeline=None;self.recording=None;self.proxy=None;self.seekable=False;self.position=0.0;self.mode='play'
         self.media_started=None;self.begin_time=0;self.open_time=0
@@ -133,6 +134,7 @@ class Worker:
                 if math.isfinite(value) and value>=0:
                     self.ipc.send(['seek',value,'absolute+exact'])
                     self.ipc.send(['script-message','nico-clear'])
+                    if self.win_overlay:self.win_overlay.clear()
                     if self.timeline:self.timeline.seek(value-self.settings.get('comment_offset',0))
             elif action=='volume':
                 value=float(value)
@@ -155,19 +157,43 @@ class Worker:
                 self.emit({'type':'post_result','request_id':ident,'post_id':post_id,'ok':ok,'text':text})
         threading.Thread(target=work,daemon=True).start()
 
+    def _sync_win_overlay(self,settings):
+        want=use_win32_overlay(settings) and self.player is not None and self.player.poll() is None
+        if want:
+            ov_cfg=mpv_overlay_settings(settings)
+            if self.win_overlay is None:
+                self.win_overlay=Win32CommentOverlay(
+                    self.player.pid,ov_cfg,
+                    is_alive=lambda:self.player is not None and self.player.poll() is None)
+                self.win_overlay.start()
+            else:
+                self.win_overlay.configure(ov_cfg)
+            if not settings.get('enabled',True):
+                self.win_overlay.clear()
+        elif self.win_overlay is not None:
+            self.win_overlay.stop();self.win_overlay=None
+
     def _overlay(self):
         previous=None;stop=self.stop;ipc=self.ipc;player=self.player;ident=self.current;reported=0;last_position=0
         while not stop.wait(.033) and ident==self.current and not self.playback_finished.is_set():
             try:
                 settings=self.settings.copy()
                 if settings!=previous:
-                    ipc.send(['script-message','nico-config',json.dumps(settings,ensure_ascii=False)])
+                    self._sync_win_overlay(settings)
+                    mpv_cfg=dict(settings)
+                    if self.win_overlay is not None:
+                        mpv_cfg['enabled']=False
+                    ipc.send(['script-message','nico-config',json.dumps(mpv_cfg,ensure_ascii=False)])
                     ipc.send(['set_property','volume',settings.get('volume',100)])
                     ipc.send(['set_property','mute',settings.get('muted',False)])
                     previous=settings
                 now=time.monotonic()
                 state=ipc.snapshot()
                 if isinstance(state,dict):
+                    if self.win_overlay is not None:
+                        self.win_overlay.set_playback_state(
+                            paused=state.get('pause') is True,
+                            speed=state.get('speed') or 1.0)
                     position=state.get('time-pos')
                     if isinstance(position,(int,float)) and math.isfinite(position):
                         if self.mode=='play' and not self.ready_sent:
@@ -176,6 +202,7 @@ class Worker:
                         self.position=position
                         if position<last_position-.1 or position-last_position>2:
                             ipc.send(['script-message','nico-clear'])
+                            if self.win_overlay:self.win_overlay.clear()
                             if self.timeline:self.timeline.seek(position-settings.get('comment_offset',0))
                         last_position=position
                     if now-reported>=.5:
@@ -188,7 +215,10 @@ class Worker:
                 else:ready=self.comments.ready(now,max(0,settings['delay']+settings.get('comment_offset',0)))
                 if settings['enabled']:
                     for c in [c for c in ready if allowed_comment(c,settings)][-60:]:
-                        ipc.send(['script-message','nico-comment',c.text,c.color])
+                        if self.win_overlay is not None:
+                            self.win_overlay.add(c.text,color=c.color)
+                        else:
+                            ipc.send(['script-message','nico-comment',c.text,c.color])
             except (OSError,ValueError):
                 if player and player.poll() is not None:return
                 elif ident==self.current and not stop.is_set():
@@ -525,6 +555,7 @@ class Worker:
                     except subprocess.TimeoutExpired:self.player.kill()
                 try:self.player.stdin.close()
                 except (OSError,ValueError):pass
+            if self.win_overlay:self.win_overlay.stop();self.win_overlay=None
             if self.ipc:self.ipc.close();self.ipc=None
             if getattr(self,'pipe_path',None):
                 self.pipe_path.unlink(missing_ok=True);self.pipe_path=None

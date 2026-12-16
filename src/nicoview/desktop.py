@@ -349,6 +349,16 @@ def _icon_from_image_bytes(raw):
     except Exception:
         return None
 
+def _image_candidates(image_url):
+    """Deduplicated tuple of non-empty candidate URLs (thumbnail -> icon)."""
+    if not image_url:
+        return ()
+    if isinstance(image_url, str):
+        return (image_url,) if image_url.strip() else ()
+    if isinstance(image_url, (list, tuple)):
+        return tuple(dict.fromkeys(u for u in image_url if isinstance(u, str) and u.strip()))
+    return ()
+
 class WindowsNotification:
     """Windows standard notification with an optional program thumbnail.
 
@@ -370,13 +380,15 @@ class WindowsNotification:
             if not title and not body: return False
             try: group=float(settings.get('notification_group_seconds',5) or 0)
             except (TypeError,ValueError): group=0
+            candidates=_image_candidates(image_url)
+            image_key=candidates if len(candidates)>1 else (candidates[0] if candidates else None)
             with self._lock:
                 current=time.monotonic()
                 if group>0 and self._last is not None:
                     last_title,last_body,last_image,last_at,last_launch=(self._last+(None,))[:5]
-                    if (title,body,image_url,launch)==(last_title,last_body,last_image,last_launch) and current-last_at<group: return False
-                self._last=(title,body,image_url,current,launch)
-            args=(title,body,image_url,launch) if launch else (title,body,image_url)
+                    if (title,body,image_key,launch)==(last_title,last_body,last_image,last_launch) and current-last_at<group: return False
+                self._last=(title,body,image_key,current,launch)
+            args=(title,body,image_key,launch) if launch else (title,body,image_key)
             threading.Thread(target=self._deliver,args=args,daemon=True,name='windows-notification').start()
             return True
         except Exception:
@@ -384,8 +396,10 @@ class WindowsNotification:
     @staticmethod
     def _deliver(title,body,image_url=None,launch=None):
         image_path=None;image_bytes=None
-        if image_url:
-            image_path,image_bytes=_thumbnail_file(image_url)
+        for url in _image_candidates(image_url):
+            image_path,image_bytes=_thumbnail_file(url)
+            if image_path is not None:
+                break
         if image_path is not None:
             if _show_winrt_toast(title,body,image_path,hero=True,launch=launch):return True
         elif _show_winrt_toast(title,body,_app_icon_path(),launch=launch):

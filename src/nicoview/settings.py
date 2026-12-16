@@ -3,7 +3,7 @@ import json
 import math
 from pathlib import Path
 
-DEFAULTS = {'font':'Meiryo','size':28,'delay':0.0,'enabled':True,'player_path':'','ffmpeg_path':'',
+DEFAULTS = {'font':'Meiryo','size':28,'delay':0.0,'enabled':True,'comment_renderer':'overlay','player_path':'','ffmpeg_path':'',
  'svp_enabled':False,'svp_player_path':'','fps':120,'theme':'dark','ui_scale':100,'volume':100,'muted':False,
  'quality':'best','language':'ja','ng_words':[],'ng_users':[],'comment_offset':0.0,'recording_dir':'',
  'max_jobs':16,'reconnect':True,'inhibit_sleep':False,'startup':False,'tray':False,
@@ -28,6 +28,7 @@ KICK_VIDEO_RENDERERS=('keep','madvr','mpcvr')
 KICK_SVP_MODES=('keep','first','all','off')
 KICK_SVP_FILTERS=('avisynth','vapoursynth')
 KICK_COMMENT_RENDERERS=('overlay','ass')
+COMMENT_RENDERERS=('overlay','osd')
 KICK_COMMENT_MODES=('flow','bottom')
 TWITCASTING_QUALITIES=('high','medium','low')
 
@@ -67,6 +68,7 @@ def clean_settings(values, fonts=None):
     if values.get('kick_svp_mode') in KICK_SVP_MODES: result['kick_svp_mode']=values['kick_svp_mode']
     if values.get('kick_svp_filter') in KICK_SVP_FILTERS: result['kick_svp_filter']=values['kick_svp_filter']
     if values.get('kick_comment_renderer') in KICK_COMMENT_RENDERERS: result['kick_comment_renderer']=values['kick_comment_renderer']
+    if values.get('comment_renderer') in COMMENT_RENDERERS: result['comment_renderer']=values['comment_renderer']
     if values.get('kick_comment_mode') in KICK_COMMENT_MODES: result['kick_comment_mode']=values['kick_comment_mode']
     if values.get('twitcasting_quality') in TWITCASTING_QUALITIES: result['twitcasting_quality']=values['twitcasting_quality']
     lang=values.get('kick_default_language')

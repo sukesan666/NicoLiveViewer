@@ -29,6 +29,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import parse_qsl, quote, unquote, urlencode, urlparse, urlunparse
 
+from .kick_overlay import Win32CommentOverlay, mpv_overlay_settings, use_win32_overlay
 from .playback import asset_path, build_player_args
 from .player_ipc import PlayerIPC
 
@@ -136,9 +137,19 @@ def parse_stream_payload(user, payload, preferred_quality='high'):
         if author:
             break
     title = _text(movie.get('title') or movie.get('subtitle') or payload.get('title'), 500)
-    return {'platform': 'twitcasting', 'user': user, 'author': author or user,
-            'title': title, 'movie_id': movie_id, 'quality': quality,
-            'hls_url': hls_url, 'state': 'playing', 'comments_visible': True}
+    stream = {'platform': 'twitcasting', 'user': user, 'author': author or user,
+              'title': title, 'movie_id': movie_id, 'quality': quality,
+              'hls_url': hls_url, 'state': 'playing', 'comments_visible': True}
+    thumb = (_image_url(movie.get('small_thumbnail'))
+             or _image_url(movie.get('large_thumbnail'))
+             or _image_url(movie.get('thumbnail')))
+    caster = payload.get('broadcaster') if isinstance(payload.get('broadcaster'), dict) else {}
+    icon = _image_url(caster.get('image')) or _image_url(movie.get('author_image'))
+    if thumb:
+        stream['thumbnail'] = thumb
+    if icon:
+        stream['icon'] = icon
+    return stream
 
 
 def parse_comment_payload(payload):
@@ -653,6 +664,7 @@ class TwitCastingPlayer:
         self._seen_comment_ids = []
         self._comment_generation = 0
         self._comment_socket = None
+        self._win_overlay = None
         self._pipe_path = None
         self._threads = []
 
@@ -690,6 +702,7 @@ class TwitCastingPlayer:
         self.stream['items_visible'] = self.items_visible
         if not self.items_visible:
             self._gift_overlay.clear()
+        self._sync_win_overlay()
         self._send_config()
 
     def set_comments_visible(self, visible):
@@ -697,6 +710,8 @@ class TwitCastingPlayer:
         self.stream['comments_visible'] = self.comments_visible
         self._send_config()
         if not self.comments_visible:
+            if self._win_overlay is not None:
+                self._win_overlay.clear()
             self._send_ipc(['script-message', 'nico-clear'])
 
     def toggle_comments(self):
@@ -728,10 +743,29 @@ class TwitCastingPlayer:
         except (OSError, ValueError):
             return False
 
+    def _sync_win_overlay(self):
+        want = (use_win32_overlay(self.settings)
+                and self.process is not None
+                and self.process.poll() is None)
+        if want:
+            ov_cfg = mpv_overlay_settings(self.settings)
+            if self._win_overlay is None:
+                self._win_overlay = Win32CommentOverlay(
+                    self.process.pid, ov_cfg,
+                    is_alive=lambda: self.process is not None and self.process.poll() is None)
+                self._win_overlay.start()
+            else:
+                self._win_overlay.configure(ov_cfg)
+            if not self.comments_visible:
+                self._win_overlay.clear()
+        elif self._win_overlay is not None:
+            self._win_overlay.stop()
+            self._win_overlay = None
+
     def _send_config(self):
         config = {'font': self.settings.get('font', 'Meiryo'),
                   'size': self.settings.get('size', 28),
-                  'enabled': self.comments_visible,
+                  'enabled': self.comments_visible and self._win_overlay is None,
                   'fps': self.settings.get('fps', 120)}
         self._send_ipc(['script-message', 'nico-config',
                         json.dumps(config, ensure_ascii=False)])
@@ -758,6 +792,7 @@ class TwitCastingPlayer:
         self._send_ipc(['observe_property', 103, 'idle-active'])
         # Script registration completes asynchronously after player startup.
         self._stop.wait(0.3)
+        self._sync_win_overlay()
         self._send_config()
 
     def _osd_size(self):
@@ -777,6 +812,9 @@ class TwitCastingPlayer:
 
     def _close_player(self):
         self._gift_overlay.clear()
+        ov, self._win_overlay = self._win_overlay, None
+        if ov is not None:
+            ov.stop()
         sock, self._comment_socket = self._comment_socket, None
         if sock is not None:
             try:
@@ -987,7 +1025,10 @@ class TwitCastingPlayer:
 
     def _send_comment(self, text):
         if not self._stop.is_set() and self.comments_visible:
-            self._send_ipc(['script-message', 'nico-comment', text, 'FFFFFF'])
+            if self._win_overlay is not None:
+                self._win_overlay.add(text, color='FFFFFF')
+            else:
+                self._send_ipc(['script-message', 'nico-comment', text, 'FFFFFF'])
 
 
 # --- Stage 3: discovery via the official API v2 ---------------------------
@@ -1727,6 +1768,9 @@ def parse_supporting_payload(payload):
                  'author': _text(user.get('name'), 200) or screen_id}
         if bool(user.get('is_live')):
             entry['is_live'] = True
+        icon = _image_url(user.get('image'))
+        if icon:
+            entry['icon'] = icon
         users.append(entry)
     return users
 

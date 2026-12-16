@@ -951,6 +951,8 @@ ENGLISH = {
     'ログイン窓を開く': 'Open login window',
     '番組を探す（API設定）を開く': 'Open Find streams (API settings)',
     'ツイキャスはライブ配信の再生・コメント・アイテム表示・通知に対応しています（録画・アーカイブ・合言葉・メンバー限定は対象外）。\nコメントのフォント・文字サイズ・NG設定は一般設定と共通です。': 'TwitCasting supports live playback, comments, item display, and notifications (recording, archives, password-protected, and members-only streams are excluded).\nComment font, size, and NG lists are shared with general settings.',
+    'NicoJK方式 オーバーレイ描画（共通・推奨）': 'NicoJK-style overlay rendering (unified, recommended)',
+    'mpv 内蔵 OSD（従来方式）': 'mpv built-in OSD (legacy)',
 }
 
 # Only application messages use tr(); titles and user content are shown directly.

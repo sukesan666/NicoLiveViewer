@@ -83,6 +83,10 @@ class SettingsDialog(_SettingsBase):
         self._choice(pages[tr('再生・コメント')],'ui_scale',tr('画面の拡大率 ％（再起動後に適用）'),tuple(str(n) for n in range(100,251,10)))
         self._font(pages[tr('再生・コメント')],'font',tr('コメントのフォント'))
         self._check(pages[tr('再生・コメント')],'enabled',tr('コメントを表示'))
+        self._mapped_choice(pages[tr('再生・コメント')],'comment_renderer',tr('コメントの描画方式'),{
+            'overlay':tr('NicoJK方式 オーバーレイ描画（共通・推奨）'),
+            'osd':tr('mpv 内蔵 OSD（従来方式）'),
+        })
         self._slider(pages[tr('再生・コメント')],'delay',tr('コメント受信待機 秒'),0,30,.5)
         self._slider(pages[tr('再生・コメント')],'size',tr('文字サイズ'),12,96)
         self._slider(pages[tr('再生・コメント')],'fps',tr('コメント FPS'),1,240)
@@ -235,7 +239,7 @@ class KickSettingsDialog(_SettingsBase):
         self._slider(page,'kick_comment_size',tr('文字サイズ'),12,120)
         self._slider(page,'kick_comment_fps',tr('コメント FPS'),1,240)
         self._mapped_choice(page,'kick_comment_renderer',tr('コメントの描画方式'),{
-            'overlay':tr('オーバーレイ描画（ニコ生方式・推奨）'),
+            'overlay':tr('NicoJK方式 オーバーレイ描画（共通・推奨）'),
             'ass':tr('MPC-BE ASS字幕（従来方式）'),
         })
         self._mapped_choice(page,'kick_comment_mode',tr('コメントの表示方法'),{

@@ -234,8 +234,8 @@ class StudioApp:
         self.all_tree=all_frame.tree
         for key,label,width in [('badge',tr('種別'),90),('author',tr('配信者'),200),
                                 ('title',tr('番組'),470),('state',tr('状態'),180)]:
-            self.all_tree.heading(key,text=label)
-            self.all_tree.column(key,width=width,minwidth=60,stretch=key=='title')
+            self.all_tree.heading(key,text=label,anchor='w')
+            self.all_tree.column(key,width=width,minwidth=60,stretch=key=='title',anchor='w')
         self.all_tree.bind('<Double-1>',self._all_double_click)
         self.all_tree.bind('<Button-3>',self._all_context)
         body=ttk.Frame(self.platform_book,padding=24)
@@ -255,7 +255,7 @@ class StudioApp:
         frame.pack(fill='x')
         self.tree=frame.tree
         for key,label,width in [('badge',tr('種別'),80),('mode',tr('操作'),110),('title',tr('番組'),470),('state',tr('状態'),245)]:
-            self.tree.heading(key,text=label);self.tree.column(key,width=width,minwidth=70,stretch=key!='mode')
+            self.tree.heading(key,text=label,anchor='w');self.tree.column(key,width=width,minwidth=70,stretch=key!='mode',anchor='w')
         self.tree.bind('<<TreeviewSelect>>',lambda e:self.refresh_selection())
         def job_context(event):
             row=self.tree.identify_row(event.y)
@@ -621,6 +621,12 @@ class StudioApp:
         if job['post'] and not job['post'].closed:job['post'].window.lift();return
         job['post']=PostWindow(self.root,job['controller'],job['controller'].current,job['url'])
 
+    @staticmethod
+    def _notify_images(*urls):
+        """Ordered unique image URLs (thumbnail -> broadcaster icon -> app icon)."""
+        picked=tuple(dict.fromkeys(u for u in urls if isinstance(u,str) and u.strip()))
+        return picked if len(picked)>1 else (picked[0] if picked else None)
+
     def notify_windows(self,title,body='',image_url=None,launch=None):
         # Playback/recording toasts pass the program thumbnail; every other
         # toast passes None and shows the app icon instead. Kick live-start
@@ -661,9 +667,10 @@ class StudioApp:
             # stop, errors); only a recording that ended on its own is a
             # recording completion/interruption worth a toast.
             if job['mode'] in ('record','both') and not job['preview'] and not job['manual_stop'] and (event.get('ok') or not job['error']):
+                prog=job.get('program') or {}
                 self.notify_windows(tr('録画が完了しました') if event.get('ok') else tr('録画が中断しました'),
                     f"{job['title']}\n{Path(job['recording_path']).name}" if job.get('recording_path') else job['title'],
-                    image_url=(job.get('program') or {}).get('thumbnail') or None)
+                    image_url=self._notify_images(prog.get('thumbnail'),prog.get('icon')))
         elif kind=='player_closed':
             job['manual_stop']=True;job['restart_pending']=False;job['post_ready']=False;job['state']=tr('終了',context='state')
         elif kind=='comment_status':job['comment_status']=text
@@ -697,11 +704,13 @@ class StudioApp:
                 # way as manual starts, so it toasts here too (with the
                 # program thumbnail). Reconnects show the app icon.
                 started={'play':tr('再生を開始しました'),'record':tr('録画を開始しました'),'both':tr('再生＋録画を開始しました')}
+                prog=job.get('program') or {}
                 if was_ready:
-                    self.notify_windows(tr('再接続しました'),job['title'])
+                    self.notify_windows(tr('再接続しました'),job['title'],
+                                        image_url=self._notify_images(prog.get('thumbnail'),prog.get('icon')))
                 else:
                     self.notify_windows(started.get(job['mode'],tr('開始しました')),job['title'],
-                                        image_url=(job.get('program') or {}).get('thumbnail') or None)
+                                        image_url=self._notify_images(prog.get('thumbnail'),prog.get('icon')))
             if job['schedule_id']:
                 self.scheduler.ack(job['schedule_id'],True,tr('実行中'),job['program']);self.save_state();self.refresh_reservations()
                 self.sound.notify(job['mode'],self.settings)
@@ -823,7 +832,7 @@ class StudioApp:
                     self.notify_windows(
                         tr('Kickで配信が始まりました'),
                         f"{data.get('author','')}\n{data.get('title','')}",
-                        image_url=data.get('thumbnail') or data.get('icon') or None,
+                        image_url=self._notify_images(data.get('thumbnail'),data.get('icon')),
                         launch='nicoview://kick/'+data['slug'])
                 # Only this streamer changed: update its row instead of
                 # re-reading every followed page and reconnecting the watcher.
@@ -973,7 +982,7 @@ class StudioApp:
                 from .catalog import Catalog
                 catalog=Catalog(cookies)
                 info=catalog.program(program['url'])
-                for k in ('title','author','thumbnail'):
+                for k in ('title','author','thumbnail','icon'):
                     if info.get(k):enriched[k]=info[k]
             except Exception:pass
             finally:
@@ -995,7 +1004,7 @@ class StudioApp:
         author=str(program.get('author') or '').strip()
         body=f'{author}\n{title}' if author and author not in title else title
         self.notify_windows(titles.get(category,tr('配信が始まりました')),body,
-                            image_url=program.get('thumbnail') or program.get('icon') or None)
+                            image_url=self._notify_images(program.get('thumbnail'),program.get('icon')))
 
     def ensure_webpush(self):
         if self.closed or self.closing:return
@@ -1300,8 +1309,14 @@ class StudioApp:
         player.start()
         if self.twitcasting_panel:self.twitcasting_panel.refresh()
         self.status.set(tr('ツイキャスの再生を開始しました: {0}').format(stream.get('author',user))[:300])
+        user_key=user.casefold()
+        sup=next((e for e in self.twitcasting_supporting if str(e.get('user','')).casefold()==user_key),{})
+        disc_rows=(getattr(getattr(self.twitcasting_panel,'discovery_window',None),'_discovery_rows',None) or [])
+        disc=next((r for r in disc_rows if str(r.get('user','')).casefold()==user_key),{})
         self.notify_windows(tr('ツイキャスの再生を開始しました'),
-                            f"{stream.get('author',user)}\n{stream.get('title','')}")
+                            f"{stream.get('author',user)}\n{stream.get('title','')}",
+                            image_url=self._notify_images(stream.get('thumbnail'),disc.get('thumbnail'),
+                                                          stream.get('icon'),disc.get('icon'),sup.get('icon')))
         self.update_sleep();self.refresh_all_list()
 
     TWITCASTING_PLAYER_MESSAGES={
@@ -1465,9 +1480,12 @@ class StudioApp:
         if not user:return
         user_key=user.casefold()
         changed=False
+        matched_icon=''
         for entry in self.twitcasting_supporting:
             if ((row_uid and entry.get('user_id')==row_uid)
                     or (entry.get('user') and entry['user'].casefold()==user_key)):
+                if entry.get('icon'):
+                    matched_icon=entry['icon']
                 if not entry.get('is_live'):
                     entry['is_live']=True;changed=True
                 if row.get('title') and entry.get('title')!=row['title']:
@@ -1482,7 +1500,7 @@ class StudioApp:
         self.notify_windows(
             tr('ツイキャスで配信が始まりました'),
             f"{row.get('author','') or user}\n{row.get('title','')}",
-            image_url=row.get('thumbnail') or row.get('icon') or None,
+            image_url=self._notify_images(row.get('thumbnail'),row.get('icon'),matched_icon),
             launch='nicoview://twitcasting/'+user)
 
     def twitcasting_catch_up(self,disconnected_at):
@@ -1609,7 +1627,7 @@ class StudioApp:
         self.status.set(msg[:300])
         self.notify_windows(tr('Kickの再生を開始しました'),
                             f"{stream.get('author','')}\n{stream.get('title','')}",
-                            image_url=stream.get('thumbnail') or stream.get('icon') or None)
+                            image_url=self._notify_images(stream.get('thumbnail'),stream.get('icon')))
         self.update_sleep();self.refresh_all_list()
 
     KICK_PLAYER_MESSAGES={
@@ -2073,7 +2091,7 @@ class StudioApp:
             frame=ttk.Frame(book);book.add(frame,text=label);tabs.append(frame)
         reserved=ScrollableTree(tabs[0],columns=('start','mode','title','source','state'),show='headings')
         self.reservations_tree=reserved.tree
-        for k,title,width in [('start',tr('開始予定'),130),('mode',tr('動作'),90),('title',tr('番組・ユーザー'),310),('source',tr('予約元'),160),('state',tr('状態'),220)]:self.reservations_tree.heading(k,text=title,command=lambda col=k:self.sort_reservations(col));self.reservations_tree.column(k,width=width)
+        for k,title,width in [('start',tr('開始予定'),130),('mode',tr('動作'),90),('title',tr('番組・ユーザー'),310),('source',tr('予約元'),160),('state',tr('状態'),220)]:self.reservations_tree.heading(k,text=title,anchor='w',command=lambda col=k:self.sort_reservations(col));self.reservations_tree.column(k,width=width,anchor='w')
         reserved.pack(fill='both',expand=True)
         ttk.Button(reservation_actions,text=tr('予約を追加'),command=self.open_schedule_picker).pack(side='left')
         def remove():
@@ -2112,7 +2130,7 @@ class StudioApp:
         show_actions()
         executed=ScrollableTree(tabs[1],columns=('time','title','source','status'),show='headings')
         self.execution_tree=executed.tree
-        for k,title,width in [('time',tr('実行日時'),140),('title',tr('番組'),350),('source',tr('予約元・実行元'),160),('status',tr('結果'),230)]:self.execution_tree.heading(k,text=title,command=lambda col=k:self.sort_executions(col));self.execution_tree.column(k,width=width)
+        for k,title,width in [('time',tr('実行日時'),140),('title',tr('番組'),350),('source',tr('予約元・実行元'),160),('status',tr('結果'),230)]:self.execution_tree.heading(k,text=title,anchor='w',command=lambda col=k:self.sort_executions(col));self.execution_tree.column(k,width=width,anchor='w')
         def execution_context(event):
             row=self.execution_tree.identify_row(event.y)
             if not row:return
@@ -2201,7 +2219,7 @@ class StudioApp:
         content=zoom_container(top,always=True)
         listing=ScrollableTree(content,columns=('title','position','date'),show='headings',selectmode='browse')
         tree=listing.tree
-        for key,label,width in [('title',tr('番組'),500),('position',tr('再開位置'),100),('date',tr('最終視聴'),160)]:tree.heading(key,text=label);tree.column(key,width=width)
+        for key,label,width,align in [('title',tr('番組'),500,'w'),('position',tr('再開位置'),100,'e'),('date',tr('最終視聴'),160,'w')]:tree.heading(key,text=label,anchor=align);tree.column(key,width=width,anchor=align)
         listing.pack(fill='both',expand=True,padx=16,pady=16)
         rows=copy.deepcopy(self.history)
         for i,h in enumerate(rows):

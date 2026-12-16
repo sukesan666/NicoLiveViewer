@@ -1419,3 +1419,32 @@ class QualityAndSettingsTests(unittest.TestCase):
             finally:
                 app.closed = True
                 root.destroy()
+
+    def test_notification_image_fallback_thumbnail_to_icon_to_app_icon(self):
+        from unittest import mock
+        from nicoview import desktop
+
+        shown = []
+
+        def fake_toast(title, body, image_path=None, hero=False, launch=None):
+            shown.append((image_path, hero))
+            return True
+
+        # 1) thumbnail fails download -> falls back to broadcaster icon
+        def fake_thumb(url):
+            if url == 'https://thumb.invalid/1.jpg':
+                return None, None
+            return Path('C:/fake/broadcaster.jpg'), b'img'
+
+        with mock.patch.object(desktop, '_thumbnail_file', side_effect=fake_thumb), \
+             mock.patch.object(desktop, '_show_winrt_toast', side_effect=fake_toast), \
+             mock.patch.object(desktop, '_app_icon_path', return_value=Path('C:/fake/studio.ico')):
+            desktop.WindowsNotification._deliver(
+                'T', 'B', ('https://thumb.invalid/1.jpg', 'https://icon.valid/u.jpg'))
+            self.assertEqual(shown[-1], (Path('C:/fake/broadcaster.jpg'), True))
+
+            # 2) both thumbnail and broadcaster icon fail -> falls back to app icon
+            with mock.patch.object(desktop, '_thumbnail_file', return_value=(None, None)):
+                desktop.WindowsNotification._deliver(
+                    'T', 'B', ('https://thumb.invalid/1.jpg', 'https://icon.invalid/u.jpg'))
+                self.assertEqual(shown[-1], (Path('C:/fake/studio.ico'), False))
