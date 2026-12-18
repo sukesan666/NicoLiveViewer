@@ -25,18 +25,31 @@ def safe_name(value):
 
 
 class Recording:
-    def __init__(self,root,metadata):
+    def __init__(self,root,metadata,comments_only=False):
         now=datetime.now()
         folder=Path(root or str(Path.home()/'Videos'/'NicoLive Studio'))/safe_name(metadata.get('author','配信者不明'))/(era_date(now)+f' {now:%H時%M分%S秒} '+safe_name(metadata.get('title','番組'))+' '+uuid.uuid4().hex[:6])
         folder.mkdir(parents=True,exist_ok=True)
-        if shutil.disk_usage(folder).free<256*1024*1024:raise ValueError('録画先の空き容量が不足しています（256MB以上必要です）。')
-        base='video'
-        self.path=folder/(base+'.partial.ts')
-        self.metadata_path=self.path.with_suffix('.metadata.json')
-        self.comment_path=self.path.with_suffix('.comments.jsonl')
-        self.video=self.path.open('xb');self.comments=self.comment_path.open('x',encoding='utf-8')
-        self.lock=threading.RLock();self.closed=False;self.ids=set();self.bytes=0;self.started=time.monotonic()
+        self.comments_only=bool(comments_only)
+        if self.comments_only:
+            # Comments only: no video file, and only a small disk reserve.
+            if shutil.disk_usage(folder).free<16*1024*1024:raise ValueError('録画先の空き容量が不足しています（16MB以上必要です）。')
+            self.path=folder/'comments.partial.jsonl'
+            self.metadata_path=folder/'comments.metadata.json'
+            self.comment_path=self.path
+            self.video=None;self.comments=self.comment_path.open('x',encoding='utf-8')
+        else:
+            if shutil.disk_usage(folder).free<256*1024*1024:raise ValueError('録画先の空き容量が不足しています（256MB以上必要です）。')
+            base='video'
+            self.path=folder/(base+'.partial.ts')
+            self.metadata_path=self.path.with_suffix('.metadata.json')
+            self.comment_path=self.path.with_suffix('.comments.jsonl')
+            self.video=self.path.open('xb');self.comments=self.comment_path.open('x',encoding='utf-8')
+        self.lock=threading.RLock();self.closed=False;self.ids=set();self.bytes=0;self.comment_count=0;self.started=time.monotonic()
         self.metadata={k:str(metadata.get(k,''))[:2000] for k in ('id','url','title','author','provider')}
+        if self.comments_only:
+            # Positions are seconds from the program's beginTime, for live and timeshift alike.
+            self.metadata.update(kind='comments',position_base='program_begin',
+                                 begin_time=_epoch(metadata.get('begin_time')),open_time=_epoch(metadata.get('open_time')),comment_count=0)
         self.metadata.update(state='recording',created=datetime.now().astimezone().isoformat(),path=str(self.path))
         self._metadata()
 
@@ -46,12 +59,12 @@ class Recording:
 
     def flush(self):
         with self.lock:
-            if self.closed:return
+            if self.closed or self.video is None:return
             self.video.flush()
 
     def write(self,data):
         with self.lock:
-            if self.closed:return
+            if self.closed or self.video is None:return
             if self.bytes//(8*1024*1024)!=(self.bytes+len(data))//(8*1024*1024) and shutil.disk_usage(self.path.parent).free<64*1024*1024:
                 raise ValueError('録画先の空き容量が不足しています。')
             self.video.write(data);self.bytes+=len(data)
@@ -63,12 +76,25 @@ class Recording:
             self.ids.add(comment.id)
             row=asdict(comment);row.pop('received_at',None);row['position']=max(0,float(position))
             self.comments.write(json.dumps(row,ensure_ascii=False)+'\n');self.comments.flush()
+            self.comment_count+=1
 
     def finish(self,complete=False):
         with self.lock:
             if self.closed:return
             self.closed=True
-            for f in (self.video,self.comments):f.flush();os.fsync(f.fileno());f.close()
+            for f in (self.video,self.comments):
+                if f is None:continue
+                f.flush();os.fsync(f.fileno());f.close()
+            if self.comments_only:
+                complete=complete and self.comment_count>0
+                if complete:
+                    target=self.path.with_name('comments.jsonl')
+                    self.path.rename(target);self.path=target;self.comment_path=target
+                    self.metadata.update(state='complete',path=str(target))
+                else:self.metadata.update(state='interrupted',path=str(self.path))
+                self.metadata.update(comment_count=self.comment_count,bytes=self.bytes,elapsed=round(time.monotonic()-self.started,3))
+                self._metadata()
+                return
             complete=complete and self.bytes>0
             if complete:
                 target=self.path.with_name(self.path.name.replace('.partial.ts','.ts'))
@@ -80,6 +106,13 @@ class Recording:
             else:self.metadata.update(state='interrupted',path=str(self.path))
             self.metadata.update(bytes=self.bytes,elapsed=round(time.monotonic()-self.started,3))
             self._metadata()
+
+
+def _epoch(value):
+    try:value=float(value)
+    except (TypeError,ValueError):return 0
+    if value!=value or value in (float('inf'),float('-inf')):return 0
+    return int(value) if value.is_integer() else value
 
 
 def parse_ts_info(stderr_text):
