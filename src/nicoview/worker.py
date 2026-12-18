@@ -533,8 +533,10 @@ class Worker:
             if self.mode in ('record','both'):
                 if self.record_scope=='comments':
                     with self.pending_lock:
+                        info=message.get('program_info')
+                        info={k:str(v)[:300] for k,v in info.items() if k in ('channel_id','work_title','episode')} if isinstance(info,dict) else {}
                         self.recording=Recording(self.settings.get('recording_dir',''),
-                                                 dict(metadata,begin_time=self.begin_time,open_time=self.open_time),comments_only=True)
+                                                 dict(metadata,begin_time=self.begin_time,open_time=self.open_time,**info),comments_only=True)
                         for c,position in self.pending_comments:self.recording.add_comment(c,position)
                         self.pending_comments=[]
                 else:self.recording=Recording(self.settings.get('recording_dir',''),metadata)

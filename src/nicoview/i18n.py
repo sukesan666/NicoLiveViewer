@@ -981,6 +981,10 @@ ENGLISH = {
     '番組の放送が終了しました。残りのコメントを受信しています…': 'The program has ended. Receiving the remaining comments…',
     'コメントの接続が終了しました。': 'The comment connection ended.',
     'コメントを取得できませんでした。視聴権限があるか確認してください。': 'Could not get comments. Check that you have permission to watch.',
+    'チャンネルのアニメのコメントを毎日自動保存': 'Auto-save channel anime comments daily',
+    'アニメ上映会のコメントを毎日3時の検索で自動予約します。': 'Anime screening comments will be reserved by the daily 3:00 search.',
+    'アニメ上映会のコメント（毎日自動）': 'Anime screening comments (daily, automatic)',
+    'コメントだけの保存は録画として予約してください。': 'Reserve comments-only saving as a recording.',
 }
 
 # Only application messages use tr(); titles and user content are shown directly.

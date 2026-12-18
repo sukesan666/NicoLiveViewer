@@ -32,6 +32,48 @@ def reservation_key(item):
 JST=timezone(timedelta(hours=9))
 SEARCH_CALENDAR='daily-03-jst'
 
+ANIME_TAG='アニメ'
+ANIME_RULE_TITLE='アニメ上映会のコメント（毎日自動）'
+# Anime episodes air as official programs whose title ends in 上映会
+# (「11話上映会」「1～11話振り返り上映会」).  The strict form also needs an
+# episode marker; titles are NFKC-normalized first, so ～ becomes ~.
+ANIME_SCREENING=re.compile(r'上映会$')
+ANIME_EPISODE=re.compile(r'(\d+(?:[~〜-]\d+)?話|[一二三四五六七八九十]+枚目|request\s*\d+\.?)\s*(?:振り返り)?上映会$',re.IGNORECASE)
+
+
+def _channel(value):
+    text=str(value or '').strip()
+    if re.fullmatch(r'[0-9]+',text):text='ch'+text
+    return text if re.fullmatch(r'ch[0-9]+',text) else ''
+
+
+def anime_episode(title):
+    """Episode text of an anime screening title ('11話', '1~11話'), or ''."""
+    m=ANIME_EPISODE.search(unicodedata.normalize('NFKC',str(title or '')).strip())
+    return m.group(1) if m else ''
+
+
+def is_anime_screening(program,rule):
+    """An official anime episode screening on a work channel (design 3.3)."""
+    channel=_channel(program.get('channel_id'))
+    if not channel:return False
+    title=unicodedata.normalize('NFKC',str(program.get('title') or '')).strip()
+    if not (ANIME_EPISODE if rule.get('anime_strict') else ANIME_SCREENING).search(title):return False
+    folded=keyword_text(title)
+    if any(keyword_text(k) and keyword_text(k) in folded for k in rule.get('exclude_keywords') or ()):return False
+    channels=rule.get('channel_ids') or []
+    return not channels or channel in channels
+
+
+def _text_list(value,check=None,limit=100):
+    if not isinstance(value,(list,tuple)):return []
+    result=[]
+    for item in value[:limit]:
+        text=str(item).strip()[:100] if isinstance(item,(str,int)) and not isinstance(item,bool) else ''
+        if check:text=check(text)
+        if text and text not in result:result.append(text)
+    return result
+
 
 def next_official_search(now, inclusive=False):
     """Next daily 03:00 in fixed Japan time, independent of host TZ."""
@@ -88,6 +130,9 @@ class Scheduler:
                     if matched:r['source']=matched['title']
     def add(self,program,mode,_restore=False):
         if mode not in ('play','record','both'):raise ValueError('実行方法を選択してください。')
+        record_scope=program.get('record_scope') or 'full'
+        if record_scope not in ('full','comments'):raise ValueError('実行方法を選択してください。')
+        if record_scope=='comments' and mode!='record':raise ValueError('コメントだけの保存は録画として予約してください。')
         url=program.get('url','');user=str(program.get('user_id',''))[:100]
         keyword=str(program.get('keyword','')).strip()
         official_tag=str(program.get('official_tag','')).strip()
@@ -125,6 +170,9 @@ class Scheduler:
         item['notify_user_id']=notify_user if re.fullmatch(r'[0-9]{1,20}',notify_user) else ''
         notify_channel=str(program.get('notify_channel_id') or channel_id)
         item['notify_channel_id']=notify_channel if re.fullmatch(r'ch[0-9]+',notify_channel) else ''
+        item['record_scope']=record_scope
+        for key in ('episode','work_title'):
+            if url and program.get(key):item[key]=str(program[key])[:300]
         stamp=program.get('last_push_at',0)
         item['last_push_at']=stamp if isinstance(stamp,(int,float)) and math.isfinite(stamp) and stamp>=0 else 0
         if keyword or official_tag:
@@ -144,12 +192,20 @@ class Scheduler:
             item['search_schedule']=SEARCH_CALENDAR
         if keyword:item.update(keyword=keyword,title='公式キーワード：'+keyword)
         if official_tag:item.update(official_tag=official_tag,title='公式タグ：'+official_tag)
+        if official_tag and program.get('anime_filter'):
+            # Rule extension: official tag search narrowed to anime screenings.
+            item.update(anime_filter=True,anime_strict=bool(program.get('anime_strict')),
+                        channel_ids=_text_list(program.get('channel_ids'),_channel),
+                        exclude_keywords=_text_list(program.get('exclude_keywords')),
+                        title=ANIME_RULE_TITLE if record_scope=='comments' else 'アニメ上映会（毎日自動）')
         with self.lock:
             if keyword:
                 if any(keyword_text(r.get('keyword',''))==keyword_text(keyword) and (r['mode']==mode or r['mode']=='both' or mode=='both') for r in self.records):
                     raise ValueError('このキーワードは同じ動作で登録済みです。')
             if official_tag:
-                if any(keyword_text(r.get('official_tag',''))==keyword_text(official_tag) and (r['mode']==mode or r['mode']=='both' or mode=='both') for r in self.records):
+                # Rules with another record scope (comments only vs. full) coexist.
+                if any(keyword_text(r.get('official_tag',''))==keyword_text(official_tag) and r.get('record_scope','full')==record_scope
+                       and (r['mode']==mode or r['mode']=='both' or mode=='both') for r in self.records):
                     raise ValueError('このタグは同じ動作で登録済みです。')
             key=reservation_key(item)
             if not _restore and key:
@@ -266,6 +322,7 @@ class Scheduler:
                 for program in programs:
                     if not isinstance(program,dict) or program.get('provider')!='official' or program.get('status')=='ENDED':continue
                     if rule.get('keyword') and keyword_text(rule['keyword']) not in keyword_text(program.get('title','')):continue
+                    if rule.get('anime_filter') and not is_anime_screening(program,rule):continue
                     try:url=normalize_url(program.get('url',''))
                     except ValueError:continue
                     if url in rule['seen']:continue
@@ -276,7 +333,11 @@ class Scheduler:
                     missing=wanted-occupied
                     if missing:
                         mode='both' if len(missing)==2 else next(iter(missing))
-                        try:self.add(dict(program,source=rule['title']),mode)
+                        extra={}
+                        if rule.get('record_scope','full')=='comments':
+                            extra=dict(record_scope='comments',work_title=str(program.get('author') or ''),
+                                       episode=anime_episode(program.get('title')))
+                        try:self.add(dict(program,source=rule['title'],**extra),mode)
                         except ValueError:
                             if len(self.records)>=500:
                                 full=True;break
@@ -286,7 +347,7 @@ class Scheduler:
                         else:
                             added+=1
                             added_programs.append({'title':str(program.get('title') or url)[:300],
-                                                   'mode':mode,'thumbnail':_thumbnail_url(program.get('thumbnail')),
+                                                   'mode':mode,'record_scope':extra.get('record_scope','full'),'thumbnail':_thumbnail_url(program.get('thumbnail')),
                                                    'icon':_thumbnail_url(program.get('icon'))})
                     rule['seen']=(rule['seen']+[url])[-2000:]
                 rule['search_next_at']=next_official_search(now)
@@ -334,8 +395,11 @@ class Scheduler:
                 'user_id': user_id,
                 'channel_id': channel_id,
                 'author': program_data.get('author') or program_data.get('user_name') or '',
-                'thumbnail': _thumbnail_url(program_data.get('thumbnail')) or r.get('thumbnail') or ''
+                'thumbnail': _thumbnail_url(program_data.get('thumbnail')) or r.get('thumbnail') or '',
+                'record_scope': r.get('record_scope','full'),
             }
+            for key in ('episode','work_title'):
+                if r.get(key):p[key]=r[key]
             with self.lock:
                 if p['start']<r.get('last_push_at',0):continue
                 r['last_push_at']=p['start']

@@ -21,7 +21,7 @@ from .desktop import SleepInhibitor, TrayIcon, NotificationSound, WindowsNotific
 from .post_window import PostWindow
 from .game_window import GameWindowHost, login_url, program_id, supported as game_supported, watch_url
 from .preferences import PreferenceStore
-from .scheduler import Scheduler, reservation_key, JST
+from .scheduler import ANIME_TAG, Scheduler, reservation_key, JST
 from .settings import clean_settings
 from .settings_ui import SettingsDialog, KickSettingsDialog, TwitCastingSettingsDialog, FirstRunGuide
 from .ui import App as LoginApp, app_dir, find_player
@@ -172,7 +172,7 @@ class StudioApp:
             with self.scheduler.lock:
                 seen_targets=set();deduped=[]
                 for r in self.scheduler.records:
-                    tkey=(reservation_key(r) or ('kw:'+r['keyword'].casefold() if r.get('keyword') else 'tag:'+r['official_tag'].casefold() if r.get('official_tag') else r['id']))
+                    tkey=(reservation_key(r) or ('kw:'+r['keyword'].casefold() if r.get('keyword') else 'tag:'+r['official_tag'].casefold()+':'+r.get('record_scope','full') if r.get('official_tag') else r['id']))
                     slots={(tkey,'play'),(tkey,'record')} if r['mode']=='both' else {(tkey,r['mode'])}
                     if not (slots & seen_targets):
                         seen_targets.update(slots);deduped.append(r)
@@ -412,6 +412,9 @@ class StudioApp:
             credentials=None if local_path or preview else self.credentials()
             controller=self.controller_factory();controller.configure(settings)
             job_options={'record_scope':record_scope} if record_scope!='full' else {}
+            if record_scope=='comments':
+                # Work and episode for matching the saved comments later (design 3.3).
+                job_options['program_info']={k:str(program[k])[:300] for k in ('channel_id','work_title','episode') if program.get(k)}
             controller.start_job(url,settings['player_path'],copy.deepcopy(credentials),
                                  settings['ffmpeg_path'],mode=mode,local_path=local_path,start_time=start_time,preview=preview,**job_options)
         except Exception as exc:
@@ -838,7 +841,7 @@ class StudioApp:
                         self.launch(program,mode,schedule_id=reservation)
             elif kind=='schedule_done':self.save_state();self.refresh_reservations()
             elif kind=='reservations_added':
-                lines=[f"{tr(MODE.get(item.get('mode'),'play'))}: {item.get('title','')}" for item in data[:3]]
+                lines=[f"{tr(mode_label(item.get('mode'),item.get('record_scope','full')))}: {item.get('title','')}" for item in data[:3]]
                 if len(data)>3:lines.append(tr('ほか{0}件').format(len(data)-3))
                 first=data[0] if data else {}
                 self.notify_windows(tr('予約を登録しました'),f"{tr('{0}件の予約を自動登録しました。').format(len(data))}\n"+'\n'.join(lines),
@@ -2123,6 +2126,14 @@ class StudioApp:
         from .discovery_ui import SchedulePicker
         SchedulePicker(self.root,self.cookies(),self.add_reservation,ffmpeg_path=self.settings['ffmpeg_path'],mode=mode,on_reservations=self.open_reservations,
                        reserved_keys=self.scheduler.keys,on_uncheck=self.remove_reservation)
+    def add_anime_comments_rule(self):
+        """Daily rule: save only the comments of official anime screenings."""
+        error=self.add_reservation({'official_tag':ANIME_TAG,'record_scope':'comments','anime_filter':True},'record',show=False)
+        if not error:
+            self.status.set(tr('アニメ上映会のコメントを毎日3時の検索で自動予約します。'))
+            self.save_state();self.refresh_reservations()
+        return error
+
     def add_reservation(self,program,mode,show=True):
         """Returns '' on success (or already reserved), otherwise the error text."""
         key=reservation_key(program)
@@ -2146,7 +2157,8 @@ class StudioApp:
         tag=str(program.get('official_tag') or '').strip()
         if tag:
             wanted={'play','record'} if mode=='both' else {mode}
-            occupied={m for r in self.scheduler.snapshot() if str(r.get('official_tag') or '').strip().casefold()==tag.casefold() for m in (('play','record') if r['mode']=='both' else (r['mode'],))}
+            scope=program.get('record_scope') or 'full'
+            occupied={m for r in self.scheduler.snapshot() if str(r.get('official_tag') or '').strip().casefold()==tag.casefold() and r.get('record_scope','full')==scope for m in (('play','record') if r['mode']=='both' else (r['mode'],))}
             missing=wanted-occupied
             if not missing:
                 msg=tr('このタグは同じ動作で登録済みです。');self.status.set(msg);return msg
@@ -2187,6 +2199,7 @@ class StudioApp:
         for k,title,width in [('start',tr('開始予定'),130),('mode',tr('動作'),90),('title',tr('番組・ユーザー'),310),('source',tr('予約元'),160),('state',tr('状態'),220)]:self.reservations_tree.heading(k,text=title,anchor='w',command=lambda col=k:self.sort_reservations(col));self.reservations_tree.column(k,width=width,anchor='w')
         reserved.pack(fill='both',expand=True)
         ttk.Button(reservation_actions,text=tr('予約を追加'),command=self.open_schedule_picker).pack(side='left')
+        ttk.Button(reservation_actions,text=tr('チャンネルのアニメのコメントを毎日自動保存'),command=self.add_anime_comments_rule).pack(side='left',padx=(8,0))
         def remove():
             for ident in self.reservations_tree.selection():self.scheduler.remove(ident)
             self.save_state();self.refresh_reservations()
@@ -2273,7 +2286,7 @@ class StudioApp:
             if not source and r.get('url') and rules:
                 matched=next((rule for rule in rules if r['url'] in rule.get('seen',[])),None)
                 if matched:source=matched['title']
-            rows.append((idx,r,(start,tr(MODE[r['mode']]),r['title'],source or tr('手動'),tr(message,context='state'))))
+            rows.append((idx,r,(start,tr(mode_label(r['mode'],r.get('record_scope','full'))),r['title'],source or tr('手動'),tr(message,context='state'))))
         if col:
             cidx={'start':0,'mode':1,'title':2,'source':3,'state':4}[col]
             if col=='start':rows.sort(key=lambda item:(item[1].get('start',0) or 0,item[2][2].casefold(),item[0]),reverse=rev)

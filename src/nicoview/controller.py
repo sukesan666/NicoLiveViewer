@@ -52,11 +52,13 @@ class Controller:
     def start(self,url,player_path,credentials,ffmpeg_path='',preview=False):
         return self.start_job(url,player_path,credentials,ffmpeg_path,preview=preview)
 
-    def start_job(self,url,player_path,credentials,ffmpeg_path='',mode='play',local_path='',start_time=0,preview=False,record_scope='full'):
+    def start_job(self,url,player_path,credentials,ffmpeg_path='',mode='play',local_path='',start_time=0,preview=False,record_scope='full',program_info=None):
         if self.busy:raise RuntimeError('再生中です。先に停止してください。')
         if mode not in ('play','record','both'):raise ValueError('Invalid playback mode')
         if record_scope not in ('full','comments'):raise ValueError('Invalid record scope')
         if record_scope=='comments' and mode!='record':raise ValueError('Comments-only saving requires record mode')
+        # Only short descriptive strings for the saved metadata (comments only).
+        info={k:str(v)[:300] for k,v in (program_info or {}).items() if k in ('channel_id','work_title','episode') and isinstance(v,str) and v}
         start_time=float(start_time)
         if not math.isfinite(start_time) or start_time<0:raise ValueError('Invalid start time')
         if local_path and mode!='play':raise ValueError('Local files are playback only')
@@ -65,7 +67,7 @@ class Controller:
         try:
             self._send({'type':'start','request_id':self.current,'url':url,'player_path':player_path,
                 'credentials':credentials,'settings':self.settings,'ffmpeg_path':ffmpeg_path,'preview':preview,
-                'mode':mode,'local_path':str(local_path),'start_time':start_time,'record_scope':record_scope})
+                'mode':mode,'local_path':str(local_path),'start_time':start_time,'record_scope':record_scope,'program_info':info})
         except Exception:self.busy=False;raise
         return self.current
 

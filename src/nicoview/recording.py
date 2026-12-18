@@ -49,7 +49,11 @@ class Recording:
         if self.comments_only:
             # Positions are seconds from the program's beginTime, for live and timeshift alike.
             self.metadata.update(kind='comments',position_base='program_begin',
-                                 begin_time=_epoch(metadata.get('begin_time')),open_time=_epoch(metadata.get('open_time')),comment_count=0)
+                                 begin_time=_epoch(metadata.get('begin_time')),open_time=_epoch(metadata.get('open_time')),comment_count=0,
+                                 # For matching a save to its work and episode (the author names the work).
+                                 channel_id=str(metadata.get('channel_id',''))[:300],
+                                 work_title=str(metadata.get('work_title') or metadata.get('author',''))[:300],
+                                 episode=str(metadata.get('episode',''))[:300])
         self.metadata.update(state='recording',created=datetime.now().astimezone().isoformat(),path=str(self.path))
         self._metadata()
 
