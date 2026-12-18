@@ -182,6 +182,33 @@ class AnimeStudio(unittest.TestCase):
             del root;gc.collect()
 
 
+class DefaultAnimeRule(unittest.TestCase):
+    def start(self,store):
+        root=tk.Tk();root.withdraw()
+        with patch.object(StudioApp,'ensure_webpush'),patch.object(StudioApp,'kick_register_protocol'),patch.object(store,'migrate'):
+            app=StudioApp(root,store,FakeController,background=True)
+        rules=[r for r in app.scheduler.snapshot() if r.get('official_tag')]
+        app.shutdown();del root,app;gc.collect()
+        return rules
+
+    def test_first_start_registers_rule_and_deleting_it_sticks(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store=PreferenceStore(folder);store.save_settings({'first_run_complete':True})
+            rules=self.start(store)
+            self.assertEqual([(r['official_tag'],r['record_scope'],r['mode'],r['anime_filter']) for r in rules],[('アニメ','comments','record',True)])
+            self.assertTrue(store.load_state()['default_anime_comments_rule'])
+            self.assertEqual(len(self.start(store)),1)  # not added twice
+            state=store.load_state();state['reservations']=[];store.save_state(state)
+            self.assertEqual(self.start(store),[])  # a deleted rule stays deleted
+
+    def test_existing_user_with_rule_gets_no_duplicate(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store=PreferenceStore(folder);store.save_settings({'first_run_complete':True})
+            store.save_state({'reservations':scheduler_with((RULE,'record'),({'official_tag':'アニメ'},'play')).snapshot()})
+            rules=self.start(store)
+            self.assertEqual(sorted((r['record_scope'],r['mode']) for r in rules),[('comments','record'),('full','play')])
+
+
 class ProgramInfoMetadata(unittest.TestCase):
     def test_controller_sends_only_known_strings(self):
         c=Controller();sent=[]

@@ -178,6 +178,7 @@ class StudioApp:
                         seen_targets.update(slots);deduped.append(r)
                 if len(deduped)!=len(self.scheduler.records):
                     self.scheduler.records=deduped;self.save_state()
+            self.seed_default_rules()
             self.expire_recording_reservations()
             root.after(100,self.poll);root.after(1000,self.schedule_tick)
             self.kick_register_protocol()
@@ -2126,6 +2127,18 @@ class StudioApp:
         from .discovery_ui import SchedulePicker
         SchedulePicker(self.root,self.cookies(),self.add_reservation,ffmpeg_path=self.settings['ffmpeg_path'],mode=mode,on_reservations=self.open_reservations,
                        reserved_keys=self.scheduler.keys,on_uncheck=self.remove_reservation)
+    def seed_default_rules(self):
+        """Register the anime screening comments rule once by default.
+
+        Only the first start after this version adds it; a user who deletes
+        the rule does not get it back.
+        """
+        if self.state.get('default_anime_comments_rule'):return
+        try:self.scheduler.add({'official_tag':ANIME_TAG,'record_scope':'comments','anime_filter':True},'record')
+        except ValueError:pass  # already registered, or the reservation list is full
+        self.state['default_anime_comments_rule']=True
+        self.save_state()
+
     def add_anime_comments_rule(self):
         """Daily rule: save only the comments of official anime screenings."""
         error=self.add_reservation({'official_tag':ANIME_TAG,'record_scope':'comments','anime_filter':True},'record',show=False)
