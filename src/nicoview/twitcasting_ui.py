@@ -763,7 +763,7 @@ class TwitCastingDiscoveryWindow(ttk.Frame):
         frame = ScrollableTree(
             self,
             columns=('auto_start', 'author', 'viewers', 'comments', 'elapsed',
-                     'category', 'state'),
+                     'category', 'state', 'onair'),
             show='tree headings', selectmode='browse', height=6,
             style='TwitCastingDiscovery.Treeview')
         frame.pack(fill='both', expand=True)
@@ -776,12 +776,16 @@ class TwitCastingDiscoveryWindow(ttk.Frame):
                                   ('comments', 'コメント数', 80),
                                   ('elapsed', '経過', 70),
                                   ('category', 'カテゴリ／タグ', 200),
-                                  ('state', '状態', 130)]:
+                                  ('state', '状態', 130),
+                                  ('onair', '放送', 90)]:
             align = ('e' if key in ('viewers', 'comments', 'elapsed')
-                     else 'center' if key == 'auto_start' else 'w')
+                     else 'center' if key in ('auto_start', 'onair') else 'w')
             self.discovery_tree.heading(key, text=tr(label), anchor=align)
             self.discovery_tree.column(key, width=width, minwidth=50,
                                        stretch=key == 'category', anchor=align)
+        # Opens on the followed-users tab; _render_discovery switches.
+        self.discovery_tree.configure(
+            displaycolumns=('auto_start', 'onair', 'author'))
         enable_tree_sorting(self.discovery_tree, numeric_cols=('viewers', 'comments', 'elapsed'))
         self.discovery_tree.bind('<Button-1>', self._auto_start_click)
         self.discovery_tree.bind('<Double-1>',
@@ -1029,6 +1033,16 @@ class TwitCastingDiscoveryWindow(ttk.Frame):
         self._thumb_cancel.set()
         self._thumb_cancel = cancel = threading.Event()
         self.discovery_tree.delete(*self.discovery_tree.get_children())
+        # The followed-users tab has no live stats to show (the list is a
+        # single API read); it shows an on-air column instead. Other tabs
+        # keep their usual columns.
+        if self.discovery_type.get() == 'supporting':
+            self.discovery_tree.configure(
+                displaycolumns=('auto_start', 'onair', 'author'))
+        else:
+            self.discovery_tree.configure(
+                displaycolumns=('auto_start', 'author', 'viewers', 'comments',
+                                'elapsed', 'category', 'state'))
         for index, row in enumerate(shown):
             if row.get('protected'):
                 state = tr('合言葉付き（対象外）')
@@ -1047,15 +1061,17 @@ class TwitCastingDiscoveryWindow(ttk.Frame):
             category = row.get('category', '')
             tags = ' '.join(row.get('tags') or [])
             auto_start = ''
+            onair = ''
             if row.get('is_user'):
                 auto_start = '☑' if row['user'].casefold() in self._auto_start_users() else '☐'
+                onair = tr('● 放送中') if row.get('is_live') else '－'
             self.discovery_tree.insert(
                 '', 'end', iid=str(index), text=title,
                 values=(auto_start, row.get('author', row.get('user', '')),
                         row.get('viewers', 0), row.get('comments', 0),
                         self._elapsed_label(row),
                         ' '.join(part for part in (category, tags) if part),
-                        state))
+                        state, onair))
             image = self._discovery_images.get(row.get('thumbnail', ''))
             if image is not None:
                 self.discovery_tree.item(str(index), image=image)

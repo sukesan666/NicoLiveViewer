@@ -685,6 +685,8 @@ ENGLISH = {
     'カテゴリ／タグ': 'Category / tags',
     '配信中': 'Live',
     'オフライン': 'Offline',
+    '放送': 'On air',
+    '● 放送中': '● Live',
     'Kick 配信者名・タグ検索': 'Kick streamer / tag search',
     '人気配信を更新': 'Refresh popular',
     'Kickにログイン': 'Log in to Kick',

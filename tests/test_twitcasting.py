@@ -637,8 +637,8 @@ class TwitCastingPanelTests(unittest.TestCase):
                 + tuple(window.discovery_tree.item(i, 'values'))
                 for i in window.discovery_tree.get_children()]
         self.assertEqual(rows[0], ('雑談枠 ｜ テロップ', '', '作者1', '3', '10',
-                                   '1:01', 'talk 雑談', '配信中'))
-        self.assertEqual(rows[1][-1], '配信中・コラボ')
+                                   '1:01', 'talk 雑談', '配信中', ''))
+        self.assertEqual(rows[1][-2], '配信中・コラボ')
         window.discovery_filter.set('歌')
         window._render_discovery()
         self.assertEqual(
@@ -691,8 +691,11 @@ class FollowedUsersTabTests(unittest.TestCase):
                 + tuple(window.discovery_tree.item(i, 'values'))
                 for i in window.discovery_tree.get_children()]
         self.assertEqual([(r[0], r[1], r[2], r[-1]) for r in rows],
-                         [('配信者', '☐', '@live_user', '配信中'),
-                          ('休み中', '☐', '@off_user', 'オフライン')])
+                         [('配信者', '☐', '@live_user', '● 放送中'),
+                          ('休み中', '☐', '@off_user', '－')])
+        # Only the on-air column replaces the live stats on this tab.
+        self.assertEqual(tuple(window.discovery_tree['displaycolumns']),
+                         ('auto_start', 'onair', 'author'))
         # The 自動起動 cell (right after the name, like Kick) toggles.
         toggled = []
         self.app.settings = {'twitcasting_follow_auto_start': []}
