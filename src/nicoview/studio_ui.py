@@ -46,6 +46,11 @@ from .twitcasting import (TwitCastingApiClient, TwitCastingClient, TwitCastingEr
 from .twitcasting_ui import TwitCastingPanel, twitcasting_state_label
 
 MODE={'play':'再生','record':'録画','both':'再生＋録画'}
+
+def mode_label(mode,record_scope='full'):
+    """Display name of a job/reservation mode; comments-only saving is a record scope."""
+    if mode=='record' and record_scope=='comments':return 'コメント保存'
+    return MODE.get(mode,MODE['play'])
 STATE={'waiting':'待機','queued':'起動待ち','started':'実行済み','ended':'終了','disabled':'無効'}
 
 def protocol_command(frozen,executable,base_dir):
@@ -73,7 +78,7 @@ def clock_text(seconds):
 def object_rows(value,limit):
     return [dict(item) for item in value[:limit] if isinstance(item,dict)] if isinstance(value,list) else []
 
-def check_resources(settings,mode,active_count=0,player_count=0,local_path=''):
+def check_resources(settings,mode,active_count=0,player_count=0,local_path='',record_scope='full'):
     if active_count>=settings['max_jobs']:return False,tr('同時処理数の上限です。空きができるまで待機します。')
     if mode!='record':
         player=settings['player_path']
@@ -84,7 +89,10 @@ def check_resources(settings,mode,active_count=0,player_count=0,local_path=''):
         directory=Path(settings['recording_dir'] or Path.home()/'Videos'/'NicoLive Studio')
         try:
             directory.mkdir(parents=True,exist_ok=True)
-            if shutil.disk_usage(directory).free<512*1024*1024:return False,tr('録画先の空き容量が512MB未満です。')
+            if record_scope=='comments':
+                # Comments only: no video, so a small reserve is enough.
+                if shutil.disk_usage(directory).free<16*1024*1024:return False,tr('保存先の空き容量が16MB未満です。')
+            elif shutil.disk_usage(directory).free<512*1024*1024:return False,tr('録画先の空き容量が512MB未満です。')
             if not os.access(directory,os.W_OK):return False,tr('録画先に書き込めません。')
         except OSError:return False,tr('録画先を確認してください。')
     return True,''
@@ -216,7 +224,7 @@ class StudioApp:
         def menu(name,items):self.menu_bar.add(name,items)
         menu(tr('ファイル'),[(tr('番組URLを入力  Ctrl+L'),lambda:self.url_entry.focus_set()),(tr('録画ファイルを開く  Ctrl+O'),self.open_local),(tr('録画一覧'),self.open_library),(tr('視聴履歴'),self.open_history),(None,None),(tr('設定を書き出す'),self.export_settings),(tr('設定を読み込む'),self.import_settings),(tr('設定のバックアップを復元'),self.restore_settings),(None,None),(tr('終了'),self.quit_requested)])
         menu(tr('再生'),[(tr('一時停止・再開'),lambda:self.selected_control('pause')),(tr('再接続  F5'),self.reconnect_selected),(tr('コメント投稿'),self.open_post),(tr('ニコ生ゲームを開く'),self.open_game),(tr('ゲーム画面でログイン'),self.open_game_login),(tr('選択した番組を停止'),self.stop_selected),(tr('コメントのテスト'),self.preview)])
-        menu(tr('録画・予約'),[(tr('予約'),self.open_schedule_picker),(tr('予約と実行履歴'),self.open_reservations),(tr('入力したURLを録画'),lambda:self.launch_url('record')),(tr('入力したURLを再生＋録画'),lambda:self.launch_url('both'))])
+        menu(tr('録画・予約'),[(tr('予約'),self.open_schedule_picker),(tr('予約と実行履歴'),self.open_reservations),(tr('入力したURLを録画'),lambda:self.launch_url('record')),(tr('入力したURLを再生＋録画'),lambda:self.launch_url('both')),(tr('入力したURLのコメントだけ保存'),lambda:self.launch_url('record',record_scope='comments'))])
         menu(tr('表示'),[(tr('番組を探す'),self.open_discovery),(tr('ダーク／ライト切り替え'),self.toggle_theme),(tr('録画一覧'),self.open_library)])
         menu(tr('設定'),[(tr('設定  Ctrl+,'),self.open_settings),(tr('Kick専用設定'),self.open_kick_settings),(tr('ツイキャス専用設定'),self.open_twitcasting_settings),(tr('ログイン・アカウント'),self.show_account)])
         menu(tr('ヘルプ'),[(tr('使い方と制限'),self.help),(tr('診断情報を書き出す'),self.export_diagnostics)])
@@ -368,19 +376,24 @@ class StudioApp:
         finally:menu.grab_release()
         return 'break'
 
-    def preflight(self,program,mode,local_path=''):
+    def preflight(self,program,mode,local_path='',record_scope=None):
         active=[j for j in self.jobs.values() if j['controller'].busy]
-        return check_resources(self.settings,mode,len(active),sum(j['mode']!='record' for j in active),local_path)
+        scope=record_scope or (program or {}).get('record_scope') or 'full'
+        return check_resources(self.settings,mode,len(active),sum(j['mode']!='record' for j in active),local_path,scope)
 
-    def launch_url(self,mode='play'):
+    def launch_url(self,mode='play',record_scope='full'):
         try:url=normalize_url(self.url.get())
         except ValueError as exc:self.status.set(tr(str(exc)));return False
-        return self.launch({'url':url},mode)
+        return self.launch({'url':url},mode,record_scope=record_scope)
 
-    def launch(self,program,mode='play',local_path='',start_time=0,preview=False,schedule_id=None,replace_ident=None):
+    def launch(self,program,mode='play',local_path='',start_time=0,preview=False,schedule_id=None,replace_ident=None,record_scope=None):
         if self.closed or self.closing:return False
         program=dict(program);url=program.get('url','')
+        # Scheduled comments-only reservations carry their scope in the program.
+        record_scope=record_scope or program.get('record_scope') or 'full'
         try:
+            if record_scope not in ('full','comments') or (record_scope=='comments' and (mode!='record' or local_path or preview)):
+                raise ValueError(tr('コメントだけの保存は番組URLの録画でのみ使えます。'))
             if not local_path and not preview:url=normalize_url(url)
             run_key=('local:'+str(Path(local_path).resolve()).casefold()) if local_path else 'preview' if preview else url
             slots={'play','record'} if mode=='both' else {mode}
@@ -390,7 +403,7 @@ class StudioApp:
                 if existing.get('run_key')==run_key and slots & occupied:
                     self.tree.selection_set(existing_id)
                     raise ValueError(tr('この番組は同じ動作で実行中、または再接続待ちです。再生と録画は各1件までです。'))
-            ok,reason=self.preflight(program,mode,local_path)
+            ok,reason=self.preflight(program,mode,local_path,record_scope)
             if not ok:raise ValueError(reason)
             settings=dict(self.settings)
             first=not any(j['controller'].busy and j['mode']!='record' for j in self.jobs.values())
@@ -398,8 +411,9 @@ class StudioApp:
             settings['muted']=bool(settings['muted'] or (not first and mode!='record'))
             credentials=None if local_path or preview else self.credentials()
             controller=self.controller_factory();controller.configure(settings)
+            job_options={'record_scope':record_scope} if record_scope!='full' else {}
             controller.start_job(url,settings['player_path'],copy.deepcopy(credentials),
-                                 settings['ffmpeg_path'],mode=mode,local_path=local_path,start_time=start_time,preview=preview)
+                                 settings['ffmpeg_path'],mode=mode,local_path=local_path,start_time=start_time,preview=preview,**job_options)
         except Exception as exc:
             self.status.set(tr(str(exc))[:300])
             if 'controller' in locals():controller.close()
@@ -430,11 +444,12 @@ class StudioApp:
             'local_path':local_path,'position':start_time,'duration':0,'seekable':False,'paused':False,
             'settings':settings,'state':tr('接続中'),'post_ready':False,'post':None,'manual_stop':False,
             'retries':retries,'error':False,'completed':False,'preview':preview,'schedule_id':schedule_id,
-            'run_key':run_key,'restart_pending':False,
+            'run_key':run_key,'restart_pending':False,'record_scope':record_scope,
             'auth_snapshot':credentials,'ready':False,'ever_ready':ever_ready,'source':source,
             'disconnect_notified':disconnect_notified,'error_notified':False}
-        if self.tree.exists(ident):self.tree.item(ident,values=(tr('ニコ生'),tr(MODE[mode]),title,tr('接続中')))
-        else:self.tree.insert('',0,iid=ident,values=(tr('ニコ生'),tr(MODE[mode]),title,tr('接続中')))
+        label=tr(mode_label(mode,record_scope))
+        if self.tree.exists(ident):self.tree.item(ident,values=(tr('ニコ生'),label,title,tr('接続中')))
+        else:self.tree.insert('',0,iid=ident,values=(tr('ニコ生'),label,title,tr('接続中')))
         self.tree.selection_set(ident)
         self.status.set(tr('接続を開始しました。'));self.update_sleep()
         self.execution(self.jobs[ident],tr('開始'));self.save_state();return True
@@ -524,7 +539,7 @@ class StudioApp:
         job=self.jobs.get(ident)
         if not job or not job.get('restart_pending') or (job['manual_stop'] and not manual):return
         if job['controller'].busy:self.root.after(300,lambda:self.restart(ident,manual));return
-        if not self.launch(job['program'],job['mode'],job['local_path'],job['position'] if job['seekable'] else 0,job['preview'],job['schedule_id'],replace_ident=ident):
+        if not self.launch(job['program'],job['mode'],job['local_path'],job['position'] if job['seekable'] else 0,job['preview'],job['schedule_id'],replace_ident=ident,record_scope=job.get('record_scope','full')):
             self.finish_job_reservation(job,tr('終了'))
             self.remove_job(ident)
 
@@ -670,7 +685,10 @@ class StudioApp:
             for key in ('position','duration','paused','seekable'):
                 if key in event:job[key]=event[key]
             self.remember(job)
-        elif kind=='recording':job['recording_path']=event.get('path','');job['state']=tr('録画中') if event.get('state')=='recording' else str(event.get('state',tr('録画')))
+        elif kind=='recording':
+            job['recording_path']=event.get('path','')
+            comments_only=job.get('record_scope')=='comments'
+            job['state']=(tr('コメント保存中') if comments_only else tr('録画中')) if event.get('state')=='recording' else str(event.get('state',tr('録画')))
         elif kind=='completed':
             job['completed']=event.get('ok') is True;job['recording_path']=event.get('path',job.get('recording_path',''))
             self.execution(job,tr('完了') if event.get('ok') else tr('中断'));self.remember(job)
@@ -679,7 +697,10 @@ class StudioApp:
             # recording completion/interruption worth a toast.
             if job['mode'] in ('record','both') and not job['preview'] and not job['manual_stop'] and (event.get('ok') or not job['error']):
                 prog=job.get('program') or {}
-                self.notify_windows(tr('録画が完了しました') if event.get('ok') else tr('録画が中断しました'),
+                if job.get('record_scope')=='comments':
+                    title=tr('コメントの保存が完了しました') if event.get('ok') else tr('コメントの保存が中断しました')
+                else:title=tr('録画が完了しました') if event.get('ok') else tr('録画が中断しました')
+                self.notify_windows(title,
                     f"{job['title']}\n{Path(job['recording_path']).name}" if job.get('recording_path') else job['title'],
                     image_url=self._notify_images(prog.get('thumbnail'),prog.get('icon')))
         elif kind=='player_closed':
@@ -714,7 +735,7 @@ class StudioApp:
                 # Reservation recording reaches job_ready the same way as
                 # manual starts, so it toasts here too; reconnects also carry
                 # the program thumbnail. Playback starts are not toasted.
-                started={'play':tr('再生を開始しました'),'record':tr('録画を開始しました'),'both':tr('再生＋録画を開始しました')}
+                started={'play':tr('再生を開始しました'),'record':tr('コメントの保存を開始しました') if job.get('record_scope')=='comments' else tr('録画を開始しました'),'both':tr('再生＋録画を開始しました')}
                 prog=job.get('program') or {}
                 if was_ready:
                     self.notify_windows(tr('再接続しました'),job['title'],
@@ -752,7 +773,7 @@ class StudioApp:
                 status_text=tr('完了') if job.get('completed') else (tr('手動で終了しました。') if job.get('manual_stop') else tr('終了'))
                 self.finish_job_reservation(job,status_text)
                 self.remove_job(ident)
-        if self.tree.exists(ident):self.tree.item(ident,values=(tr('ニコ生'),tr(MODE[job['mode']]),job['title'],tr(job['state'])))
+        if self.tree.exists(ident):self.tree.item(ident,values=(tr('ニコ生'),tr(mode_label(job['mode'],job.get('record_scope','full'))),job['title'],tr(job['state'])))
         self.refresh_all_list()
         self.refresh_selection()
 

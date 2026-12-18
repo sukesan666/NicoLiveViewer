@@ -29,6 +29,11 @@ def scan_library(recording_dir,history=(),limit=2000):
                     data=json.loads(metadata.read_text(encoding='utf-8'))
                     if not isinstance(data,dict): continue
                     base=name[:-len('.metadata.json')]
+                    if data.get('kind')=='comments':
+                        # Comments-only save: no video; the sidecar itself is the item.
+                        row=_comments_row(root,Path(folder),base,data)
+                        if row: rows[str(Path(row['path']).resolve()).casefold()]=row
+                        continue
                     candidates=[Path(folder)/(base+suffix) for suffix in MEDIA_SUFFIXES]
                     path=next((p for p in candidates if p.is_file()),candidates[0])
                     if path.is_symlink(): continue
@@ -36,7 +41,7 @@ def scan_library(recording_dir,history=(),limit=2000):
                     state=str(data.get('state','unknown'))
                     if not path.is_file(): state='missing'
                     elif state=='recording': state='interrupted'
-                    rows[str(path.resolve()).casefold()]={'path':str(path),'title':str(data.get('title',base))[:500],'author':str(data.get('author',''))[:200],'state':state,'created':str(data.get('created',''))[:80],'duration':_number(data.get('elapsed',0)),'position':0,'watched':False,'comments':str(path.with_suffix('.comments.jsonl'))}
+                    rows[str(path.resolve()).casefold()]={'kind':'video','path':str(path),'title':str(data.get('title',base))[:500],'author':str(data.get('author',''))[:200],'state':state,'created':str(data.get('created',''))[:80],'duration':_number(data.get('elapsed',0)),'position':0,'watched':False,'comments':str(path.with_suffix('.comments.jsonl'))}
                 except (OSError,ValueError): continue
             if visited>20000 or len(rows)>=limit: break
     for item in list(history)[:2000]:
@@ -48,6 +53,19 @@ def scan_library(recording_dir,history=(),limit=2000):
             rows[key]={'path':str(path),'title':str(item.get('title',path.stem))[:500],'author':'','state':'complete' if path.is_file() else 'missing','created':str(item.get('seen_at','')),'duration':_number(item.get('duration',0)),'comments':str(path.with_suffix('.comments.jsonl'))}
         rows[key].update(position=_number(item.get('position',0)),watched=item.get('watched') is True)
     return sorted(rows.values(),key=lambda r:r['created'],reverse=True)[:limit]
+
+def _comments_row(root,folder,base,data):
+    final=folder/(base+'.jsonl'); partial=folder/(base+'.partial.jsonl')
+    path=final if final.is_file() else partial
+    if path.is_symlink(): return None
+    path.resolve().relative_to(root.resolve())
+    state=str(data.get('state','unknown'))
+    if not path.is_file(): state='missing'
+    elif state=='recording': state='interrupted'
+    count=data.get('comment_count',0)
+    return {'kind':'comments','path':str(path),'title':str(data.get('title',base))[:500],'author':str(data.get('author',''))[:200],
+            'state':state,'created':str(data.get('created',''))[:80],'duration':_number(data.get('elapsed',0)),'position':0,'watched':False,
+            'comments':str(path),'comment_count':int(count) if isinstance(count,int) and not isinstance(count,bool) and count>=0 else 0}
 
 def make_thumbnail(video,ffmpeg_path,cache_dir):
     path=Path(video)

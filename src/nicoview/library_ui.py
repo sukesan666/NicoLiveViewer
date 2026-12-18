@@ -1,11 +1,21 @@
 from .i18n import tr
+import os
 import queue
+import subprocess
+import sys
 import tempfile
 import threading
 import tkinter as tk
 from tkinter import ttk,messagebox
 from .library import scan_library,make_thumbnail
 from .layout import enable_tree_sorting, fit_window, zoom_container, ScrollableTree
+from pathlib import Path
+
+def open_folder(path):
+    """Show a folder in the system file manager."""
+    folder=str(Path(path))
+    if os.name=='nt': os.startfile(folder)
+    else: subprocess.Popen(['open' if sys.platform=='darwin' else 'xdg-open',folder])
 
 class LibraryWindow(tk.Toplevel):
     def __init__(self,root,recording_dir,history,on_play,on_watched=None,ffmpeg_path=''):
@@ -22,7 +32,7 @@ class LibraryWindow(tk.Toplevel):
         self.tree.heading('#0',text=tr('番組'),anchor='w'); self.tree.heading('author',text=tr('配信者'),anchor='w'); self.tree.heading('state',text=tr('状態'),anchor='w'); self.tree.heading('resume',text=tr('再開位置'),anchor='e')
         self.tree.column('#0',width=390,anchor='w'); self.tree.column('author',width=150,anchor='w'); self.tree.column('state',width=90,anchor='w'); self.tree.column('resume',width=90,anchor='e')
         enable_tree_sorting(self.tree,numeric_cols=('resume',))
-        listing.pack(fill='both',expand=True,padx=12); self.tree.bind('<<TreeviewSelect>>',self.preview)
+        listing.pack(fill='both',expand=True,padx=12); self.tree.bind('<<TreeviewSelect>>',self.preview); self.tree.bind('<Double-1>',self._double_click)
         preview_row=ttk.Frame(content,padding=12); preview_row.pack(fill='x',before=bar)
         self.thumbnail=ttk.Label(preview_row,text=tr('録画を選択するとプレビューを表示')); self.thumbnail.pack(side='left')
         actions=ttk.Frame(preview_row); actions.pack(side='right')
@@ -62,6 +72,7 @@ class LibraryWindow(tk.Toplevel):
         for i,row in enumerate(self.rows):
             if q not in (row['title']+' '+row['author']).casefold(): continue
             state=tr('視聴済み') if row.get('watched') else labels.get(row['state'],row['state'])
+            if row.get('kind')=='comments': state=tr('コメントのみ')+' / '+state
             self.tree.insert('','end',iid=str(i),text=row['title'],values=(row['author'],state,f"{int(row['position'])//60}:{int(row['position'])%60:02}"))
         self.status.set(tr('{0}件 — 中断・処理中のファイルは再生できない場合があります').format(len(self.tree.get_children())))
     def selected(self):
@@ -70,7 +81,15 @@ class LibraryWindow(tk.Toplevel):
         row=self.selected()
         if not row: return
         if row['state']=='missing': messagebox.showwarning(tr('ファイルなし'),tr('録画ファイルが見つかりません。'),parent=self); return
+        if row.get('kind')=='comments':
+            # Nothing to play: comments-only saves open their folder instead.
+            try: open_folder(Path(row['path']).parent)
+            except OSError: self.status.set(tr('フォルダーを開けませんでした。'))
+            return
         self.on_play(row['path'],row.get('position',0) if resume else 0)
+    def _double_click(self,_event=None):
+        row=self.selected()
+        if row and row.get('kind')=='comments': self.play()
     def mark_watched(self):
         row=self.selected()
         if row and self.on_watched:
@@ -79,6 +98,8 @@ class LibraryWindow(tk.Toplevel):
         row=self.selected()
         if not row: return
         self.generation+=1; generation=self.generation
+        if row.get('kind')=='comments':
+            self.thumbnail.configure(image='',text=tr('コメントのみの保存（映像なし）・{0}件').format(row.get('comment_count',0))); return
         self.thumbnail.configure(image='',text=tr('プレビューを生成中…'))
         if self.thumbnail_busy: return
         self.thumbnail_busy=True

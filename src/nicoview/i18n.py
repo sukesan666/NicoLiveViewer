@@ -964,6 +964,23 @@ ENGLISH = {
     'フォロー中の番組を見るには、ツイキャスタブからログインしてください。': 'Log in from the TwitCasting tab to see followed streams.',
     '現在配信中のフォロー中ユーザーはいません。': 'No followed users are currently live.',
     'Enterで投稿 / 1〜140文字 / 送る前に送り先と中身の確認が出ます\n公式API仕様のためログイン中のアカウント名義で投稿されます（匿名非対応）': 'Press Enter to post / 1–140 chars / destination and text are confirmed before sending\nPosts under your signed-in account per official API limits (anonymous posting unsupported)',
+    'コメント保存': 'Save comments',
+    '保存先の空き容量が16MB未満です。': 'Less than 16 MB free in the save folder.',
+    '入力したURLのコメントだけ保存': 'Save only comments of entered URL',
+    'コメントだけの保存は番組URLの録画でのみ使えます。': 'Saving only comments works only for program URLs.',
+    'コメント保存中': 'Saving comments',
+    'コメントの保存が完了しました': 'Comment saving complete',
+    'コメントの保存が中断しました': 'Comment saving interrupted',
+    'コメントの保存を開始しました': 'Comment saving started',
+    'コメントだけ保存': 'Save only comments',
+    'コメントのみ': 'Comments only',
+    'フォルダーを開けませんでした。': 'Could not open the folder.',
+    'コメントのみの保存（映像なし）・{0}件': 'Comments-only save (no video) · {0} comments',
+    '過去コメントを保存しています…': 'Saving past comments…',
+    '番組の過去コメントを保存しました。': 'Saved the past comments of the program.',
+    '番組の放送が終了しました。残りのコメントを受信しています…': 'The program has ended. Receiving the remaining comments…',
+    'コメントの接続が終了しました。': 'The comment connection ended.',
+    'コメントを取得できませんでした。視聴権限があるか確認してください。': 'Could not get comments. Check that you have permission to watch.',
 }
 
 # Only application messages use tr(); titles and user content are shown directly.

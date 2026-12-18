@@ -374,7 +374,7 @@ class _Selector:
             for label,mode in [(tr('再生＋録画を予約'),'both'),(tr('再生を予約'),'play'),(tr('録画を予約'),'record')]:
                 menu.add_command(label=label,command=lambda m=mode:self.choose(m,row=row))
         else:
-            for label,mode in [(tr('再生＋録画'),'both'),(tr('録画'),'record'),(tr('再生'),'play')]:
+            for label,mode in [(tr('再生＋録画'),'both'),(tr('録画'),'record'),(tr('再生'),'play'),(tr('コメントだけ保存'),'comments')]:
                 menu.add_command(label=label,command=lambda m=mode:self.choose(m,row=row))
         try:menu.tk_popup(event.x_root,event.y_root)
         finally:menu.grab_release()
@@ -405,7 +405,10 @@ class _Selector:
                 prev_mode=self._session_toggled.get(key)
                 if self.persistent and prev_mode=='auto' and mode!=self.schedule_mode:
                     self.on_uncheck(program,self.schedule_mode)
-                error=self.on_select(program,mode)
+                if mode=='comments' and not self.schedule:
+                    # Comments-only saving is a record job without video.
+                    error=self.on_select(program,'record',record_scope='comments')
+                else:error=self.on_select(program,mode)
                 if not error and self.schedule:
                     self._session_toggled[key]=mode
                     self.checked.add(key)
