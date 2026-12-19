@@ -11,6 +11,8 @@ from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 
+from .scheduler import anime_episode, anime_work_title
+
 
 def era_date(now=None):
     now=now or datetime.now()
@@ -27,7 +29,13 @@ def safe_name(value):
 class Recording:
     def __init__(self,root,metadata,comments_only=False):
         now=datetime.now()
-        folder=Path(root or str(Path.home()/'Videos'/'NicoLive Studio'))/safe_name(metadata.get('author','配信者不明'))/(era_date(now)+f' {now:%H時%M分%S秒} '+safe_name(metadata.get('title','番組'))+' '+uuid.uuid4().hex[:6])
+        # An anime screening is filed under its work, not under the channel's
+        # company, and says its work and episode in the metadata, so a save can
+        # be matched to an episode later (by Prime JK Sync, for example).
+        episode=str(metadata.get('episode') or anime_episode(metadata.get('title')))[:300]
+        work=str(metadata.get('work_title') or (anime_work_title(metadata.get('title'),metadata.get('author')) if episode else ''))[:300]
+        group=work if episode and work else metadata.get('author','配信者不明')
+        folder=Path(root or str(Path.home()/'Videos'/'NicoLive Studio'))/safe_name(group)/(era_date(now)+f' {now:%H時%M分%S秒} '+safe_name(metadata.get('title','番組'))+' '+uuid.uuid4().hex[:6])
         folder.mkdir(parents=True,exist_ok=True)
         self.comments_only=bool(comments_only)
         if self.comments_only:
@@ -52,8 +60,9 @@ class Recording:
                                  begin_time=_epoch(metadata.get('begin_time')),open_time=_epoch(metadata.get('open_time')),comment_count=0,
                                  # For matching a save to its work and episode (the author names the work).
                                  channel_id=str(metadata.get('channel_id',''))[:300],
-                                 work_title=str(metadata.get('work_title') or metadata.get('author',''))[:300],
-                                 episode=str(metadata.get('episode',''))[:300])
+                                 work_title=work or str(metadata.get('author',''))[:300],
+                                 episode=episode)
+        elif episode:self.metadata.update(work_title=work,episode=episode)
         self.metadata.update(state='recording',created=datetime.now().astimezone().isoformat(),path=str(self.path))
         self._metadata()
 

@@ -229,3 +229,37 @@ class WorkerCommentsOnly(unittest.TestCase):
 
 if __name__=='__main__':
     unittest.main()
+
+
+class ScreeningNamingTests(unittest.TestCase):
+    """Anime screenings are filed and labelled by work, not by the channel's company."""
+    def test_work_title_from_program_title(self):
+        from nicoview.scheduler import anime_work_title, anime_episode
+        cases=[('名探偵プリキュア！ 39話上映会','株式会社ドワンゴ','名探偵プリキュア!','39話'),
+               ('冰剣の魔術師が世界を統べるⅡ 第4話上映会','株式会社ドワンゴ','冰剣の魔術師が世界を統べるII','4話'),
+               ('TANK CHAIR-戦車椅子- 5話上映会【ニコニコプレミアム限定】','株式会社ドワンゴ','TANK CHAIR-戦車椅子-','5話'),
+               ('朱色の仮面 1～4話振り返り上映会','株式会社ドワンゴ','朱色の仮面','1~4話'),
+               ('11話上映会','彼方から','彼方から','11話'),
+               ('【競馬実況】笠松競馬 11月2日 【生放送】','株式会社ドワンゴ','株式会社ドワンゴ','')]
+        for title,author,work,ep in cases:
+            self.assertEqual((anime_work_title(title,author),anime_episode(title)),(work,ep),title)
+
+    def test_full_recording_of_screening_goes_to_work_folder(self):
+        with tempfile.TemporaryDirectory() as folder:
+            rec=Recording(folder,{'title':'名探偵プリキュア！ 39話上映会','author':'株式会社ドワンゴ'})
+            data=json.loads(rec.metadata_path.read_text(encoding='utf-8'))
+            self.assertEqual(rec.path.parent.parent.name,'名探偵プリキュア!')
+            self.assertEqual((data['work_title'],data['episode']),('名探偵プリキュア!','39話'))
+            rec.finish(False)
+
+    def test_comments_only_screening_and_other_programs(self):
+        with tempfile.TemporaryDirectory() as folder:
+            rec=Recording(folder,{'title':'名探偵プリキュア！ 39話上映会','author':'株式会社ドワンゴ'},comments_only=True)
+            data=json.loads(rec.metadata_path.read_text(encoding='utf-8'))
+            self.assertEqual((rec.path.parent.parent.name,data['work_title'],data['episode']),('名探偵プリキュア!','名探偵プリキュア!','39話'))
+            rec.finish(False)
+            other=Recording(folder,{'title':'サンデーモーニング','author':'配信者'})
+            data=json.loads(other.metadata_path.read_text(encoding='utf-8'))
+            self.assertEqual(other.path.parent.parent.name,'配信者')
+            self.assertNotIn('episode',data)
+            other.finish(False)

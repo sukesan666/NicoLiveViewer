@@ -47,10 +47,26 @@ def _channel(value):
     return text if re.fullmatch(r'ch[0-9]+',text) else ''
 
 
+def _screening_title(title):
+    # NFKC, without bracketed notes such as 【ニコニコプレミアム限定】 that may follow 上映会.
+    return re.sub(r'\s+',' ',re.sub(r'【[^】]*】',' ',unicodedata.normalize('NFKC',str(title or '')))).strip()
+
+
 def anime_episode(title):
     """Episode text of an anime screening title ('11話', '1~11話'), or ''."""
-    m=ANIME_EPISODE.search(unicodedata.normalize('NFKC',str(title or '')).strip())
+    m=ANIME_EPISODE.search(_screening_title(title))
     return m.group(1) if m else ''
+
+
+def anime_work_title(title,author=''):
+    """Work name of an anime screening: the title before 'N話上映会'.
+
+    The program's author is often the company that runs the channel
+    (株式会社ドワンゴ), so it is only the fallback."""
+    text=_screening_title(title)
+    m=ANIME_EPISODE.search(text)
+    work=re.sub(r'\s*第\s*$','',text[:m.start()]).strip(' 　:：') if m else ''
+    return (work or str(author or '').strip())[:300]
 
 
 def is_anime_screening(program,rule):
@@ -335,7 +351,7 @@ class Scheduler:
                         mode='both' if len(missing)==2 else next(iter(missing))
                         extra={}
                         if rule.get('record_scope','full')=='comments':
-                            extra=dict(record_scope='comments',work_title=str(program.get('author') or ''),
+                            extra=dict(record_scope='comments',work_title=anime_work_title(program.get('title'),program.get('author')),
                                        episode=anime_episode(program.get('title')))
                         try:self.add(dict(program,source=rule['title'],**extra),mode)
                         except ValueError:
