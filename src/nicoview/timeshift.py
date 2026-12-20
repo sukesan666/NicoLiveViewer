@@ -197,6 +197,12 @@ class TimeshiftPlan:
                  'channel_id': str(r.get('channel_id') or '')[:100],
                  'thumbnail': str(r.get('thumbnail') or '')[:1000],
                  'reserved_by_app': bool(r.get('reserved_by_app')),
+                 # 'full' records video and comments, 'comments' saves comments only.
+                 'record_scope': 'full' if r.get('record_scope') == 'full' else 'comments',
+                 # Explicit: the user asked for this timeshift (a timeshift rule or
+                 # reservation); handled even while anime auto-reservation is off.
+                 'explicit': bool(r.get('explicit')),
+                 'source': str(r.get('source') or '')[:300],
                  'deleted': bool(r.get('deleted')),
                  'attempts': int(r.get('attempts') or 0) if str(r.get('attempts') or 0).isdecimal() else 0,
                  'message': str(r.get('message') or '')[:300]}
@@ -210,7 +216,14 @@ class TimeshiftPlan:
         url = str(program.get('url') or '')
         lv = _lv(url.rsplit('/', 1)[-1] if url else program.get('id'))
         with self.lock:
-            if lv in self.entries:
+            old = self.entries.get(lv)
+            if old:
+                # A video rule finding an anime candidate widens it (the
+                # recording carries the comments too).
+                if program.get('record_scope') == 'full' and old['state'] not in FINAL + ('fetching',):
+                    old['record_scope'] = 'full'
+                if program.get('explicit'):
+                    old['explicit'] = True
                 return False
             entry = self._clean(program, lv)
             entry.update(state='candidate', message='予約候補', reserved_by_app=False, deleted=False, attempts=0)
@@ -238,6 +251,11 @@ class TimeshiftPlan:
             for lv, e in list(self.entries.items()):
                 if e['state'] in FINAL and (e['deleted'] or not e['reserved_by_app']) and e['start'] and e['start'] < now - 7 * 86400:
                     del self.entries[lv]
+
+    def has_explicit_work(self):
+        with self.lock:
+            return any(e['explicit'] and e['state'] not in FINAL or e['reserved_by_app'] and not e['deleted']
+                       for e in self.entries.values())
 
     def app_reserved(self):
         with self.lock:
@@ -288,7 +306,7 @@ def plan(entries, reservations, budget, now, lead=7200, limit=FREE_LIMIT):
         elif state == 'ready':
             if e['next_at'] <= now:
                 actions.append(('fetch', lv))
-        elif state in ('done', 'failed') and e['reserved_by_app'] and not e['deleted']:
+        elif state in FINAL and e['reserved_by_app'] and not e['deleted']:
             actions.append(('delete', lv))
         if state in ('reserved', 'ready') and e['reserved_by_app'] and not e['deleted'] \
                 and e['publication_end'] and now >= e['publication_end'] - 86400:

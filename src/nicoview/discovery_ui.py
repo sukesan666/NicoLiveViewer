@@ -96,7 +96,7 @@ class _Selector:
         ttk.Label(bottom,text=label,wraplength=700).pack(anchor='w',pady=(0,6))
         if schedule:
             ttk.Label(bottom,text=tr('予約したユーザー・チャンネルをニコニコでフォローし、放送開始のプッシュ通知で実行します。'),wraplength=700).pack(anchor='w',pady=(0,6))
-        actions=[(tr('再生＋録画を予約'),'both'),(tr('再生を予約'),'play'),(tr('録画を予約'),'record')] if schedule else [(tr('再生＋録画'),'both'),(tr('録画'),'record'),(tr('再生'),'play')]
+        actions=[(tr('再生＋録画を予約'),'both'),(tr('再生を予約'),'play'),(tr('録画を予約'),'record'),(tr('タイムシフトで録画を予約'),'timeshift')] if schedule else [(tr('再生＋録画'),'both'),(tr('録画'),'record'),(tr('再生'),'play')]
         if schedule and on_reservations:
             ttk.Button(actions_row,text=tr('予約と履歴'),command=on_reservations).pack(side='left',padx=3)
         for label,mode in actions:
@@ -349,7 +349,8 @@ class _Selector:
         self._set_headings(rules=bool(rules))
         for rule in rules:
             iid='rule:'+rule['id']
-            mode=tr('コメント保存') if rule.get('record_scope')=='comments' else tr(self.MODE_LABELS.get(rule.get('mode'),rule.get('mode','')))
+            mode=(tr('タイムシフト録画') if rule.get('via_timeshift') else
+                  tr('コメント保存') if rule.get('record_scope')=='comments' else tr(self.MODE_LABELS.get(rule.get('mode'),rule.get('mode',''))))
             self.rule_rows[iid]=rule
             self.tree.insert('','end',iid=iid,text=rule.get('value',''),values=(mode,rule.get('next_search',''),tr(rule.get('message',''),context='state')))
         if rules:
@@ -423,7 +424,7 @@ class _Selector:
             menu.add_command(label=tr('既定のブラウザで表示する'),command=lambda u=url:webbrowser.open(u))
             menu.add_separator()
         if self.schedule:
-            for label,mode in [(tr('再生＋録画を予約'),'both'),(tr('再生を予約'),'play'),(tr('録画を予約'),'record')]:
+            for label,mode in [(tr('再生＋録画を予約'),'both'),(tr('再生を予約'),'play'),(tr('録画を予約'),'record'),(tr('タイムシフトで録画を予約'),'timeshift')]:
                 menu.add_command(label=label,command=lambda m=mode:self.choose(m,row=row))
         else:
             for label,mode in [(tr('再生＋録画'),'both'),(tr('録画'),'record'),(tr('再生'),'play'),(tr('コメントだけ保存'),'comments')]:
@@ -439,7 +440,8 @@ class _Selector:
             label=tr('タグ') if self.kind=='official_tag' else tr('キーワード')
             if not val or len(val)>100:
                 self.status.set(tr('{0}は1～100文字で入力してください。').format(label));return
-            error=self.on_select({field:val},mode)
+            if mode=='timeshift':error=self.on_select({field:val,'via_timeshift':True},'record')
+            else:error=self.on_select({field:val},mode)
             if not error and self.list_rules:
                 # Show the saved list with the new rule in it.
                 self.query.set('');self.request_load(force=True)
@@ -463,6 +465,12 @@ class _Selector:
                 if mode=='comments' and not self.schedule:
                     # Comments-only saving is a record job without video.
                     error=self.on_select(program,'record',record_scope='comments')
+                elif mode=='timeshift':
+                    if not program.get('url'):
+                        self.status.set(tr('タイムシフトで録画できるのは番組だけです（ユーザー・チャンネルは不可）。'));continue
+                    error=self.on_select(dict(program,via_timeshift=True),'record',show=False)
+                    if not error:self.status.set(tr('タイムシフトで録画する予定に追加しました：')+str(program.get('title','')))
+                    continue
                 else:error=self.on_select(program,mode)
                 if not error and self.schedule:
                     self._session_toggled[key]=mode

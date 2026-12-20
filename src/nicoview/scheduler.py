@@ -214,6 +214,12 @@ class Scheduler:
             item['search_schedule']=SEARCH_CALENDAR
         if keyword:item.update(keyword=keyword,title='公式キーワード：'+keyword)
         if official_tag:item.update(official_tag=official_tag,title='公式タグ：'+official_tag)
+        via_timeshift=bool(program.get('via_timeshift')) and bool(keyword or official_tag)
+        if via_timeshift:
+            # Found programs go to the timeshift plan: reserved before the
+            # broadcast, fetched after it (design 3.4), never recorded live.
+            if mode!='record':raise ValueError('タイムシフトでの保存は録画として予約してください。')
+            item.update(via_timeshift=True,title=item['title']+'（タイムシフト）')
         if official_tag and program.get('anime_filter'):
             # Rule extension: official tag search narrowed to anime screenings.
             item.update(anime_filter=True,anime_strict=bool(program.get('anime_strict')),
@@ -222,12 +228,13 @@ class Scheduler:
                         title=ANIME_RULE_TITLE if record_scope=='comments' else 'アニメ上映会（毎日自動）')
         with self.lock:
             if keyword:
-                if any(keyword_text(r.get('keyword',''))==keyword_text(keyword) and (r['mode']==mode or r['mode']=='both' or mode=='both') for r in self.records):
+                if any(keyword_text(r.get('keyword',''))==keyword_text(keyword) and bool(r.get('via_timeshift'))==via_timeshift
+                       and r.get('record_scope','full')==record_scope and (r['mode']==mode or r['mode']=='both' or mode=='both') for r in self.records):
                     raise ValueError('このキーワードは同じ動作で登録済みです。')
             if official_tag:
                 # Rules with another record scope (comments only vs. full) coexist.
                 if any(keyword_text(r.get('official_tag',''))==keyword_text(official_tag) and r.get('record_scope','full')==record_scope
-                       and (r['mode']==mode or r['mode']=='both' or mode=='both') for r in self.records):
+                       and bool(r.get('via_timeshift'))==via_timeshift and (r['mode']==mode or r['mode']=='both' or mode=='both') for r in self.records):
                     raise ValueError('このタグは同じ動作で登録済みです。')
             key=reservation_key(item)
             if not _restore and key:
@@ -347,16 +354,21 @@ class Scheduler:
                     if rule.get('anime_filter') and not is_anime_screening(program,rule):continue
                     try:url=normalize_url(program.get('url',''))
                     except ValueError:continue
-                    if rule.get('anime_filter') and rule.get('record_scope','full')=='comments':
-                        self.timeshift_found.append({'url':url,'title':str(program.get('title') or url)[:300],
+                    anime_comments=bool(rule.get('anime_filter') and rule.get('record_scope','full')=='comments')
+                    if anime_comments or rule.get('via_timeshift'):
+                        found={'url':url,'title':str(program.get('title') or url)[:300],
                             'start':program.get('start',0),'channel_id':program.get('channel_id') or '',
                             'thumbnail':_thumbnail_url(program.get('thumbnail')),
-                            'work_title':anime_work_title(program.get('title'),program.get('author')),
-                            'episode':anime_episode(program.get('title'))})
+                            'record_scope':rule.get('record_scope','full'),'source':rule['title'],
+                            'explicit':bool(rule.get('via_timeshift'))}
+                        if anime_comments:
+                            found.update(work_title=anime_work_title(program.get('title'),program.get('author')),
+                                         episode=anime_episode(program.get('title')))
+                        self.timeshift_found.append(found)
                         del self.timeshift_found[:-500]
                         # Not marked seen: turning the live save back on still
                         # reserves the programs still to come.
-                        if not self.anime_live_save:continue
+                        if rule.get('via_timeshift') or not self.anime_live_save:continue
                     if url in rule['seen']:continue
                     wanted={'play','record'} if rule['mode']=='both' else {rule['mode']}
                     occupied=set()

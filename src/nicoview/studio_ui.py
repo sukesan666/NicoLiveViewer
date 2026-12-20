@@ -1012,7 +1012,8 @@ class StudioApp:
                     if catalog:catalog.close()
                     self.scheduling=False;self.events.put(('schedule_done',None))
             threading.Thread(target=run,daemon=True,name='official-search').start()
-        if self.settings.get('timeshift_auto') and not self.timeshift_busy and now-self.timeshift_last_run>=300:
+        if (not self.timeshift_busy and now-self.timeshift_last_run>=300
+                and (self.settings.get('timeshift_auto') or self.timeshift_plan.has_explicit_work())):
             self.run_timeshift(now)
         if self._kick_catchup_due and now>=self._kick_catchup_due:self.kick_catch_up()
         if not self._kick_gamification_busy and self.kick_session_store.load():
@@ -1036,6 +1037,7 @@ class StudioApp:
             self.timeshift_status=tr('タイムシフト自動予約：ログインが必要です。');return
         self.timeshift_busy=True
         budget=self.settings['reservation_budget'];lead=self.settings['reserve_lead_minutes']*60
+        auto=bool(self.settings.get('timeshift_auto'))
         def run():
             from .timeshift import FETCH_DELAY,CHECK_SECONDS,FREE_LIMIT,TimeshiftClient,TimeshiftError,plan
             client=None;status=''
@@ -1044,7 +1046,10 @@ class StudioApp:
                 reservations=client.reservations()
                 self.timeshift_plan.prune(now)
                 tp=self.timeshift_plan
-                for action,lv in plan(tp.snapshot(),reservations,budget,now,lead):
+                # Anime candidates wait for the auto switch; timeshift rules and
+                # reservations the user made explicitly always run.
+                entries=[e for e in tp.snapshot() if auto or e['explicit'] or e['reserved_by_app']]
+                for action,lv in plan(entries,reservations,budget,now,lead):
                     entry=tp.get(lv)
                     if not entry:continue
                     try:
@@ -1094,8 +1099,8 @@ class StudioApp:
         if not entry or entry['state']!='fetching' or self.closed or self.closing:return
         program={'url':entry['url'],'id':lv,'title':entry['title'],'thumbnail':entry['thumbnail'],
                  'channel_id':entry['channel_id'],'work_title':entry['work_title'],'episode':entry['episode'],
-                 'source':tr('タイムシフト自動取得')}
-        if not self.launch(program,'record',record_scope='comments',timeshift_id=lv):
+                 'source':entry['source'] or tr('タイムシフト自動取得')}
+        if not self.launch(program,'record',record_scope=entry['record_scope'],timeshift_id=lv):
             self.timeshift_job_finished({'timeshift_id':lv,'completed':False,'state':self.status.get()})
 
     def timeshift_job_finished(self,job):
@@ -2240,7 +2245,7 @@ class StudioApp:
         for r in self.scheduler.snapshot():
             if not r.get(field):continue
             next_at=r.get('search_next_at') or 0
-            rules.append({'id':r['id'],'value':r[field],'title':r.get('title',''),'mode':r['mode'],
+            rules.append({'id':r['id'],'value':r[field],'title':r.get('title',''),'mode':r['mode'],'via_timeshift':bool(r.get('via_timeshift')),
                           'record_scope':r.get('record_scope','full'),'message':r.get('message') or '',
                           'next_search':datetime.fromtimestamp(next_at,JST).strftime('%m/%d %H:%M') if next_at else ''})
         return sorted(rules,key=lambda r:(r['value'].casefold(),r['mode'],r['record_scope']))
@@ -2285,6 +2290,8 @@ class StudioApp:
 
     def add_reservation(self,program,mode,show=True):
         """Returns '' on success (or already reserved), otherwise the error text."""
+        if program.get('via_timeshift') and not (program.get('keyword') or program.get('official_tag')):
+            return self.add_timeshift_reservation(program,show)
         key=reservation_key(program)
         if key:
             wanted={'play','record'} if mode=='both' else {mode}
@@ -2298,7 +2305,9 @@ class StudioApp:
         kw=str(program.get('keyword') or '').strip()
         if kw:
             wanted={'play','record'} if mode=='both' else {mode}
-            occupied={m for r in self.scheduler.snapshot() if str(r.get('keyword') or '').strip().casefold()==kw.casefold() for m in (('play','record') if r['mode']=='both' else (r['mode'],))}
+            occupied={m for r in self.scheduler.snapshot() if str(r.get('keyword') or '').strip().casefold()==kw.casefold()
+                      and bool(r.get('via_timeshift'))==bool(program.get('via_timeshift')) and r.get('record_scope','full')==(program.get('record_scope') or 'full')
+                      for m in (('play','record') if r['mode']=='both' else (r['mode'],))}
             missing=wanted-occupied
             if not missing:
                 msg=tr('このキーワードは同じ動作で登録済みです。');self.status.set(msg);return msg
@@ -2307,7 +2316,8 @@ class StudioApp:
         if tag:
             wanted={'play','record'} if mode=='both' else {mode}
             scope=program.get('record_scope') or 'full'
-            occupied={m for r in self.scheduler.snapshot() if str(r.get('official_tag') or '').strip().casefold()==tag.casefold() and r.get('record_scope','full')==scope for m in (('play','record') if r['mode']=='both' else (r['mode'],))}
+            occupied={m for r in self.scheduler.snapshot() if str(r.get('official_tag') or '').strip().casefold()==tag.casefold() and r.get('record_scope','full')==scope
+                      and bool(r.get('via_timeshift'))==bool(program.get('via_timeshift')) for m in (('play','record') if r['mode']=='both' else (r['mode'],))}
             missing=wanted-occupied
             if not missing:
                 msg=tr('このタグは同じ動作で登録済みです。');self.status.set(msg);return msg
@@ -2325,6 +2335,22 @@ class StudioApp:
                 result=next((r for r in known if not r['ok']),known[0])
                 record['message']=self.follow_result_message(result)
         self.save_state();self.status.set(tr('予約を追加しました。ソフトを起動している間に自動実行します。'))
+        if show:self.open_reservations()
+        else:self.refresh_reservations()
+        return ''
+    def add_timeshift_reservation(self,program,show=True):
+        """One program, recorded from its timeshift after the broadcast."""
+        url=str(program.get('url') or '')
+        try:
+            lv=normalize_url(url or str(program.get('id') or '')).rsplit('/',1)[-1]
+            added=self.timeshift_plan.add(dict(program,url=f'https://live.nicovideo.jp/watch/{lv}',record_scope='full',
+                                               explicit=True,source=tr('手動（タイムシフト）')))
+        except ValueError:
+            msg=tr('番組URLまたは lv 番組番号を確認してください。');self.status.set(msg);return msg
+        if not added:
+            msg=tr('この番組はタイムシフトの予定に入っています。');self.status.set(msg);return msg
+        self.timeshift_last_run=0;self.save_state()
+        self.status.set(tr('タイムシフトで録画する予定に追加しました。放送前にタイムシフト予約し、放送後に録画します（ログインとアプリの起動が必要）。'))
         if show:self.open_reservations()
         else:self.refresh_reservations()
         return ''
@@ -2432,15 +2458,38 @@ class StudioApp:
         ttk.Spinbox(bar,from_=1,to=100,width=4,textvariable=self.timeshift_budget_var,command=budget_changed).pack(side='left')
         self.timeshift_budget_var.trace_add('write',budget_changed)
         self.timeshift_status_label=ttk.Label(frame,text='');self.timeshift_status_label.pack(side='top',fill='x',pady=(0,4))
-        tree=ScrollableTree(frame,columns=('start','title','state'),show='headings')
+        tree=ScrollableTree(frame,columns=('start','kind','title','source','state'),show='headings')
         self.timeshift_tree=tree.tree
-        for k,title,width in [('start',tr('開始予定'),130),('title',tr('番組'),420),('state',tr('状態'),300)]:
+        for k,title,width in [('start',tr('開始予定'),120),('kind',tr('動作'),90),('title',tr('番組'),330),('source',tr('予約元'),150),('state',tr('状態'),240)]:
             self.timeshift_tree.heading(k,text=title,anchor='w');self.timeshift_tree.column(k,width=width,anchor='w')
         tree.pack(fill='both',expand=True)
+        def cancel(event=None):
+            picked=[iid[3:] for iid in self.timeshift_tree.selection() if iid.startswith('ts-')]
+            entries=[e for e in (self.timeshift_plan.get(lv) for lv in picked) if e and e['state'] not in ('done','skipped','failed','fetching')]
+            if not entries:return
+            names='\n'.join(e['title'] for e in entries[:10])
+            if not messagebox.askyesno(tr('タイムシフトの予定を取り消す'),tr('次の予定を取り消しますか？\nアプリが入れたタイムシフト予約は、次の確認（5分以内）でニコニコの予約リストからも削除します。')+'\n\n'+names,parent=frame.winfo_toplevel()):return
+            for e in entries:self.timeshift_plan.update(e['id'],state='skipped',message='取り消しました')
+            self.timeshift_last_run=0;self.save_state();self.refresh_timeshift_tab()
+        def context(event):
+            row=self.timeshift_tree.identify_row(event.y)
+            if not row:return
+            if row not in self.timeshift_tree.selection():self.timeshift_tree.selection_set(row)
+            menu=tk.Menu(self.timeshift_tree,tearoff=False)
+            menu.add_command(label=tr('既定のブラウザで表示する'),command=lambda u='https://live.nicovideo.jp/watch/'+row[3:]:webbrowser.open(u))
+            menu.add_separator()
+            menu.add_command(label=tr('選択した予定を取り消す'),command=cancel)
+            try:menu.tk_popup(event.x_root,event.y_root)
+            finally:menu.grab_release()
+        self.timeshift_tree.bind('<Button-3>',context)
+        self.timeshift_tree.bind('<Delete>',cancel)
     def refresh_timeshift_tab(self):
         tree=getattr(self,'timeshift_tree',None)
         if not tree or not tree.winfo_exists():return
-        if not self.settings.get('timeshift_auto'):status=tr('タイムシフト自動予約はオフです。オンにすると、03:00 の検索で見つけた上映会を放送の{0}分前に予約します。').format(self.settings['reserve_lead_minutes'])
+        if not self.settings.get('timeshift_auto'):
+            status=tr('アニメ上映会のタイムシフト自動予約はオフです。オンにすると、03:00 の検索で見つけた上映会を放送の{0}分前に予約します。').format(self.settings['reserve_lead_minutes'])
+            if self.timeshift_plan.has_explicit_work():
+                status+='\n'+(self.timeshift_status or tr('「タイムシフトで録画」の予約は、オフでも5分ごとに処理します。'))
         else:
             status=self.timeshift_status or tr('タイムシフト自動予約：次の確認を待っています（5分ごと）。')
             if self.settings.get('timeshift_only'):
@@ -2449,7 +2498,9 @@ class StudioApp:
         tree.delete(*tree.get_children())
         for e in sorted(self.timeshift_plan.snapshot(),key=lambda e:(e['start'] or 0,e['id'])):
             start=datetime.fromtimestamp(e['start']).strftime('%y/%m/%d %H:%M') if e['start'] else tr('未定')
-            tree.insert('','end',iid='ts-'+e['id'],values=(start,e['title'],tr(e['message'] or e['state'],context='state')))
+            kind=tr('タイムシフト録画') if e['record_scope']=='full' else tr('コメント保存')
+            source=e['source'] or (tr('アニメ上映会') if not e['explicit'] else '')
+            tree.insert('','end',iid='ts-'+e['id'],values=(start,kind,e['title'],source,tr(e['message'] or e['state'],context='state')))
     def on_toggle_hide_anytime(self):
         self.settings['hide_anytime']=bool(self.hide_anytime.get())
         self.store.save_settings(self.settings)

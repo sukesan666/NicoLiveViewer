@@ -179,6 +179,38 @@ class IntegrationTests(unittest.TestCase):
         comments_rule = next(r for r in s.records if r.get('record_scope') == 'comments' and r.get('official_tag'))
         self.assertNotIn('https://live.nicovideo.jp/watch/lv5', comments_rule['seen'])
 
+    def test_timeshift_rule_records_full_candidates_only(self):
+        s = Scheduler()
+        s.add({'keyword': 'ライブ', 'via_timeshift': True}, 'record')
+        s.add({'keyword': 'ライブ'}, 'record')  # the same keyword recorded live coexists
+        with self.assertRaises(ValueError):
+            s.add({'keyword': 'ライブ', 'via_timeshift': True}, 'record')
+        with self.assertRaises(ValueError):
+            s.add({'official_tag': '音楽', 'via_timeshift': True}, 'play')
+        for r in s.records: r['search_next_at'] = NOW - 1
+        catalog = MagicMock()
+        catalog.search.return_value = [{'url': 'https://live.nicovideo.jp/watch/lv8', 'title': '特番ライブ', 'provider': 'official',
+                                        'status': 'RESERVED', 'start': NOW + 9000}]
+        s.expand_rules(catalog, NOW)
+        found = s.take_timeshift_found()
+        self.assertEqual([(f['url'], f['record_scope'], f['explicit']) for f in found],
+                         [('https://live.nicovideo.jp/watch/lv8', 'full', True)])
+        self.assertTrue(found[0]['source'].endswith('（タイムシフト）'))
+        self.assertEqual([(r['url'], r.get('via_timeshift', False)) for r in s.records if r.get('url')],
+                         [('https://live.nicovideo.jp/watch/lv8', False)])  # only the live rule's reservation
+
+    def test_plan_widens_anime_candidate_and_cancel_deletes_ours(self):
+        p = TimeshiftPlan()
+        p.add({'url': 'https://live.nicovideo.jp/watch/lv1', 'record_scope': 'comments', 'start': NOW + 9000})
+        p.add({'url': 'https://live.nicovideo.jp/watch/lv1', 'record_scope': 'full', 'explicit': True})
+        e = p.get('lv1')
+        self.assertEqual((e['record_scope'], e['explicit']), ('full', True))
+        self.assertTrue(p.has_explicit_work())
+        p.update('lv1', state='skipped', reserved_by_app=True)
+        self.assertEqual(plan(p.snapshot(), {'lv1': {}}, 8, NOW), [('delete', 'lv1')])
+        p.update('lv1', reserved_by_app=False)
+        self.assertEqual(plan(p.snapshot(), {'lv1': {}}, 8, NOW), [])
+
     def test_settings_defaults_and_bounds(self):
         d = clean_settings({})
         self.assertEqual((d['timeshift_auto'], d['reservation_budget'], d['reserve_lead_minutes']), (False, 8, 120))
