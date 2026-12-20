@@ -146,7 +146,7 @@ class KickSettingsTests(unittest.TestCase):
         })
         self.assertEqual(values['kick_video_renderer'], 'madvr')
         self.assertEqual(values['kick_svp_mode'], 'keep')
-        self.assertEqual(values['kick_svp_filter'], 'avisynth')
+        self.assertEqual(values['kick_svp_filter'], 'vapoursynth')
         self.assertEqual(values['kick_comment_mode'], 'flow')
         self.assertEqual(values['kick_comment_font'], 'Meiryo')
         self.assertEqual(values['kick_comment_size'], 120)

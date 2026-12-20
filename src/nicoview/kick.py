@@ -1104,6 +1104,82 @@ def _ensure_avsf_remote_control():
         pass
 
 
+SVP_OVERRIDE_BEGIN = '// >>> NicoLiveViewer: hidden consoles (auto-generated)'
+SVP_OVERRIDE_END = '// <<< NicoLiveViewer'
+# SVP's RIFE (TensorRT) builds an engine with trtexec.exe the first time it
+# sees a new video size.  vsmlrt starts it with plain subprocess.run, and
+# inside MPC-BE (a GUI program with no console) that opens a console window.
+# SVP lets the user hook script generation in %APPDATA%\SVP4\override.js, so
+# wrap gen_vs() and prepend Python that starts child programs with
+# CREATE_NO_WINDOW.
+SVP_OVERRIDE_BLOCK = r"""// >>> NicoLiveViewer: hidden consoles (auto-generated)
+if (typeof gen_vs === 'function' && !gen_vs.nlvNoConsole) {
+    var nlvGenVs = gen_vs;
+    gen_vs = function() {
+        return [
+            'import os as _nlv_os, subprocess as _nlv_sp',
+            "if _nlv_os.name == 'nt' and not getattr(_nlv_sp.Popen, '_nlv_no_window', False):",
+            '    class _NlvPopen(_nlv_sp.Popen):',
+            '        _nlv_no_window = True',
+            '        def __init__(self, *args, **kwargs):',
+            "            if not kwargs.get('creationflags'):",
+            "                kwargs['creationflags'] = 0x08000000",
+            '            super().__init__(*args, **kwargs)',
+            '    _nlv_sp.Popen = _NlvPopen',
+            ''
+        ].join('\r\n') + nlvGenVs.apply(this, arguments);
+    };
+    gen_vs.nlvNoConsole = true;
+}
+// <<< NicoLiveViewer"""
+SVP_OVERRIDE_TEMPLATE = ('override = function()\n{\n'
+                         '/***** INSERT BELOW THIS LINE *****/\n\n'
+                         '/***** INSERT ABOVE THIS LINE *****/\n}\n')
+
+
+def svp_override_with_hidden_consoles(text):
+    """Return override.js text with our block inserted or refreshed."""
+    text = text or ''
+    newline = '\r\n' if '\r\n' in text else '\n'
+    block = SVP_OVERRIDE_BLOCK.replace('\n', newline)
+    begin = text.find(SVP_OVERRIDE_BEGIN)
+    if begin >= 0:
+        end = text.find(SVP_OVERRIDE_END, begin)
+        if end >= 0:
+            return text[:begin] + block + text[end + len(SVP_OVERRIDE_END):]
+    if not re.search(r'override\s*=\s*function\s*\(\s*\)\s*\{', text):
+        text = (text.rstrip() + newline + newline if text.strip() else '') \
+            + SVP_OVERRIDE_TEMPLATE.replace('\n', newline)
+    marker = '/***** INSERT BELOW THIS LINE *****/'
+    at = text.find(marker)
+    if at >= 0:
+        at += len(marker)
+    else:
+        at = re.search(r'override\s*=\s*function\s*\(\s*\)\s*\{', text).end()
+    return text[:at] + newline + block + newline + text[at:]
+
+
+def ensure_svp_hidden_consoles():
+    """Install the override.js hook that hides SVP's trtexec console. Best effort."""
+    if os.name != 'nt':
+        return False
+    appdata = os.environ.get('APPDATA')
+    if not appdata:
+        return False
+    path = Path(appdata) / 'SVP4' / 'override.js'
+    if not path.parent.is_dir():
+        return False
+    try:
+        raw = path.read_bytes() if path.is_file() else b''
+        text = raw.decode('utf-8-sig')
+        updated = svp_override_with_hidden_consoles(text)
+        if updated != text:
+            path.write_bytes(updated.encode('utf-8'))
+        return True
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
 def _is_svp_filter_entry(name, clsid):
     return (str(clsid or '').strip().upper() in SVP_FILTER_CLSIDS
             or str(name or '').strip().casefold() in SVP_FILTER_NAMES)
@@ -1190,7 +1266,7 @@ def _reg_query(key, name, default=None):
 def _resolve_svp_filter_choice(settings, player_path=''):
     """Return (name, clsid, ax_path) for the requested SVP filter, or None."""
     is_64 = _is_player_64bit(player_path)
-    wanted = (settings or {}).get('kick_svp_filter', 'avisynth')
+    wanted = (settings or {}).get('kick_svp_filter', 'vapoursynth')
     mgr = (settings or {}).get('kick_svp_manager_path', '')
     order = ('vapoursynth', 'avisynth') if wanted == 'vapoursynth' else ('avisynth', 'vapoursynth')
     for kind in order:
@@ -1231,6 +1307,8 @@ def configure_mpc_be(settings, player_path='', is_first_stream=True):
             svp_target = _resolve_svp_filter_choice(settings, player)
             if svp_target:
                 _ensure_avsf_remote_control()
+                if svp_target[1] == VAPOURSYNTH_FILTER_CLSID:
+                    ensure_svp_hidden_consoles()
             else:
                 warnings.append('SVPのDirectShowフィルタが見つからないため、SVP連携を有効化できませんでした。')
                 want_svp = False

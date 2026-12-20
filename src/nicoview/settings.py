@@ -12,7 +12,7 @@ DEFAULTS = {'font':'Meiryo','size':28,'delay':0.0,'enabled':True,'comment_render
  'live_notify_official':True,'live_notify_channels':True,'live_notify_users':True,
  'kick_mpc_be_path':'','login_browser':'auto','login_browser_path':'','kick_notify':True,'kick_follow_disabled':[],'kick_follow_auto_start':[],'twitcasting_follow_auto_start':[],
  'kick_auto_reload_subtitles':True,'kick_video_renderer':'madvr','kick_svp_mode':'keep',
- 'kick_svp_filter':'avisynth','kick_svp_auto_start':True,'kick_svp_manager_path':'',
+ 'kick_svp_filter':'vapoursynth','kick_svp_auto_start':True,'kick_svp_manager_path':'',
  'kick_fullscreen':False,'kick_monitor':0,'kick_auto_recover':True,'kick_close_on_end':True,'game_topmost':True,'game_auto_open':False,'game_overlay':False,
  'kick_comments_enabled':True,'kick_show_special':True,'kick_comment_renderer':'overlay','kick_comment_mode':'flow',
  'kick_comment_font':'Meiryo','kick_comment_delay':0.0,'kick_comment_size':44,'kick_comment_duration':7.0,
