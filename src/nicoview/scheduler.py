@@ -117,6 +117,9 @@ def _thumbnail_url(value):
 class Scheduler:
     def __init__(self,records=None):
         self.lock=threading.RLock();self.records=[];self.pending_push={}
+        # Screenings found by comments-only anime rules: timeshift candidates
+        # (design 3.4), drained by the app into its TimeshiftPlan.
+        self.timeshift_found=[]
         used=set()
         for r in (records if isinstance(records,list) else [])[:500]:
             try:
@@ -341,6 +344,13 @@ class Scheduler:
                     if rule.get('anime_filter') and not is_anime_screening(program,rule):continue
                     try:url=normalize_url(program.get('url',''))
                     except ValueError:continue
+                    if rule.get('anime_filter') and rule.get('record_scope','full')=='comments':
+                        self.timeshift_found.append({'url':url,'title':str(program.get('title') or url)[:300],
+                            'start':program.get('start',0),'channel_id':program.get('channel_id') or '',
+                            'thumbnail':_thumbnail_url(program.get('thumbnail')),
+                            'work_title':anime_work_title(program.get('title'),program.get('author')),
+                            'episode':anime_episode(program.get('title'))})
+                        del self.timeshift_found[:-500]
                     if url in rule['seen']:continue
                     wanted={'play','record'} if rule['mode']=='both' else {rule['mode']}
                     occupied=set()
@@ -369,6 +379,11 @@ class Scheduler:
                 rule['search_next_at']=next_official_search(now)
                 rule['message']='予約が上限です。不要な予約を削除してください。' if full else f'定期検索完了・今回{added}件を追加'
         return added_programs
+
+    def take_timeshift_found(self):
+        with self.lock:
+            found,self.timeshift_found=self.timeshift_found,[]
+        return found
 
     def expand_keywords(self,catalog,now):
         self.expand_rules(catalog,now)

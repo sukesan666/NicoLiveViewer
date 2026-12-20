@@ -517,6 +517,15 @@ class Worker:
             ffmpeg=message.get('ffmpeg_path','')
             if ffmpeg:self.auth.session.set_option('ffmpeg-ffmpeg',ffmpeg)
             self.auth.session.set_option('ffmpeg-fout','mpegts')
+            if message.get('use_ticket') is True:
+                # A reserved timeshift serves nothing until its one viewing
+                # ticket is used (the watch page's 視聴する button). The app
+                # only asks for this on jobs it planned (design 3.4).
+                if not self.auth.session.http.cookies.get('user_session'):
+                    raise ValueError('タイムシフトの視聴にはログインが必要です。')
+                self.event('status','タイムシフトの視聴を開始しています…')
+                from .timeshift import TimeshiftClient
+                TimeshiftClient([],session=self.auth.session.http).use_ticket(url.rsplit('/',1)[-1])
             self.event('status','番組に接続しています…')
             ident=self.current
             self.plugin=stream_plugin(self.auth.session,url,lambda info:self._on_comments(info,ident),
@@ -650,7 +659,7 @@ class Worker:
         except ValueError as exc:
             # Only explicit application messages, never raw network/credential payloads.
             text=str(exc)
-            self.event('error',text if any(text.startswith(p) for p in ('SVP','VapourSynth','mpv.exe','ログイン','メール','再生できる','認証コード','https://','番組URL','録画','コメントファイル','コメントを取得','番組の放送'))
+            self.event('error',text if any(text.startswith(p) for p in ('SVP','VapourSynth','mpv.exe','ログイン','メール','再生できる','認証コード','https://','番組URL','録画','コメントファイル','コメントを取得','番組の放送','タイムシフト','番組が見つかりません','ページ'))
                        else '入力または接続内容を確認してください。')
         except BrokenPipeError:
             if not self.stop.is_set():self.event('status','プレイヤーが終了しました。')
