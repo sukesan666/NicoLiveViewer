@@ -2593,9 +2593,10 @@ class StudioApp:
         rows=[];groups={};self._reservation_groups={}
         for idx,r in enumerate(snapshot):
             is_rule=bool(r.get('keyword') or r.get('official_tag'))
-            # Daily rules stay listed: hiding them left no way to find or
-            # delete them. 随時を表示しない hides broadcaster reservations.
-            if self.hide_anytime.get() and not r.get('start') and not is_rule:
+            # 随時を表示しない hides everything without a start time, daily
+            # rules included (they are listed in the schedule picker's
+            # 公式タグ / 公式キーワード tabs, where they can be deleted).
+            if self.hide_anytime.get() and not r.get('start'):
                 continue
             if not r.get('url') and not is_rule and r['mode'] in ('play','record'):
                 # A broadcaster's play and record reservations share one row.
