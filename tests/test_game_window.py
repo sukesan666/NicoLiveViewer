@@ -346,6 +346,65 @@ class StudioGameTests(unittest.TestCase):
         self.assertTrue(self.app.launch(program, 'play', replace_ident=ident))
         job = self.app.jobs[ident]
         self.assertTrue(job['game_running'] and job['game_auto'] and job['game_reopen'])
+        self.assertTrue(job['game_state_stale'])  # the end may have been missed
+
+    def reopen_after_reconnect(self, **settings):
+        job = self.add_job(game_running=True, game_state_stale=True, game_auto=True, game_reopen=True)
+        self.app.settings.update(game_display='window', **settings)
+        with patch('nicoview.studio_ui.GameWindowHost', self.Host), \
+                patch('nicoview.studio_ui.game_supported', lambda: ''):
+            self.app.handle_event('j1', {'type': 'job_ready', 'mode': 'play', 'player_pid': 0})
+            self.root.update()
+        return job, self.opened[-1][3]
+
+    def test_a_game_its_page_never_shows_after_a_reconnect_is_closed(self):
+        self.app.GAME_STALE_CHECK_MS = 0
+        job, host = self.reopen_after_reconnect()
+        self.root.after(20)
+        self.root.update()
+        self.assertTrue(host.closed)
+        self.assertFalse(job['game_running'])
+        self.assertNotIn('game_state_stale', job)
+
+    def test_a_game_its_page_loses_after_a_reconnect_is_closed(self):
+        self.app.GAME_STALE_CHECK_MS = 60000
+        self.app.GAME_END_GRACE_MS = 0
+        job, host = self.reopen_after_reconnect()
+        self.app.game_event('j1', host, {'type': 'game', 'running': False})  # still loading
+        self.root.after(20)
+        self.root.update()
+        self.assertFalse(host.closed)
+        self.app.game_event('j1', host, {'type': 'game', 'running': True})
+        self.app.close_ended_game('j1', host)  # the page shows the game: kept
+        self.assertFalse(host.closed)
+        self.app.game_event('j1', host, {'type': 'game', 'running': False})
+        self.root.after(20)
+        self.root.update()
+        self.assertTrue(host.closed)
+        self.assertFalse(job['game_running'])
+
+    def test_a_fresh_game_state_outranks_the_page(self):
+        self.app.GAME_STALE_CHECK_MS = 60000
+        job, host = self.reopen_after_reconnect()
+        self.app.handle_event('j1', {'type': 'game_state', 'state': 'start'})
+        self.assertNotIn('game_state_stale', job)
+        self.app.close_ended_game('j1', host)  # page never showed it, server says running
+        self.assertFalse(host.closed)
+
+    @unittest.skipUnless(game_window.os.name == 'nt', 'overlay is Windows only')
+    def test_an_overlay_opened_by_hand_does_not_come_back_as_a_window(self):
+        job = self.add_job(player_pid=4321)
+        with patch('nicoview.studio_ui.GameWindowHost', self.Host), \
+                patch('nicoview.studio_ui.game_supported', lambda: ''):
+            self.app.open_game()
+            host = self.opened[-1][3]
+            host.running = False
+            self.app.game_event('j1', host, {'type': 'closed'})  # mpv went away
+            self.app.settings['game_display'] = 'window'
+            self.app.handle_event('j1', {'type': 'job_ready', 'mode': 'play', 'player_pid': 5555})
+            self.root.update()
+        self.assertEqual(len(self.opened), 1)
+        self.assertNotIn('j1', self.app.game_windows)
 
     def test_a_pending_game_is_dropped_when_set_to_off(self):
         job = self.add_job(game_running=True, game_auto=True, game_reopen=True)
