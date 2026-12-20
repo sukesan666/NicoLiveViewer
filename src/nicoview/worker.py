@@ -33,6 +33,13 @@ def stream_plugin(session, url, on_comments, on_game=None):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
             self.disconnect_reason = None
+            # streamlink blocks its socket thread for up to 6 s after the
+            # 'stream' message and closes the socket unless the HLS stream
+            # was opened by then. messageServer follows 'stream', so a job
+            # that opens the stream late or never (comments only, a slow
+            # timeshift start) lost its comments. The worker closes the
+            # socket itself when the job ends.
+            self.opened.set()
 
         def on_message(self, wsapp, data):
             try:
@@ -40,7 +47,7 @@ def stream_plugin(session, url, on_comments, on_game=None):
                 if message.get('type')=='messageServer':
                     info=dict(message['data'])
                     info['archive']=getattr(self,'archive',False)
-                    if info['archive']:info['at']='now'
+                    if info['archive']:info['at']=getattr(self,'archive_at','now')
                     on_comments(info)
                 elif message.get('type')=='akashicMessageServer' and on_game and not getattr(self,'archive',False):
                     on_game(dict(message['data']))
@@ -64,6 +71,11 @@ def stream_plugin(session, url, on_comments, on_game=None):
             self.posting_allowed=data.get('user',{}).get('isLoggedIn') is True and data.get('program',{}).get('status')=='ON_AIR'
             self.wsclient=ViewerSocket(session,ws_url)
             self.wsclient.archive=self.is_timeshift
+            # An ended program's view at 'now' carries only 'next', nothing to
+            # walk back from; reading at its end time yields the archive.
+            end=self.program.get('endTime')
+            if self.is_timeshift and isinstance(end,(int,float)) and not isinstance(end,bool) and end>0:
+                self.wsclient.archive_at=str(int(end)+60)
             self.wsclient.poster=CommentPoster(self.wsclient.send_json,data.get('program',{}).get('openTime'))
             self.wsclient.start()
             hls=self._get_hls_stream_url()
@@ -555,6 +567,8 @@ class Worker:
             if self.recording and self.record_scope=='comments':
                 completed=self._wait_comments(url,quality)
                 self.recording.finish(completed)
+                # Zero comments is not a finished save.
+                completed=self.recording.metadata['state']=='complete'
                 self.event('recording',path=str(self.recording.path),state=self.recording.metadata['state'],metadata_path=str(self.recording.metadata_path))
             elif self.recording:
                 reconnect_attempts=0
@@ -624,6 +638,12 @@ class Worker:
                         if slate and not self.stop.is_set():
                             self.recording.write(slate)
                     self.event('status','再生・録画中' if self.mode=='both' else '録画中')
+                if completed and self.seekable:
+                    # A timeshift video can finish in under a minute; let the
+                    # archive comment download start before judging it done.
+                    deadline=time.monotonic()+30
+                    while not (self.receiver and self.receiver.thread) and time.monotonic()<deadline:
+                        if self.stop.wait(.2):break
                 if completed and self.seekable and self.receiver and self.receiver.thread:
                     self.event('status','過去コメントの保存を完了しています…')
                     completed=self.receiver.wait_complete(self.stop)
