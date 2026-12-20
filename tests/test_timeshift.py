@@ -162,9 +162,27 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(found[0]['episode'], '5話')
         self.assertEqual(s.take_timeshift_found(), [])
 
+    def test_timeshift_only_adds_no_live_reservations(self):
+        s = Scheduler()
+        s.add({'official_tag': 'アニメ', 'record_scope': 'comments', 'anime_filter': True}, 'record')
+        s.add({'official_tag': 'アニメ'}, 'record')  # a plain recording rule is not affected
+        for r in s.records: r['search_next_at'] = NOW - 1
+        catalog = MagicMock()
+        catalog.search.return_value = [
+            {'url': 'https://live.nicovideo.jp/watch/lv5', 'title': '作品 5話上映会', 'provider': 'official',
+             'status': 'RESERVED', 'channel_id': 'ch1', 'start': NOW + 9000}]
+        s.anime_live_save = False
+        s.expand_rules(catalog, NOW)
+        self.assertEqual([f['url'] for f in s.take_timeshift_found()], ['https://live.nicovideo.jp/watch/lv5'])
+        programs = [r for r in s.records if r.get('url')]
+        self.assertEqual([(r['mode'], r['record_scope']) for r in programs], [('record', 'full')])
+        comments_rule = next(r for r in s.records if r.get('record_scope') == 'comments' and r.get('official_tag'))
+        self.assertNotIn('https://live.nicovideo.jp/watch/lv5', comments_rule['seen'])
+
     def test_settings_defaults_and_bounds(self):
         d = clean_settings({})
         self.assertEqual((d['timeshift_auto'], d['reservation_budget'], d['reserve_lead_minutes']), (False, 8, 120))
+        self.assertFalse(d['timeshift_only'])
         d = clean_settings({'timeshift_auto': 'yes', 'reservation_budget': 500, 'reserve_lead_minutes': 5})
         self.assertEqual((d['timeshift_auto'], d['reservation_budget'], d['reserve_lead_minutes']), (False, 100, 40))
 

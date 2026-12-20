@@ -987,6 +987,8 @@ ENGLISH = {
     'コメントだけの保存は録画として予約してください。': 'Reserve comments-only saving as a recording.',
     'アニメ上映会のコメントの自動保存は登録済みです。': 'Auto-saving anime screening comments is already registered.',
     'タイムシフト': 'Timeshift',
+    'タイムシフトだけで保存する（生放送の保存をしない）': 'Timeshift only (no live save)',
+    'タイムシフトだけで保存します。予約できなかった番組（予約期限切れ・枠不足・アプリが起動していなかった）のコメントは保存されません。': 'Saving from timeshifts only. Comments of programs that could not be reserved (deadline passed, no free slot, app not running) are not saved.',
     '選択した登録を削除': 'Delete selected',
     '登録': 'Rule',
     '次の公式検索': 'Next official search',

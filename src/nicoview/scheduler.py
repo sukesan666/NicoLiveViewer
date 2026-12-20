@@ -120,6 +120,9 @@ class Scheduler:
         # Screenings found by comments-only anime rules: timeshift candidates
         # (design 3.4), drained by the app into its TimeshiftPlan.
         self.timeshift_found=[]
+        # False: anime comments rules only record timeshift candidates and
+        # add no live comments-only reservations (timeshift-only operation).
+        self.anime_live_save=True
         used=set()
         for r in (records if isinstance(records,list) else [])[:500]:
             try:
@@ -351,6 +354,9 @@ class Scheduler:
                             'work_title':anime_work_title(program.get('title'),program.get('author')),
                             'episode':anime_episode(program.get('title'))})
                         del self.timeshift_found[:-500]
+                        # Not marked seen: turning the live save back on still
+                        # reserves the programs still to come.
+                        if not self.anime_live_save:continue
                     if url in rule['seen']:continue
                     wanted={'play','record'} if rule['mode']=='both' else {rule['mode']}
                     occupied=set()

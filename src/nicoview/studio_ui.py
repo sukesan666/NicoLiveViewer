@@ -1000,6 +1000,7 @@ class StudioApp:
                 try:
                     from .catalog import Catalog
                     catalog=Catalog(cookies)
+                    self.scheduler.anime_live_save=not (self.settings.get('timeshift_auto') and self.settings.get('timeshift_only'))
                     added=self.scheduler.expand_rules(catalog,now)
                     for program in self.scheduler.take_timeshift_found():
                         try:self.timeshift_plan.add(program)
@@ -2411,9 +2412,17 @@ class StudioApp:
                        '自分で入れた予約は削除しません。\n\nオンにしますか？'),parent=frame.winfo_toplevel()):
                 self.timeshift_auto_var.set(False);return
             self.settings['timeshift_auto']=on;self.store.save_settings(self.settings)
+            self.timeshift_only_cb.state(['!disabled'] if on else ['disabled'])
             self.timeshift_last_run=0;self.refresh_timeshift_tab()
         ttk.Checkbutton(bar,text=tr('アニメ上映会のタイムシフト予約を自動で使う'),variable=self.timeshift_auto_var,command=toggle).pack(side='left')
+        self.timeshift_only_var=tk.BooleanVar(value=bool(self.settings.get('timeshift_only')))
+        def toggle_only():
+            self.settings['timeshift_only']=bool(self.timeshift_only_var.get());self.store.save_settings(self.settings)
+            self.refresh_timeshift_tab()
+        self.timeshift_only_cb=ttk.Checkbutton(bar,text=tr('タイムシフトだけで保存する（生放送の保存をしない）'),variable=self.timeshift_only_var,command=toggle_only)
+        self.timeshift_only_cb.pack(side='left',padx=(16,0))
         ttk.Label(bar,text=tr('使ってよい枠')).pack(side='left',padx=(16,4))
+        if not self.settings.get('timeshift_auto'):self.timeshift_only_cb.state(['disabled'])
         self.timeshift_budget_var=tk.StringVar(value=str(self.settings['reservation_budget']))
         def budget_changed(*_):
             try:value=int(self.timeshift_budget_var.get())
@@ -2432,7 +2441,10 @@ class StudioApp:
         tree=getattr(self,'timeshift_tree',None)
         if not tree or not tree.winfo_exists():return
         if not self.settings.get('timeshift_auto'):status=tr('タイムシフト自動予約はオフです。オンにすると、03:00 の検索で見つけた上映会を放送の{0}分前に予約します。').format(self.settings['reserve_lead_minutes'])
-        else:status=self.timeshift_status or tr('タイムシフト自動予約：次の確認を待っています（5分ごと）。')
+        else:
+            status=self.timeshift_status or tr('タイムシフト自動予約：次の確認を待っています（5分ごと）。')
+            if self.settings.get('timeshift_only'):
+                status+='\n'+tr('タイムシフトだけで保存します。予約できなかった番組（予約期限切れ・枠不足・アプリが起動していなかった）のコメントは保存されません。')
         self.timeshift_status_label.configure(text=status)
         tree.delete(*tree.get_children())
         for e in sorted(self.timeshift_plan.snapshot(),key=lambda e:(e['start'] or 0,e['id'])):
