@@ -85,17 +85,20 @@ class ThumbnailCacheTests(unittest.TestCase):
             original=catalog._download_thumbnail
             def download(*args,**kwargs):
                 entered.set();return original(*args,**kwargs)
-            catalog._THUMB_NETWORK_LOCK.acquire()
+            # A lock of this test's own: a download left running by an earlier
+            # test must not keep this one waiting on the shared lock.
+            lock=threading.Lock()
+            lock.acquire()
             try:
-                with patch.object(catalog,'_thumbnail_cache',return_value=cache),patch.object(catalog,'clean_old_thumbnails'),patch.object(catalog,'_THUMB_SESSION',http),patch.object(catalog,'_download_thumbnail',side_effect=download):
+                with patch.object(catalog,'_THUMB_NETWORK_LOCK',lock),patch.object(catalog,'_thumbnail_cache',return_value=cache),patch.object(catalog,'clean_old_thumbnails'),patch.object(catalog,'_THUMB_SESSION',http),patch.object(catalog,'_download_thumbnail',side_effect=download):
                     with ThreadPoolExecutor(max_workers=1) as pool:
                         result=pool.submit(catalog.thumbnail_bytes,'https://secure-dcdn.cdn.nimg.jp/test.jpg',cancel=cancel)
                         self.assertTrue(entered.wait(1))
-                        cancel.set();catalog._THUMB_NETWORK_LOCK.release()
+                        cancel.set();lock.release()
                         self.assertIsNone(result.result(2))
                     http.get.assert_not_called()
             finally:
-                if catalog._THUMB_NETWORK_LOCK.locked():catalog._THUMB_NETWORK_LOCK.release()
+                if lock.locked():lock.release()
 
     def test_cancelled_owner_does_not_cancel_an_active_subscriber(self):
         with tempfile.TemporaryDirectory() as folder:

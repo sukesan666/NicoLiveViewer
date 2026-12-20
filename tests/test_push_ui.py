@@ -103,7 +103,10 @@ class PushUiTests(unittest.TestCase):
         payload['data']['created_at']=datetime.now(timezone.utc).isoformat()
         self.app.scheduler.add({'user_id':'10001'},'record')
         self.app.settings.update(recording_dir=self.temp.name,ffmpeg_path=__file__)
-        with patch('nicoview.catalog.Catalog') as catalog, patch.object(self.app,'launch',return_value=True) as launch:
+        # The live-start toast would download the real icon on a thread of
+        # its own and outlive this test.
+        with patch('nicoview.catalog.Catalog') as catalog, patch.object(self.app,'launch',return_value=True) as launch, \
+                patch.object(self.app.windows_notification,'notify'):
             self.app.handle_push(payload)
             self.app.poll()
             self.assertEqual(launch.call_count,1)
