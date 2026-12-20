@@ -26,7 +26,7 @@ class ShellTests(unittest.TestCase):
     def test_background_startup_removes_restored_expired_recording(self):
         store=PreferenceStore(Path(self.temp.name)/'startup')
         store.save_settings({'first_run_complete':True})
-        store.save_state({'reservations':[
+        store.save_state({'default_anime_comments_rule':True,'reservations':[
             {'id':'expired','url':'https://live.nicovideo.jp/watch/lv1','start':1000,'mode':'record'},
             {'id':'recurring','user_id':'123','mode':'record'}]})
         root=tk.Tk();root.withdraw();startup=None

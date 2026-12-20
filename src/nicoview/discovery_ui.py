@@ -31,8 +31,12 @@ def thumbnail_png(raw,ffmpeg_path):
 
 
 class _Selector:
-    def __init__(self, root, cookies, on_select, schedule=False,ffmpeg_path='',schedule_mode=None,on_reservations=None,reserved_keys=None,on_uncheck=None):
+    def __init__(self, root, cookies, on_select, schedule=False,ffmpeg_path='',schedule_mode=None,on_reservations=None,reserved_keys=None,on_uncheck=None,
+                 list_rules=None,remove_rule=None,search_rules=None):
         self.on_select=on_select
+        # Saved official tag / keyword rules: listed in their tabs when the
+        # input is empty, and deleted from there (list_rules(kind) -> dicts).
+        self.list_rules=list_rules;self.remove_rule=remove_rule;self.search_rules=search_rules;self.rule_rows={}
         # When both are given, a checkbox mirrors a saved reservation (check = reserve, uncheck = cancel).
         self.reserved_keys=reserved_keys;self.on_uncheck=on_uncheck
         self.ffmpeg_path=ffmpeg_path
@@ -63,6 +67,8 @@ class _Selector:
         self.entry.pack(side='left',fill='x',expand=True)
         self.entry.bind('<Return>',lambda e:self.request_load(force=True))
         ttk.Button(self._search_bar,text=tr('検索'),command=lambda:self.request_load(force=True)).pack(side='left',padx=(8,0))
+        self._rule_delete_button=ttk.Button(self._search_bar,text=tr('選択した登録を削除'),command=lambda:self.delete_rules(self.tree.selection()))
+        self._rule_search_button=ttk.Button(self._search_bar,text=tr('今すぐ登録'),command=self.search_rules_now)
         self.status=tk.StringVar(value='')
         self._status_label=ttk.Label(content,textvariable=self.status,wraplength=940)
         self._status_label.pack(fill='x',padx=10,pady=4)
@@ -83,6 +89,7 @@ class _Selector:
         self.tree.bind('<ButtonRelease-1>',self._toggle)
         self.tree.bind('<Button-3>',self._show_menu)
         self.tree.bind('<space>',self._toggle)
+        self.tree.bind('<Delete>',lambda e:self.delete_rules(self.tree.selection()))
         self.tree.bind('<Double-1>',lambda e:self.choose('play') if not self.schedule else None)
         bottom=ttk.Frame(content);bottom.pack(side='bottom',fill='x',padx=10,pady=10,before=body)
         label=(tr('クリックでチェックすると、その場で予約されます（チェックを外すと解除）。チェックは次回も残ります。') if self.persistent else
@@ -90,7 +97,7 @@ class _Selector:
         ttk.Label(bottom,text=label,wraplength=700).pack(anchor='w',pady=(0,6))
         if schedule:
             ttk.Label(bottom,text=tr('予約したユーザー・チャンネルをニコニコでフォローし、放送開始のプッシュ通知で実行します。'),wraplength=700).pack(anchor='w',pady=(0,6))
-        actions=[(tr('再生＋録画を予約'),'both'),(tr('再生を予約'),'play'),(tr('録画を予約'),'record')] if schedule else [(tr('再生＋録画'),'both'),(tr('録画'),'record'),(tr('再生'),'play')]
+        actions=[(tr('再生＋録画を予約'),'both'),(tr('再生を予約'),'play'),(tr('録画を予約'),'record'),(tr('タイムシフトで録画を予約'),'timeshift')] if schedule else [(tr('再生＋録画'),'both'),(tr('録画'),'record'),(tr('再生'),'play')]
         if schedule and on_reservations:
             ttk.Button(actions_row,text=tr('予約と履歴'),command=on_reservations).pack(side='left',padx=3)
         for label,mode in actions:
@@ -110,6 +117,12 @@ class _Selector:
         else:
             if self._search_bar.winfo_manager():
                 self._search_bar.pack_forget()
+        rule_tab=bool(self.schedule and self.list_rules and self.remove_rule and self.kind in ('keyword','official_tag'))
+        if rule_tab and not self._rule_delete_button.winfo_manager():
+            if self.search_rules:self._rule_search_button.pack(side='left',padx=(8,0))
+            self._rule_delete_button.pack(side='left',padx=(8,0))
+        elif not rule_tab and self._rule_delete_button.winfo_manager():
+            self._rule_search_button.pack_forget();self._rule_delete_button.pack_forget()
 
     def _on_tab_changed(self,_event=None):
         self._sync_search_bar()
@@ -157,14 +170,12 @@ class _Selector:
         self.cancel.set();self.cancel=threading.Event();cancel=self.cancel
         self.generation+=1;generation=self.generation
         self._loading_key=key;self._active_key=key;self._loaded_key=None
-        self.rows.clear();self.images.clear();self.checked.clear();self._session_toggled.clear();self.visible_keys=()
+        self.rows.clear();self.images.clear();self.checked.clear();self._session_toggled.clear();self.visible_keys=();self.rule_rows.clear()
         self.tree.delete(*self.tree.get_children())
-        if kind=='keyword' and not query:
+        self._set_headings(rules=False)
+        if kind in ('keyword','official_tag') and not query:
             self._loading_key=None;self._loaded_key=key
-            self.status.set(tr('入力欄にキーワードを入力して「読み込み」を押すか、上の予約ボタンで登録してください。公式検索は毎日午前3時（日本時間）、取得失敗時は1時間おきです。'));return
-        if kind=='official_tag' and not query:
-            self._loading_key=None;self._loaded_key=key
-            self.status.set(tr('入力欄にタグを入力して「読み込み」を押すか、上の予約ボタンで登録してください。公式検索は毎日午前3時（日本時間）、取得失敗時は1時間おきです。'));return
+            self._show_rules(kind);return
         if kind in ('search','url') and not query:
             self._loading_key=None;self._loaded_key=key
             self.status.set(tr('検索語を入力してください。') if kind=='search' else tr('番組URLまたは lv 番組番号、チャンネル番号（ch…）を入力してください。'));return
@@ -326,6 +337,54 @@ class _Selector:
         else:self.checked.add(key)
         self.tree.item(key,text=('☑ ' if key in self.checked else '☐ ')+self.rows[key]['title'])
 
+    MODE_LABELS={'play':'再生','record':'録画','both':'再生＋録画'}
+
+    def _set_headings(self,rules):
+        names=((tr('登録'),tr('動作'),tr('次の公式検索'),tr('状態')) if rules else
+               (tr('番組 / ユーザー'),tr('放送者'),tr('開始予定'),tr('状態')))
+        for column,text in zip(('#0','author','start','status'),names):self.tree.heading(column,text=text)
+
+    def _show_rules(self,kind):
+        """List the saved tag / keyword rules of this tab (input empty)."""
+        label=tr('タグ') if kind=='official_tag' else tr('キーワード')
+        rules=self.list_rules(kind) if self.schedule and self.list_rules else []
+        self._set_headings(rules=bool(rules))
+        for rule in rules:
+            iid='rule:'+rule['id']
+            mode=(tr('タイムシフト録画') if rule.get('via_timeshift') else
+                  tr('コメント保存') if rule.get('record_scope')=='comments' else tr(self.MODE_LABELS.get(rule.get('mode'),rule.get('mode',''))))
+            self.rule_rows[iid]=rule
+            self.tree.insert('','end',iid=iid,text=rule.get('value',''),values=(mode,rule.get('next_search',''),tr(rule.get('message',''),context='state')))
+        if rules:
+            self.status.set(tr('登録済みの{0}：{1}件。選んで「選択した登録を削除」（Delete キー、右クリック）で削除できます。入力欄に入れて「検索」で番組を見る、上の予約ボタンで追加登録します。公式検索は毎日午前3時（日本時間）です。').format(label,len(rules)))
+        else:
+            self.status.set(tr('登録済みの{0}はありません。入力欄に入れて「検索」で番組を見るか、上の予約ボタンで登録してください。公式検索は毎日午前3時（日本時間）、取得失敗時は1時間おきです。').format(label))
+
+    def search_rules_now(self):
+        """Run the official search of the selected rules (all in this tab
+        when none is selected) now instead of at 3:00."""
+        if not self.search_rules or self.kind not in ('keyword','official_tag'):return
+        if self.query.get().strip():
+            self.query.set('');self.request_load(force=True)
+            self.status.set(tr('登録済みの一覧に戻しました。選んで（または選ばずに全部）もう一度「今すぐ登録」を押してください。'));return
+        picked=[self.rule_rows[k]['id'] for k in self.tree.selection() if k in self.rule_rows]
+        ids=picked or [r['id'] for r in self.rule_rows.values()]
+        if not ids:
+            self.status.set(tr('登録がありません。入力欄に入れて上の予約ボタンで登録してください。'));return
+        count=self.search_rules(ids)
+        self.status.set(tr('{0}件の登録で公式検索を始めました。見つかった番組は予約に追加され、通知でお知らせします。').format(count) if count
+                        else tr('検索できる登録がありませんでした（無効になっている登録は検索しません）。'))
+
+    def delete_rules(self,keys):
+        rules=[self.rule_rows[k] for k in keys if k in self.rule_rows]
+        if not rules or not self.remove_rule:return
+        names='\n'.join(r.get('title') or r.get('value','') for r in rules[:10])
+        if len(rules)>10:names+='\n'+tr('ほか{0}件').format(len(rules)-10)
+        if not messagebox.askyesno(tr('登録の削除'),tr('次の登録を削除しますか？\n毎日の公式検索で予約されなくなります（すでに入った番組の予約は残ります）。')+'\n\n'+names,parent=self.window):return
+        for rule in rules:self.remove_rule(rule['id'])
+        self.request_load(force=True)
+        self.status.set(tr('{0}件の登録を削除しました。').format(len(rules)))
+
     def get_browser_url(self):
         kind=self.kind;query=self.query.get().strip()
         from urllib.parse import quote
@@ -361,6 +420,17 @@ class _Selector:
     def _show_menu(self,event):
         row=self.tree.identify_row(event.y)
         if not row:return
+        if row in self.rule_rows:
+            if row not in self.tree.selection():self.tree.selection_set(row)
+            self.tree.focus(row)
+            value=self.rule_rows[row].get('value','')
+            menu=tk.Menu(self.tree,tearoff=False)
+            menu.add_command(label=tr('この登録の番組を検索'),command=lambda v=value:(self.query.set(v),self.request_load(force=True)))
+            menu.add_separator()
+            menu.add_command(label=tr('選択した登録を削除'),command=lambda:self.delete_rules(self.tree.selection()))
+            try:menu.tk_popup(event.x_root,event.y_root)
+            finally:menu.grab_release()
+            return
         self.tree.selection_set(row);self.tree.focus(row)
         p=self.rows.get(row)
         url=web_url_for_item(p) if p else ''
@@ -371,10 +441,10 @@ class _Selector:
             menu.add_command(label=tr('既定のブラウザで表示する'),command=lambda u=url:webbrowser.open(u))
             menu.add_separator()
         if self.schedule:
-            for label,mode in [(tr('再生＋録画を予約'),'both'),(tr('再生を予約'),'play'),(tr('録画を予約'),'record')]:
+            for label,mode in [(tr('再生＋録画を予約'),'both'),(tr('再生を予約'),'play'),(tr('録画を予約'),'record'),(tr('タイムシフトで録画を予約'),'timeshift')]:
                 menu.add_command(label=label,command=lambda m=mode:self.choose(m,row=row))
         else:
-            for label,mode in [(tr('再生＋録画'),'both'),(tr('録画'),'record'),(tr('再生'),'play')]:
+            for label,mode in [(tr('再生＋録画'),'both'),(tr('録画'),'record'),(tr('再生'),'play'),(tr('コメントだけ保存'),'comments')]:
                 menu.add_command(label=label,command=lambda m=mode:self.choose(m,row=row))
         try:menu.tk_popup(event.x_root,event.y_root)
         finally:menu.grab_release()
@@ -387,7 +457,11 @@ class _Selector:
             label=tr('タグ') if self.kind=='official_tag' else tr('キーワード')
             if not val or len(val)>100:
                 self.status.set(tr('{0}は1～100文字で入力してください。').format(label));return
-            self.on_select({field:val},mode)
+            if mode=='timeshift':error=self.on_select({field:val,'via_timeshift':True},'record')
+            else:error=self.on_select({field:val},mode)
+            if not error and self.list_rules:
+                # Show the saved list with the new rule in it.
+                self.query.set('');self.request_load(force=True)
             return
         if row is not None:
             keys=(row,)
@@ -405,7 +479,16 @@ class _Selector:
                 prev_mode=self._session_toggled.get(key)
                 if self.persistent and prev_mode=='auto' and mode!=self.schedule_mode:
                     self.on_uncheck(program,self.schedule_mode)
-                error=self.on_select(program,mode)
+                if mode=='comments' and not self.schedule:
+                    # Comments-only saving is a record job without video.
+                    error=self.on_select(program,'record',record_scope='comments')
+                elif mode=='timeshift':
+                    if not program.get('url'):
+                        self.status.set(tr('タイムシフトで録画できるのは番組だけです（ユーザー・チャンネルは不可）。'));continue
+                    error=self.on_select(dict(program,via_timeshift=True),'record',show=False)
+                    if not error:self.status.set(tr('タイムシフトで録画する予定に追加しました：')+str(program.get('title','')))
+                    continue
+                else:error=self.on_select(program,mode)
                 if not error and self.schedule:
                     self._session_toggled[key]=mode
                     self.checked.add(key)
@@ -417,6 +500,6 @@ class DiscoveryWindow(_Selector):
     def __init__(self,root,cookies,on_select,ffmpeg_path=''):super().__init__(root,cookies,on_select,False,ffmpeg_path)
 
 class SchedulePicker(_Selector):
-    def __init__(self,root,cookies,on_select,ffmpeg_path='',mode='play',on_reservations=None,reserved_keys=None,on_uncheck=None):
+    def __init__(self,root,cookies,on_select,ffmpeg_path='',mode='play',on_reservations=None,reserved_keys=None,on_uncheck=None,list_rules=None,remove_rule=None,search_rules=None):
         if mode not in ('play','record','both'):raise ValueError(tr('予約方法が不正です。'))
-        super().__init__(root,cookies,on_select,True,ffmpeg_path,mode,on_reservations,reserved_keys,on_uncheck)
+        super().__init__(root,cookies,on_select,True,ffmpeg_path,mode,on_reservations,reserved_keys,on_uncheck,list_rules,remove_rule,search_rules)

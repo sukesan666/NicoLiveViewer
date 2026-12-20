@@ -33,6 +33,13 @@ def stream_plugin(session, url, on_comments, on_game=None):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
             self.disconnect_reason = None
+            # streamlink blocks its socket thread for up to 6 s after the
+            # 'stream' message and closes the socket unless the HLS stream
+            # was opened by then. messageServer follows 'stream', so a job
+            # that opens the stream late or never (comments only, a slow
+            # timeshift start) lost its comments. The worker closes the
+            # socket itself when the job ends.
+            self.opened.set()
 
         def on_message(self, wsapp, data):
             try:
@@ -40,7 +47,7 @@ def stream_plugin(session, url, on_comments, on_game=None):
                 if message.get('type')=='messageServer':
                     info=dict(message['data'])
                     info['archive']=getattr(self,'archive',False)
-                    if info['archive']:info['at']='now'
+                    if info['archive']:info['at']=getattr(self,'archive_at','now')
                     on_comments(info)
                 elif message.get('type')=='akashicMessageServer' and on_game and not getattr(self,'archive',False):
                     on_game(dict(message['data']))
@@ -64,6 +71,11 @@ def stream_plugin(session, url, on_comments, on_game=None):
             self.posting_allowed=data.get('user',{}).get('isLoggedIn') is True and data.get('program',{}).get('status')=='ON_AIR'
             self.wsclient=ViewerSocket(session,ws_url)
             self.wsclient.archive=self.is_timeshift
+            # An ended program's view at 'now' carries only 'next', nothing to
+            # walk back from; reading at its end time yields the archive.
+            end=self.program.get('endTime')
+            if self.is_timeshift and isinstance(end,(int,float)) and not isinstance(end,bool) and end>0:
+                self.wsclient.archive_at=str(int(end)+60)
             self.wsclient.poster=CommentPoster(self.wsclient.send_json,data.get('program',{}).get('openTime'))
             self.wsclient.start()
             hls=self._get_hls_stream_url()
@@ -82,7 +94,8 @@ class Worker:
         self.can_post=False
         self.timeline=None;self.recording=None;self.proxy=None;self.seekable=False;self.position=0.0;self.mode='play'
         self.media_started=None;self.begin_time=0;self.open_time=0
-        self.ready_sent=False
+        self.ready_sent=False;self.ready_lock=threading.Lock()
+        self.record_scope='full';self.pending_comments=[];self.pending_lock=threading.Lock()
         self.playback_finished=threading.Event()
         self.stall_timeout=12.0
 
@@ -231,6 +244,9 @@ class Worker:
         if info.get('archive'):
             self.seekable=True
             if self.timeline is None:self.timeline=Timeline()
+        if info.get('archive') or self.record_scope=='comments':
+            # Comments-only live saving positions comments from beginTime too,
+            # and messageServer can arrive before run() reads the program.
             program=getattr(self.plugin,'program',{})
             if isinstance(program,dict):
                 self.begin_time=program.get('beginTime',0) or 0;self.open_time=program.get('openTime',0) or 0
@@ -245,10 +261,27 @@ class Worker:
                               else (comment.position or 0)-(self.begin_time-self.open_time if self.begin_time and self.open_time else 0))
                     comment=replace(comment,position=max(0,position))
                     if self.timeline is not None:self.timeline.add(comment)
+                elif self.record_scope=='comments':
+                    # No video to align with: use seconds from the program's
+                    # beginTime, the same base as timeshift.
+                    if comment.timestamp is not None and self.begin_time:
+                        position=max(0,comment.timestamp-self.begin_time)
+                    else:
+                        position=max(0,time.monotonic()-self.media_started) if self.media_started else 0
+                    with self.pending_lock:
+                        if self.recording is None:
+                            # Comments that arrive before the Recording exists.
+                            if len(self.pending_comments)<20000:self.pending_comments.append((comment,position))
+                            return
+                    self.recording.add_comment(comment,position)
+                    self._comments_ready()
+                    return
                 else:
                     position=max(0,time.monotonic()-self.media_started) if self.media_started else 0
                     self.comments.add(comment)
-                if self.recording:self.recording.add_comment(comment,position)
+                if self.recording:
+                    self.recording.add_comment(comment,position)
+                    if self.record_scope=='comments':self._comments_ready()
         receiver=CommentReceiver(report);self.receiver=receiver
         receiver.start(info,self.auth.session,deliver)
 
@@ -290,6 +323,74 @@ class Worker:
         except Exception:
             if plugin is not None:self._close_plugin(plugin)
             return None
+
+    def _comments_ready(self):
+        with self.ready_lock:
+            if self.ready_sent:return
+            self.ready_sent=True
+        self.event('job_ready',mode=self.mode,player_pid=0)
+
+    def _wait_comments(self,url,quality):
+        """Comments-only saving: the HLS stream is never opened.
+
+        Timeshift completes once the archive receiver has walked every past
+        segment; live completes when the program ends.  A dropped websocket
+        on a live program is reopened (websocket only) at most three times.
+        """
+        stop=self.stop;ident=self.current
+        def ready():
+            if ident==self.current and not stop.is_set():self._comments_ready()
+        timer=threading.Timer(10,ready);timer.daemon=True;timer.start()
+        try:
+            if self.seekable:
+                self.event('status','過去コメントを保存しています…')
+                deadline=time.monotonic()+30
+                while self.receiver is None and time.monotonic()<deadline:
+                    if stop.wait(.2):return False
+                if stop.is_set():return False
+                if self.receiver is None:raise ValueError('コメントを取得できませんでした。視聴権限があるか確認してください。')
+                while True:
+                    receiver=self.receiver
+                    if receiver is None or not receiver.wait_complete(stop):return False
+                    # A new messageServer replaces the receiver; wait for that one too.
+                    if self.receiver is receiver:break
+                self.event('status','番組の過去コメントを保存しました。')
+                return True
+            self.event('status','コメント保存中')
+            last_refresh=time.monotonic();connected_at=last_refresh;attempts=0
+            while not stop.wait(5):
+                now=time.monotonic()
+                refresh=now-last_refresh>=30
+                if refresh:last_refresh=now
+                ws=getattr(self.plugin,'wsclient',None)
+                alive=getattr(ws,'is_alive',None)
+                dropped=ws is None or bool(getattr(ws,'disconnect_reason',None)) or (callable(alive) and not alive())
+                if self.is_program_ended(refresh=refresh or dropped):
+                    self.event('status','番組の放送が終了しました。残りのコメントを受信しています…')
+                    # Let comments still in flight reach the sidecar.
+                    if stop.wait(10):return False
+                    self.event('status','番組の放送が終了しました。')
+                    return True
+                if attempts and now-connected_at>=60:attempts=0
+                if not dropped:continue
+                if not self.settings.get('reconnect',True) or attempts>=3:
+                    self.event('error','コメントの接続が終了しました。')
+                    return False
+                if self.plugin is not None:self._close_plugin(self.plugin)
+                self.event('status','再接続中…')
+                reopened=None
+                while attempts<3:
+                    attempts+=1
+                    if stop.wait(3*attempts):return False
+                    reopened=self._reopen_live_stream(url,quality)
+                    if reopened is not None:break
+                if reopened is None:
+                    self.event('error','コメントの接続が終了しました。')
+                    return False
+                connected_at=time.monotonic()
+                self.event('status','コメント保存中')
+            return False
+        finally:timer.cancel()
 
     def _watch_player(self):
         player=self.player;stop=self.stop;ipc=self.ipc
@@ -361,9 +462,13 @@ class Worker:
     def run(self,message):
         completed=False;self.recording=None;self.proxy=None;self.timeline=None;self.position=0.0;self.seekable=False
         self.mode=message.get('mode','play');self.media_started=None
+        self.record_scope=message.get('record_scope','full')
+        with self.pending_lock:self.pending_comments=[]
         self.ready_sent=False;self.player_completed=False;self.playback_finished.clear()
         try:
             if self.mode not in ('play','record','both'):raise ValueError('再生モードを確認してください。')
+            if self.record_scope not in ('full','comments') or (self.record_scope=='comments' and self.mode!='record'):
+                raise ValueError('再生モードを確認してください。')
             path=message.get('player_path','')
             if self.mode!='record':
                 if self.settings['svp_enabled']:path=svp.player_path(self.settings['svp_player_path'])
@@ -412,6 +517,15 @@ class Worker:
             ffmpeg=message.get('ffmpeg_path','')
             if ffmpeg:self.auth.session.set_option('ffmpeg-ffmpeg',ffmpeg)
             self.auth.session.set_option('ffmpeg-fout','mpegts')
+            if message.get('use_ticket') is True:
+                # A reserved timeshift serves nothing until its one viewing
+                # ticket is used (the watch page's 視聴する button). The app
+                # only asks for this on jobs it planned (design 3.4).
+                if not self.auth.session.http.cookies.get('user_session'):
+                    raise ValueError('タイムシフトの視聴にはログインが必要です。')
+                self.event('status','タイムシフトの視聴を開始しています…')
+                from .timeshift import TimeshiftClient
+                TimeshiftClient([],session=self.auth.session.http).use_ticket(url.rsplit('/',1)[-1])
             self.event('status','番組に接続しています…')
             ident=self.current
             self.plugin=stream_plugin(self.auth.session,url,lambda info:self._on_comments(info,ident),
@@ -438,7 +552,15 @@ class Worker:
                       'id':str(getattr(self.plugin,'id','')),'provider':str(program.get('providerType','')),'status':str(program.get('status',''))}
             self.event('metadata',**metadata,seekable=self.seekable,local_path='')
             if self.mode in ('record','both'):
-                self.recording=Recording(self.settings.get('recording_dir',''),metadata)
+                if self.record_scope=='comments':
+                    with self.pending_lock:
+                        info=message.get('program_info')
+                        info={k:str(v)[:300] for k,v in info.items() if k in ('channel_id','work_title','episode')} if isinstance(info,dict) else {}
+                        self.recording=Recording(self.settings.get('recording_dir',''),
+                                                 dict(metadata,begin_time=self.begin_time,open_time=self.open_time,**info),comments_only=True)
+                        for c,position in self.pending_comments:self.recording.add_comment(c,position)
+                        self.pending_comments=[]
+                else:self.recording=Recording(self.settings.get('recording_dir',''),metadata)
                 if self.timeline is not None:
                     with self.timeline.lock:
                         for c in self.timeline.items:self.recording.add_comment(c,c.position)
@@ -449,8 +571,15 @@ class Worker:
             self.media_started=time.monotonic()
             self.can_post=self.mode!='record' and getattr(self.plugin,'posting_allowed',False) is True and any(c.name=='user_session' and not c.is_expired() for c in self.auth.session.http.cookies)
             self.emit({'type':'post_ready','request_id':self.current,'enabled':self.can_post,'url':url})
-            self.event('status','録画中' if self.mode=='record' else ('再生・録画中' if self.mode=='both' else '再生中'))
-            if self.recording:
+            if self.record_scope!='comments':
+                self.event('status','録画中' if self.mode=='record' else ('再生・録画中' if self.mode=='both' else '再生中'))
+            if self.recording and self.record_scope=='comments':
+                completed=self._wait_comments(url,quality)
+                self.recording.finish(completed)
+                # Zero comments is not a finished save.
+                completed=self.recording.metadata['state']=='complete'
+                self.event('recording',path=str(self.recording.path),state=self.recording.metadata['state'],metadata_path=str(self.recording.metadata_path))
+            elif self.recording:
                 reconnect_attempts=0
                 while not self.stop.is_set():
                     disconnected_at=None
@@ -530,7 +659,7 @@ class Worker:
         except ValueError as exc:
             # Only explicit application messages, never raw network/credential payloads.
             text=str(exc)
-            self.event('error',text if any(text.startswith(p) for p in ('SVP','VapourSynth','mpv.exe','ログイン','メール','再生できる','認証コード','https://','番組URL','録画','コメントファイル','番組の放送'))
+            self.event('error',text if any(text.startswith(p) for p in ('SVP','VapourSynth','mpv.exe','ログイン','メール','再生できる','認証コード','https://','番組URL','録画','コメントファイル','コメントを取得','番組の放送','タイムシフト','番組が見つかりません','ページ'))
                        else '入力または接続内容を確認してください。')
         except BrokenPipeError:
             if not self.stop.is_set():self.event('status','プレイヤーが終了しました。')

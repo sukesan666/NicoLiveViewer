@@ -12,6 +12,9 @@ from .url import normalize_url
 def keyword_text(value):
     return unicodedata.normalize('NFKC',str(value)).casefold().strip()
 
+def _comments_only(record):
+    return record.get('mode')=='record' and record.get('record_scope','full')=='comments'
+
 def reservation_key(item):
     """Key shared by picker rows and saved reservations: 'lv123', 'channel:ch456', or 'user:456'."""
     if not isinstance(item,dict) or item.get('keyword') or item.get('official_tag'):return ''
@@ -31,6 +34,64 @@ def reservation_key(item):
 
 JST=timezone(timedelta(hours=9))
 SEARCH_CALENDAR='daily-03-jst'
+
+ANIME_TAG='アニメ'
+ANIME_RULE_TITLE='アニメ上映会のコメント（毎日自動）'
+# Anime episodes air as official programs whose title ends in 上映会
+# (「11話上映会」「1～11話振り返り上映会」).  The strict form also needs an
+# episode marker; titles are NFKC-normalized first, so ～ becomes ~.
+ANIME_SCREENING=re.compile(r'上映会$')
+ANIME_EPISODE=re.compile(r'(\d+(?:[~〜-]\d+)?話|[一二三四五六七八九十]+枚目|request\s*\d+\.?)\s*(?:振り返り)?上映会$',re.IGNORECASE)
+
+
+def _channel(value):
+    text=str(value or '').strip()
+    if re.fullmatch(r'[0-9]+',text):text='ch'+text
+    return text if re.fullmatch(r'ch[0-9]+',text) else ''
+
+
+def _screening_title(title):
+    # NFKC, without bracketed notes such as 【ニコニコプレミアム限定】 that may follow 上映会.
+    return re.sub(r'\s+',' ',re.sub(r'【[^】]*】',' ',unicodedata.normalize('NFKC',str(title or '')))).strip()
+
+
+def anime_episode(title):
+    """Episode text of an anime screening title ('11話', '1~11話'), or ''."""
+    m=ANIME_EPISODE.search(_screening_title(title))
+    return m.group(1) if m else ''
+
+
+def anime_work_title(title,author=''):
+    """Work name of an anime screening: the title before 'N話上映会'.
+
+    The program's author is often the company that runs the channel
+    (株式会社ドワンゴ), so it is only the fallback."""
+    text=_screening_title(title)
+    m=ANIME_EPISODE.search(text)
+    work=re.sub(r'\s*第\s*$','',text[:m.start()]).strip(' 　:：') if m else ''
+    return (work or str(author or '').strip())[:300]
+
+
+def is_anime_screening(program,rule):
+    """An official anime episode screening on a work channel (design 3.3)."""
+    channel=_channel(program.get('channel_id'))
+    if not channel:return False
+    title=unicodedata.normalize('NFKC',str(program.get('title') or '')).strip()
+    if not (ANIME_EPISODE if rule.get('anime_strict') else ANIME_SCREENING).search(title):return False
+    folded=keyword_text(title)
+    if any(keyword_text(k) and keyword_text(k) in folded for k in rule.get('exclude_keywords') or ()):return False
+    channels=rule.get('channel_ids') or []
+    return not channels or channel in channels
+
+
+def _text_list(value,check=None,limit=100):
+    if not isinstance(value,(list,tuple)):return []
+    result=[]
+    for item in value[:limit]:
+        text=str(item).strip()[:100] if isinstance(item,(str,int)) and not isinstance(item,bool) else ''
+        if check:text=check(text)
+        if text and text not in result:result.append(text)
+    return result
 
 
 def next_official_search(now, inclusive=False):
@@ -59,6 +120,12 @@ def _thumbnail_url(value):
 class Scheduler:
     def __init__(self,records=None):
         self.lock=threading.RLock();self.records=[];self.pending_push={}
+        # Screenings found by comments-only anime rules: timeshift candidates
+        # (design 3.4), drained by the app into its TimeshiftPlan.
+        self.timeshift_found=[]
+        # False: anime comments rules only record timeshift candidates and
+        # add no live comments-only reservations (timeshift-only operation).
+        self.anime_live_save=True
         used=set()
         for r in (records if isinstance(records,list) else [])[:500]:
             try:
@@ -88,6 +155,9 @@ class Scheduler:
                     if matched:r['source']=matched['title']
     def add(self,program,mode,_restore=False):
         if mode not in ('play','record','both'):raise ValueError('実行方法を選択してください。')
+        record_scope=program.get('record_scope') or 'full'
+        if record_scope not in ('full','comments'):raise ValueError('実行方法を選択してください。')
+        if record_scope=='comments' and mode!='record':raise ValueError('コメントだけの保存は録画として予約してください。')
         url=program.get('url','');user=str(program.get('user_id',''))[:100]
         keyword=str(program.get('keyword','')).strip()
         official_tag=str(program.get('official_tag','')).strip()
@@ -125,6 +195,9 @@ class Scheduler:
         item['notify_user_id']=notify_user if re.fullmatch(r'[0-9]{1,20}',notify_user) else ''
         notify_channel=str(program.get('notify_channel_id') or channel_id)
         item['notify_channel_id']=notify_channel if re.fullmatch(r'ch[0-9]+',notify_channel) else ''
+        item['record_scope']=record_scope
+        for key in ('episode','work_title'):
+            if url and program.get(key):item[key]=str(program[key])[:300]
         stamp=program.get('last_push_at',0)
         item['last_push_at']=stamp if isinstance(stamp,(int,float)) and math.isfinite(stamp) and stamp>=0 else 0
         if keyword or official_tag:
@@ -144,22 +217,58 @@ class Scheduler:
             item['search_schedule']=SEARCH_CALENDAR
         if keyword:item.update(keyword=keyword,title='公式キーワード：'+keyword)
         if official_tag:item.update(official_tag=official_tag,title='公式タグ：'+official_tag)
+        via_timeshift=bool(program.get('via_timeshift')) and bool(keyword or official_tag)
+        if via_timeshift:
+            # Found programs go to the timeshift plan: reserved before the
+            # broadcast, fetched after it (design 3.4), never recorded live.
+            if mode!='record':raise ValueError('タイムシフトでの保存は録画として予約してください。')
+            item.update(via_timeshift=True,title=item['title']+'（タイムシフト）')
+        if official_tag and program.get('anime_filter'):
+            # Rule extension: official tag search narrowed to anime screenings.
+            item.update(anime_filter=True,anime_strict=bool(program.get('anime_strict')),
+                        channel_ids=_text_list(program.get('channel_ids'),_channel),
+                        exclude_keywords=_text_list(program.get('exclude_keywords')),
+                        title=ANIME_RULE_TITLE if record_scope=='comments' else 'アニメ上映会（毎日自動）')
         with self.lock:
             if keyword:
-                if any(keyword_text(r.get('keyword',''))==keyword_text(keyword) and (r['mode']==mode or r['mode']=='both' or mode=='both') for r in self.records):
+                if any(keyword_text(r.get('keyword',''))==keyword_text(keyword) and bool(r.get('via_timeshift'))==via_timeshift
+                       and r.get('record_scope','full')==record_scope and (r['mode']==mode or r['mode']=='both' or mode=='both') for r in self.records):
                     raise ValueError('このキーワードは同じ動作で登録済みです。')
             if official_tag:
-                if any(keyword_text(r.get('official_tag',''))==keyword_text(official_tag) and (r['mode']==mode or r['mode']=='both' or mode=='both') for r in self.records):
+                # Rules with another record scope (comments only vs. full) coexist.
+                if any(keyword_text(r.get('official_tag',''))==keyword_text(official_tag) and r.get('record_scope','full')==record_scope
+                       and bool(r.get('via_timeshift'))==via_timeshift and (r['mode']==mode or r['mode']=='both' or mode=='both') for r in self.records):
                     raise ValueError('このタグは同じ動作で登録済みです。')
             key=reservation_key(item)
+            replaced=[]
             if not _restore and key:
-                if any(reservation_key(r)==key and (r['mode']==mode or r['mode']=='both' or mode=='both') for r in self.records):
+                records_here=mode in ('record','both')
+                for r in self.records:
+                    if reservation_key(r)!=key or not (r['mode']==mode or r['mode']=='both' or mode=='both'):continue
+                    if record_scope=='full' and records_here and _comments_only(r) and r['state']=='waiting':
+                        # A recording saves the comments too: it replaces a
+                        # pending comments-only save of the same program.
+                        replaced.append(r['id']);continue
+                    if record_scope=='comments' and r['mode'] in ('record','both') and r.get('record_scope','full')=='full':
+                        raise ValueError('この番組は録画予約済みです（録画でコメントも保存されます）。')
                     raise ValueError('この番組・ユーザーは予約済みです。')
-            if len(self.records)>=500:raise ValueError('予約は500件までです。')
+            if len(self.records)-len(replaced)>=500:raise ValueError('予約は500件までです。')
+            if replaced:self.records=[r for r in self.records if r['id'] not in replaced]
             self.records.append(item)
         return item['id']
     def snapshot(self):
         with self.lock:return copy.deepcopy(self.records)
+    def records_program(self,url):
+        """True if a pending or running live recording (with comments) has this program."""
+        with self.lock:
+            return any(r.get('url')==url and r['mode'] in ('record','both') and r.get('record_scope','full')=='full'
+                       and r['state'] in ('waiting','queued','started') for r in self.records)
+    def drop_comments_only(self,url):
+        """Remove pending comments-only saves of this program; returns how many."""
+        with self.lock:
+            before=len(self.records)
+            self.records=[r for r in self.records if not (r.get('url')==url and _comments_only(r) and r['state']=='waiting')]
+            return before-len(self.records)
     def remove(self,ident):
         with self.lock:self.records=[r for r in self.records if r['id']!=ident]
     def expire_recordings(self,now=None,protected_ids=()):
@@ -228,6 +337,16 @@ class Scheduler:
         return any((r.get('keyword') or r.get('official_tag')) and r['state']=='waiting'
                    and r['search_next_at']<=now for r in self.snapshot())
 
+    def search_now(self,ids,now=None):
+        """Make these rules' official search due now; returns how many."""
+        now=time.time() if now is None else now
+        count=0
+        with self.lock:
+            for rule in self.records:
+                if rule['id'] in ids and (rule.get('keyword') or rule.get('official_tag')) and rule['state']=='waiting':
+                    rule['search_next_at']=now;rule['message']='今すぐ検索します';count+=1
+        return count
+
     def defer_searches(self,now):
         """Back off remaining due searches if setup/processing itself failed."""
         with self.lock:
@@ -266,17 +385,42 @@ class Scheduler:
                 for program in programs:
                     if not isinstance(program,dict) or program.get('provider')!='official' or program.get('status')=='ENDED':continue
                     if rule.get('keyword') and keyword_text(rule['keyword']) not in keyword_text(program.get('title','')):continue
+                    if rule.get('anime_filter') and not is_anime_screening(program,rule):continue
                     try:url=normalize_url(program.get('url',''))
                     except ValueError:continue
+                    anime_comments=bool(rule.get('anime_filter') and rule.get('record_scope','full')=='comments')
+                    if (anime_comments or rule.get('via_timeshift')) and program.get('status')!='ON_AIR':
+                        # On air: too late to reserve a timeshift (general
+                        # members reserve until 30 minutes before opening).
+                        found={'url':url,'title':str(program.get('title') or url)[:300],
+                            'start':program.get('start',0),'channel_id':program.get('channel_id') or '',
+                            'thumbnail':_thumbnail_url(program.get('thumbnail')),
+                            'record_scope':rule.get('record_scope','full'),'source':rule['title'],
+                            'explicit':bool(rule.get('via_timeshift'))}
+                        if anime_comments:
+                            found.update(work_title=anime_work_title(program.get('title'),program.get('author')),
+                                         episode=anime_episode(program.get('title')))
+                        self.timeshift_found.append(found)
+                        del self.timeshift_found[:-500]
+                    # Not marked seen: turning the live save back on still
+                    # reserves the programs still to come.
+                    if rule.get('via_timeshift') or (anime_comments and not self.anime_live_save):continue
                     if url in rule['seen']:continue
                     wanted={'play','record'} if rule['mode']=='both' else {rule['mode']}
                     occupied=set()
                     for existing in self.records:
-                        if existing['url']==url:occupied.update({'play','record'} if existing['mode']=='both' else {existing['mode']})
+                        if existing['url']!=url:continue
+                        if rule.get('record_scope','full')=='full' and _comments_only(existing) and existing['state']=='waiting':
+                            continue  # the recording replaces it (see add)
+                        occupied.update({'play','record'} if existing['mode']=='both' else {existing['mode']})
                     missing=wanted-occupied
                     if missing:
                         mode='both' if len(missing)==2 else next(iter(missing))
-                        try:self.add(dict(program,source=rule['title']),mode)
+                        extra={}
+                        if rule.get('record_scope','full')=='comments':
+                            extra=dict(record_scope='comments',work_title=anime_work_title(program.get('title'),program.get('author')),
+                                       episode=anime_episode(program.get('title')))
+                        try:self.add(dict(program,source=rule['title'],**extra),mode)
                         except ValueError:
                             if len(self.records)>=500:
                                 full=True;break
@@ -286,12 +430,17 @@ class Scheduler:
                         else:
                             added+=1
                             added_programs.append({'title':str(program.get('title') or url)[:300],
-                                                   'mode':mode,'thumbnail':_thumbnail_url(program.get('thumbnail')),
+                                                   'mode':mode,'record_scope':extra.get('record_scope','full'),'thumbnail':_thumbnail_url(program.get('thumbnail')),
                                                    'icon':_thumbnail_url(program.get('icon'))})
                     rule['seen']=(rule['seen']+[url])[-2000:]
                 rule['search_next_at']=next_official_search(now)
                 rule['message']='予約が上限です。不要な予約を削除してください。' if full else f'定期検索完了・今回{added}件を追加'
         return added_programs
+
+    def take_timeshift_found(self):
+        with self.lock:
+            found,self.timeshift_found=self.timeshift_found,[]
+        return found
 
     def expand_keywords(self,catalog,now):
         self.expand_rules(catalog,now)
@@ -334,8 +483,11 @@ class Scheduler:
                 'user_id': user_id,
                 'channel_id': channel_id,
                 'author': program_data.get('author') or program_data.get('user_name') or '',
-                'thumbnail': _thumbnail_url(program_data.get('thumbnail')) or r.get('thumbnail') or ''
+                'thumbnail': _thumbnail_url(program_data.get('thumbnail')) or r.get('thumbnail') or '',
+                'record_scope': r.get('record_scope','full'),
             }
+            for key in ('episode','work_title'):
+                if r.get(key):p[key]=r[key]
             with self.lock:
                 if p['start']<r.get('last_push_at',0):continue
                 r['last_push_at']=p['start']

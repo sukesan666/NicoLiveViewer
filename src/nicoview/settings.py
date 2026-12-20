@@ -21,7 +21,8 @@ DEFAULTS = {'font':'Meiryo','size':28,'delay':0.0,'enabled':True,'comment_render
  'kick_ng_words':[],'kick_ng_users':[],'kick_use_shared_ng_words':True,
  'kick_default_language':'',
  'kick_watch_tracking':True,'kick_auto_claim_rewards':True,'twitcasting_comments_enabled':True,'twitcasting_items_enabled':True,'twitcasting_notify':True,'twitcasting_svp_enabled':False,'twitcasting_quality':'high',
- 'first_run_complete':False,'hide_anytime':False}
+ 'first_run_complete':False,'hide_anytime':False,
+ 'timeshift_auto':False,'timeshift_only':False,'reservation_budget':8,'reserve_lead_minutes':120}
 
 LOGIN_BROWSERS=('auto','edge','chrome','chromium','brave')
 KICK_VIDEO_RENDERERS=('keep','madvr','mpcvr')
@@ -48,20 +49,21 @@ def clean_settings(values, fonts=None):
                       ('kick_monitor',0,8),('kick_comment_delay',0.0,30.0),
                       ('kick_comment_size',12,120),('kick_comment_duration',2.0,20.0),
                       ('kick_comment_lanes',4,24),('kick_comment_opacity',10,100),
-                      ('kick_comment_outline',0,8),('kick_comment_fps',1,240)]:
+                      ('kick_comment_outline',0,8),('kick_comment_fps',1,240),
+                      ('reservation_budget',1,100),('reserve_lead_minutes',40,1440)]:
         try:
             v=float(values.get(key,result[key]))
             if math.isfinite(v): result[key]=max(lo,min(hi,v))
         except (TypeError,ValueError,OverflowError): pass
     for key in ('size','fps','volume','max_jobs','sound_volume','notification_group_seconds',
                 'kick_monitor','kick_comment_size','kick_comment_lanes','kick_comment_opacity',
-                'kick_comment_outline','kick_comment_fps'):
+                'kick_comment_outline','kick_comment_fps','reservation_budget','reserve_lead_minutes'):
         result[key]=int(result[key])
     for key in ('enabled','svp_enabled','muted','reconnect','inhibit_sleep','startup','tray','quiet_enabled','first_run_complete','hide_anytime','windows_notifications',
                         'live_notify_official','live_notify_channels','live_notify_users','kick_notify',
                         'kick_auto_reload_subtitles','kick_svp_auto_start','kick_fullscreen','kick_auto_recover','kick_close_on_end','game_topmost','game_auto_open','game_overlay',
                         'kick_comments_enabled','kick_show_special','kick_comment_show_author','kick_comment_show_emotes',
-                        'kick_use_shared_ng_words','kick_watch_tracking','kick_auto_claim_rewards','twitcasting_comments_enabled','twitcasting_items_enabled','twitcasting_notify','twitcasting_svp_enabled'):
+                        'kick_use_shared_ng_words','kick_watch_tracking','kick_auto_claim_rewards','twitcasting_comments_enabled','twitcasting_items_enabled','twitcasting_notify','twitcasting_svp_enabled','timeshift_auto','timeshift_only'):
         if isinstance(values.get(key),bool): result[key]=values[key]
     if values.get('login_browser') in LOGIN_BROWSERS: result['login_browser']=values['login_browser']
     if values.get('kick_video_renderer') in KICK_VIDEO_RENDERERS: result['kick_video_renderer']=values['kick_video_renderer']

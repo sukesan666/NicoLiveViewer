@@ -21,7 +21,8 @@ from .desktop import SleepInhibitor, TrayIcon, NotificationSound, WindowsNotific
 from .post_window import PostWindow
 from .game_window import GameWindowHost, login_url, program_id, supported as game_supported, watch_url
 from .preferences import PreferenceStore
-from .scheduler import Scheduler, reservation_key, JST
+from .scheduler import ANIME_TAG, Scheduler, reservation_key, JST
+from .timeshift import TimeshiftPlan
 from .settings import clean_settings
 from .settings_ui import SettingsDialog, KickSettingsDialog, TwitCastingSettingsDialog, FirstRunGuide
 from .ui import App as LoginApp, app_dir, find_player
@@ -46,6 +47,11 @@ from .twitcasting import (TwitCastingApiClient, TwitCastingClient, TwitCastingEr
 from .twitcasting_ui import TwitCastingPanel, twitcasting_state_label
 
 MODE={'play':'再生','record':'録画','both':'再生＋録画'}
+
+def mode_label(mode,record_scope='full'):
+    """Display name of a job/reservation mode; comments-only saving is a record scope."""
+    if mode=='record' and record_scope=='comments':return 'コメント保存'
+    return MODE.get(mode,MODE['play'])
 STATE={'waiting':'待機','queued':'起動待ち','started':'実行済み','ended':'終了','disabled':'無効'}
 
 def protocol_command(frozen,executable,base_dir):
@@ -73,7 +79,7 @@ def clock_text(seconds):
 def object_rows(value,limit):
     return [dict(item) for item in value[:limit] if isinstance(item,dict)] if isinstance(value,list) else []
 
-def check_resources(settings,mode,active_count=0,player_count=0,local_path=''):
+def check_resources(settings,mode,active_count=0,player_count=0,local_path='',record_scope='full'):
     if active_count>=settings['max_jobs']:return False,tr('同時処理数の上限です。空きができるまで待機します。')
     if mode!='record':
         player=settings['player_path']
@@ -84,7 +90,10 @@ def check_resources(settings,mode,active_count=0,player_count=0,local_path=''):
         directory=Path(settings['recording_dir'] or Path.home()/'Videos'/'NicoLive Studio')
         try:
             directory.mkdir(parents=True,exist_ok=True)
-            if shutil.disk_usage(directory).free<512*1024*1024:return False,tr('録画先の空き容量が512MB未満です。')
+            if record_scope=='comments':
+                # Comments only: no video, so a small reserve is enough.
+                if shutil.disk_usage(directory).free<16*1024*1024:return False,tr('保存先の空き容量が16MB未満です。')
+            elif shutil.disk_usage(directory).free<512*1024*1024:return False,tr('録画先の空き容量が512MB未満です。')
             if not os.access(directory,os.W_OK):return False,tr('録画先に書き込めません。')
         except OSError:return False,tr('録画先を確認してください。')
     return True,''
@@ -124,6 +133,8 @@ class StudioApp:
         set_language(self.settings['language'])
         self.kick_session_store=KickSessionStore(self.store.directory/'kick-session.dat')
         self.scheduler=Scheduler(self.state.get('reservations',[]))
+        self.timeshift_plan=TimeshiftPlan(self.state.get('timeshift_plan',[]))
+        self.timeshift_busy=False;self.timeshift_last_run=0;self.timeshift_status=''
         self.history=object_rows(self.state.get('history'),200)
         self.executions=object_rows(self.state.get('executions'),500)
         self.last_saved=time.monotonic()
@@ -164,12 +175,13 @@ class StudioApp:
             with self.scheduler.lock:
                 seen_targets=set();deduped=[]
                 for r in self.scheduler.records:
-                    tkey=(reservation_key(r) or ('kw:'+r['keyword'].casefold() if r.get('keyword') else 'tag:'+r['official_tag'].casefold() if r.get('official_tag') else r['id']))
+                    tkey=(reservation_key(r) or ('kw:'+r['keyword'].casefold() if r.get('keyword') else 'tag:'+r['official_tag'].casefold()+':'+r.get('record_scope','full') if r.get('official_tag') else r['id']))
                     slots={(tkey,'play'),(tkey,'record')} if r['mode']=='both' else {(tkey,r['mode'])}
                     if not (slots & seen_targets):
                         seen_targets.update(slots);deduped.append(r)
                 if len(deduped)!=len(self.scheduler.records):
                     self.scheduler.records=deduped;self.save_state()
+            self.seed_default_rules()
             self.expire_recording_reservations()
             root.after(100,self.poll);root.after(1000,self.schedule_tick)
             self.kick_register_protocol()
@@ -216,7 +228,7 @@ class StudioApp:
         def menu(name,items):self.menu_bar.add(name,items)
         menu(tr('ファイル'),[(tr('番組URLを入力  Ctrl+L'),lambda:self.url_entry.focus_set()),(tr('録画ファイルを開く  Ctrl+O'),self.open_local),(tr('録画一覧'),self.open_library),(tr('視聴履歴'),self.open_history),(None,None),(tr('設定を書き出す'),self.export_settings),(tr('設定を読み込む'),self.import_settings),(tr('設定のバックアップを復元'),self.restore_settings),(None,None),(tr('終了'),self.quit_requested)])
         menu(tr('再生'),[(tr('一時停止・再開'),lambda:self.selected_control('pause')),(tr('再接続  F5'),self.reconnect_selected),(tr('コメント投稿'),self.open_post),(tr('ニコ生ゲームを開く'),self.open_game),(tr('ゲーム画面でログイン'),self.open_game_login),(tr('選択した番組を停止'),self.stop_selected),(tr('コメントのテスト'),self.preview)])
-        menu(tr('録画・予約'),[(tr('予約'),self.open_schedule_picker),(tr('予約と実行履歴'),self.open_reservations),(tr('入力したURLを録画'),lambda:self.launch_url('record')),(tr('入力したURLを再生＋録画'),lambda:self.launch_url('both'))])
+        menu(tr('録画・予約'),[(tr('予約'),self.open_schedule_picker),(tr('予約と実行履歴'),self.open_reservations),(tr('入力したURLを録画'),lambda:self.launch_url('record')),(tr('入力したURLを再生＋録画'),lambda:self.launch_url('both')),(tr('入力したURLのコメントだけ保存'),lambda:self.launch_url('record',record_scope='comments'))])
         menu(tr('表示'),[(tr('番組を探す'),self.open_discovery),(tr('ダーク／ライト切り替え'),self.toggle_theme),(tr('録画一覧'),self.open_library)])
         menu(tr('設定'),[(tr('設定  Ctrl+,'),self.open_settings),(tr('Kick専用設定'),self.open_kick_settings),(tr('ツイキャス専用設定'),self.open_twitcasting_settings),(tr('ログイン・アカウント'),self.show_account)])
         menu(tr('ヘルプ'),[(tr('使い方と制限'),self.help),(tr('診断情報を書き出す'),self.export_diagnostics)])
@@ -368,19 +380,24 @@ class StudioApp:
         finally:menu.grab_release()
         return 'break'
 
-    def preflight(self,program,mode,local_path=''):
+    def preflight(self,program,mode,local_path='',record_scope=None):
         active=[j for j in self.jobs.values() if j['controller'].busy]
-        return check_resources(self.settings,mode,len(active),sum(j['mode']!='record' for j in active),local_path)
+        scope=record_scope or (program or {}).get('record_scope') or 'full'
+        return check_resources(self.settings,mode,len(active),sum(j['mode']!='record' for j in active),local_path,scope)
 
-    def launch_url(self,mode='play'):
+    def launch_url(self,mode='play',record_scope='full'):
         try:url=normalize_url(self.url.get())
         except ValueError as exc:self.status.set(tr(str(exc)));return False
-        return self.launch({'url':url},mode)
+        return self.launch({'url':url},mode,record_scope=record_scope)
 
-    def launch(self,program,mode='play',local_path='',start_time=0,preview=False,schedule_id=None,replace_ident=None):
+    def launch(self,program,mode='play',local_path='',start_time=0,preview=False,schedule_id=None,replace_ident=None,record_scope=None,timeshift_id=None):
         if self.closed or self.closing:return False
         program=dict(program);url=program.get('url','')
+        # Scheduled comments-only reservations carry their scope in the program.
+        record_scope=record_scope or program.get('record_scope') or 'full'
         try:
+            if record_scope not in ('full','comments') or (record_scope=='comments' and (mode!='record' or local_path or preview)):
+                raise ValueError(tr('コメントだけの保存は番組URLの録画でのみ使えます。'))
             if not local_path and not preview:url=normalize_url(url)
             run_key=('local:'+str(Path(local_path).resolve()).casefold()) if local_path else 'preview' if preview else url
             slots={'play','record'} if mode=='both' else {mode}
@@ -390,7 +407,7 @@ class StudioApp:
                 if existing.get('run_key')==run_key and slots & occupied:
                     self.tree.selection_set(existing_id)
                     raise ValueError(tr('この番組は同じ動作で実行中、または再接続待ちです。再生と録画は各1件までです。'))
-            ok,reason=self.preflight(program,mode,local_path)
+            ok,reason=self.preflight(program,mode,local_path,record_scope)
             if not ok:raise ValueError(reason)
             settings=dict(self.settings)
             first=not any(j['controller'].busy and j['mode']!='record' for j in self.jobs.values())
@@ -398,8 +415,13 @@ class StudioApp:
             settings['muted']=bool(settings['muted'] or (not first and mode!='record'))
             credentials=None if local_path or preview else self.credentials()
             controller=self.controller_factory();controller.configure(settings)
+            job_options={'record_scope':record_scope} if record_scope!='full' else {}
+            if timeshift_id:job_options['use_ticket']=True
+            if record_scope=='comments':
+                # Work and episode for matching the saved comments later (design 3.3).
+                job_options['program_info']={k:str(program[k])[:300] for k in ('channel_id','work_title','episode') if program.get(k)}
             controller.start_job(url,settings['player_path'],copy.deepcopy(credentials),
-                                 settings['ffmpeg_path'],mode=mode,local_path=local_path,start_time=start_time,preview=preview)
+                                 settings['ffmpeg_path'],mode=mode,local_path=local_path,start_time=start_time,preview=preview,**job_options)
         except Exception as exc:
             self.status.set(tr(str(exc))[:300])
             if 'controller' in locals():controller.close()
@@ -430,11 +452,12 @@ class StudioApp:
             'local_path':local_path,'position':start_time,'duration':0,'seekable':False,'paused':False,
             'settings':settings,'state':tr('接続中'),'post_ready':False,'post':None,'manual_stop':False,
             'retries':retries,'error':False,'completed':False,'preview':preview,'schedule_id':schedule_id,
-            'run_key':run_key,'restart_pending':False,
+            'run_key':run_key,'restart_pending':False,'record_scope':record_scope,'timeshift_id':timeshift_id,
             'auth_snapshot':credentials,'ready':False,'ever_ready':ever_ready,'source':source,
             'disconnect_notified':disconnect_notified,'error_notified':False}
-        if self.tree.exists(ident):self.tree.item(ident,values=(tr('ニコ生'),tr(MODE[mode]),title,tr('接続中')))
-        else:self.tree.insert('',0,iid=ident,values=(tr('ニコ生'),tr(MODE[mode]),title,tr('接続中')))
+        label=tr(mode_label(mode,record_scope))
+        if self.tree.exists(ident):self.tree.item(ident,values=(tr('ニコ生'),label,title,tr('接続中')))
+        else:self.tree.insert('',0,iid=ident,values=(tr('ニコ生'),label,title,tr('接続中')))
         self.tree.selection_set(ident)
         self.status.set(tr('接続を開始しました。'));self.update_sleep()
         self.execution(self.jobs[ident],tr('開始'));self.save_state();return True
@@ -524,8 +547,9 @@ class StudioApp:
         job=self.jobs.get(ident)
         if not job or not job.get('restart_pending') or (job['manual_stop'] and not manual):return
         if job['controller'].busy:self.root.after(300,lambda:self.restart(ident,manual));return
-        if not self.launch(job['program'],job['mode'],job['local_path'],job['position'] if job['seekable'] else 0,job['preview'],job['schedule_id'],replace_ident=ident):
+        if not self.launch(job['program'],job['mode'],job['local_path'],job['position'] if job['seekable'] else 0,job['preview'],job['schedule_id'],replace_ident=ident,record_scope=job.get('record_scope','full'),timeshift_id=job.get('timeshift_id')):
             self.finish_job_reservation(job,tr('終了'))
+            if job.get('timeshift_id'):self.timeshift_job_finished(dict(job,completed=False))
             self.remove_job(ident)
 
     # --- Niconico live games (Akashic) in their own window ---------------
@@ -670,7 +694,10 @@ class StudioApp:
             for key in ('position','duration','paused','seekable'):
                 if key in event:job[key]=event[key]
             self.remember(job)
-        elif kind=='recording':job['recording_path']=event.get('path','');job['state']=tr('録画中') if event.get('state')=='recording' else str(event.get('state',tr('録画')))
+        elif kind=='recording':
+            job['recording_path']=event.get('path','')
+            comments_only=job.get('record_scope')=='comments'
+            job['state']=(tr('コメント保存中') if comments_only else tr('録画中')) if event.get('state')=='recording' else str(event.get('state',tr('録画')))
         elif kind=='completed':
             job['completed']=event.get('ok') is True;job['recording_path']=event.get('path',job.get('recording_path',''))
             self.execution(job,tr('完了') if event.get('ok') else tr('中断'));self.remember(job)
@@ -679,7 +706,10 @@ class StudioApp:
             # recording completion/interruption worth a toast.
             if job['mode'] in ('record','both') and not job['preview'] and not job['manual_stop'] and (event.get('ok') or not job['error']):
                 prog=job.get('program') or {}
-                self.notify_windows(tr('録画が完了しました') if event.get('ok') else tr('録画が中断しました'),
+                if job.get('record_scope')=='comments':
+                    title=tr('コメントの保存が完了しました') if event.get('ok') else tr('コメントの保存が中断しました')
+                else:title=tr('録画が完了しました') if event.get('ok') else tr('録画が中断しました')
+                self.notify_windows(title,
                     f"{job['title']}\n{Path(job['recording_path']).name}" if job.get('recording_path') else job['title'],
                     image_url=self._notify_images(prog.get('thumbnail'),prog.get('icon')))
         elif kind=='player_closed':
@@ -714,7 +744,7 @@ class StudioApp:
                 # Reservation recording reaches job_ready the same way as
                 # manual starts, so it toasts here too; reconnects also carry
                 # the program thumbnail. Playback starts are not toasted.
-                started={'play':tr('再生を開始しました'),'record':tr('録画を開始しました'),'both':tr('再生＋録画を開始しました')}
+                started={'play':tr('再生を開始しました'),'record':tr('コメントの保存を開始しました') if job.get('record_scope')=='comments' else tr('録画を開始しました'),'both':tr('再生＋録画を開始しました')}
                 prog=job.get('program') or {}
                 if was_ready:
                     self.notify_windows(tr('再接続しました'),job['title'],
@@ -751,8 +781,9 @@ class StudioApp:
             if not job.get('restart_pending'):
                 status_text=tr('完了') if job.get('completed') else (tr('手動で終了しました。') if job.get('manual_stop') else tr('終了'))
                 self.finish_job_reservation(job,status_text)
+                if job.get('timeshift_id'):self.timeshift_job_finished(job)
                 self.remove_job(ident)
-        if self.tree.exists(ident):self.tree.item(ident,values=(tr('ニコ生'),tr(MODE[job['mode']]),job['title'],tr(job['state'])))
+        if self.tree.exists(ident):self.tree.item(ident,values=(tr('ニコ生'),tr(mode_label(job['mode'],job.get('record_scope','full'))),job['title'],tr(job['state'])))
         self.refresh_all_list()
         self.refresh_selection()
 
@@ -770,7 +801,8 @@ class StudioApp:
         self.history=[entry]+[h for h in self.history if (h.get('local_path') or h.get('url'))!=key][:199]
 
     def save_state(self):
-        self.state.update(reservations=self.scheduler.snapshot(),executions=self.executions,history=self.history)
+        self.state.update(reservations=self.scheduler.snapshot(),executions=self.executions,history=self.history,
+                          timeshift_plan=self.timeshift_plan.snapshot())
         try:self.store.save_state(self.state)
         except (OSError,ValueError):self.status.set(tr('状態を保存できません。保存先の空き容量を確認してください。'))
 
@@ -816,8 +848,12 @@ class StudioApp:
                     if any(r['id']==reservation and r['state']=='queued' for r in self.scheduler.snapshot()):
                         self.launch(program,mode,schedule_id=reservation)
             elif kind=='schedule_done':self.save_state();self.refresh_reservations()
+            elif kind=='timeshift_fetch':self.timeshift_fetch(data)
+            elif kind=='timeshift_notice':self.notify_windows(*data)
+            elif kind=='timeshift_done':
+                self.timeshift_status=data or '';self.save_state();self.refresh_reservations()
             elif kind=='reservations_added':
-                lines=[f"{tr(MODE.get(item.get('mode'),'play'))}: {item.get('title','')}" for item in data[:3]]
+                lines=[f"{tr(mode_label(item.get('mode'),item.get('record_scope','full')))}: {item.get('title','')}" for item in data[:3]]
                 if len(data)>3:lines.append(tr('ほか{0}件').format(len(data)-3))
                 first=data[0] if data else {}
                 self.notify_windows(tr('予約を登録しました'),f"{tr('{0}件の予約を自動登録しました。').format(len(data))}\n"+'\n'.join(lines),
@@ -965,7 +1001,12 @@ class StudioApp:
                 try:
                     from .catalog import Catalog
                     catalog=Catalog(cookies)
+                    self.scheduler.anime_live_save=not (self.settings.get('timeshift_auto') and self.settings.get('timeshift_only'))
                     added=self.scheduler.expand_rules(catalog,now)
+                    for program in self.scheduler.take_timeshift_found():
+                        try:self.timeshift_plan.add(program)
+                        except ValueError:pass
+                    self.drop_duplicate_comments()
                     if added:self.events.put(('reservations_added',added))
                 except Exception:
                     self.scheduler.defer_searches(now)
@@ -973,6 +1014,9 @@ class StudioApp:
                     if catalog:catalog.close()
                     self.scheduling=False;self.events.put(('schedule_done',None))
             threading.Thread(target=run,daemon=True,name='official-search').start()
+        if (not self.timeshift_busy and now-self.timeshift_last_run>=300
+                and (self.settings.get('timeshift_auto') or self.timeshift_plan.has_explicit_work())):
+            self.run_timeshift(now)
         if self._kick_catchup_due and now>=self._kick_catchup_due:self.kick_catch_up()
         if not self._kick_gamification_busy and self.kick_session_store.load():
             # Hourly while playing or while the rewards window is open; the
@@ -982,6 +1026,110 @@ class StudioApp:
             if (playing_kick or rewards_open) and now-self._kick_last_gamification_at>=self.KICK_GAMIFICATION_SECONDS:
                 self.kick_refresh_gamification()
         self.root.after(1000,self.schedule_tick)
+
+    def run_timeshift(self,now):
+        """Every 5 minutes: reserve, fetch and delete timeshifts (design 3.4).
+
+        Network calls run in a thread; fetch jobs start on the UI thread.
+        Only reservations this app made are ever deleted.
+        """
+        self.timeshift_last_run=now
+        if self.drop_duplicate_comments():self.save_state()
+        cookies=self.cookies()
+        if not any(c.get('name')=='user_session' for c in cookies):
+            self.timeshift_status=tr('タイムシフト自動予約：ログインが必要です。');return
+        self.timeshift_busy=True
+        budget=self.settings['reservation_budget'];lead=self.settings['reserve_lead_minutes']*60
+        auto=bool(self.settings.get('timeshift_auto'))
+        timeshift_only=auto and bool(self.settings.get('timeshift_only'))
+        def run():
+            from .timeshift import FETCH_DELAY,CHECK_SECONDS,FREE_LIMIT,TimeshiftClient,TimeshiftError,plan
+            client=None;status=''
+            try:
+                client=TimeshiftClient(cookies)
+                reservations=client.reservations()
+                self.timeshift_plan.prune(now)
+                tp=self.timeshift_plan
+                # Anime candidates wait for the auto switch; timeshift rules and
+                # reservations the user made explicitly always run.
+                entries=[e for e in tp.snapshot() if auto or e['explicit'] or e['reserved_by_app']]
+                for action,lv in plan(entries,reservations,budget,now,lead):
+                    entry=tp.get(lv)
+                    if not entry:continue
+                    try:
+                        if action=='inspect':
+                            info=client.program(lv)
+                            values={k:info[k] for k in ('deadline','end','publication_end') if info[k]}
+                            if info['begin']:values['start']=info['begin']
+                            if entry['state']=='reserved' and info['status']=='ENDED':
+                                values.update(state='ready',next_at=now+FETCH_DELAY,message='放送終了・取得待ち')
+                            else:values['next_at']=now+CHECK_SECONDS
+                            tp.update(lv,**values)
+                        elif action=='reserve':
+                            client.reserve(lv)
+                            tp.update(lv,state='reserved',reserved_by_app=True,deleted=False,next_at=0,message='タイムシフト予約済み（アプリ）')
+                        elif action=='adopt':
+                            tp.update(lv,state='reserved',reserved_by_app=False,next_at=0,message='タイムシフト予約済み（手動）')
+                        elif action=='skip':
+                            live_backup=not entry['explicit'] and not timeshift_only
+                            tp.update(lv,state='skipped',message='予約期限を過ぎました（生放送の保存のみ）' if live_backup else '予約期限を過ぎました')
+                            # Only news: a stale candidate (the switch was off,
+                            # the app was closed) is skipped quietly.
+                            if not live_backup and now-entry['deadline']<3600:
+                                self.events.put(('timeshift_notice',(tr('タイムシフト予約できませんでした'),entry['title']+'\n'+tr('予約期限を過ぎました。'))))
+                        elif action=='forget':
+                            if entry['state'] in ('done','skipped','failed'):tp.update(lv,deleted=True)
+                            else:tp.update(lv,state='skipped',reserved_by_app=False,message='タイムシフト予約が削除されていました')
+                        elif action=='fetch':
+                            tp.update(lv,state='fetching',message='取得を開始しています')
+                            self.events.put(('timeshift_fetch',lv))
+                        elif action=='delete':
+                            client.delete(lv)
+                            tp.update(lv,deleted=True,message=('取得完了・予約を削除しました' if entry['state']=='done' else '予約を削除しました'))
+                    except TimeshiftError as exc:
+                        text=str(exc)
+                        if action=='reserve' and '時期' in text:
+                            tp.update(lv,state='skipped',message=text)
+                            self.events.put(('timeshift_notice',(tr('タイムシフト予約できませんでした'),entry['title']+'\n'+tr(text))))
+                        else:tp.update(lv,next_at=now+CHECK_SECONDS,message=text)
+                    except Exception:
+                        tp.update(lv,next_at=now+CHECK_SECONDS,message='通信に失敗しました。5分後に再試行します。')
+                reservations=client.reservations()
+                mine=len(self.timeshift_plan.app_reserved()&set(reservations))
+                status=tr('タイムシフト予約 {0}/{1}（うちアプリ {2}）').format(len(reservations),FREE_LIMIT,mine)
+            except TimeshiftError as exc:status=tr('タイムシフト自動予約：')+tr(str(exc))
+            except Exception:status=tr('タイムシフト自動予約：通信に失敗しました。5分後に再試行します。')
+            finally:
+                if client:client.close()
+                cookies.clear()
+                self.timeshift_busy=False
+                self.events.put(('timeshift_done',status))
+        threading.Thread(target=run,daemon=True,name='timeshift-plan').start()
+
+    def timeshift_fetch(self,lv):
+        entry=self.timeshift_plan.get(lv)
+        if not entry or entry['state']!='fetching' or self.closed or self.closing:return
+        program={'url':entry['url'],'id':lv,'title':entry['title'],'thumbnail':entry['thumbnail'],
+                 'channel_id':entry['channel_id'],'work_title':entry['work_title'],'episode':entry['episode'],
+                 'source':entry['source'] or tr('タイムシフト自動取得')}
+        if not self.launch(program,'record',record_scope=entry['record_scope'],timeshift_id=lv):
+            self.timeshift_job_finished({'timeshift_id':lv,'completed':False,'state':self.status.get()})
+
+    def timeshift_job_finished(self,job):
+        from .timeshift import MAX_ATTEMPTS,RETRY_SECONDS
+        lv=job['timeshift_id'];entry=self.timeshift_plan.get(lv)
+        if not entry:return
+        if job.get('completed'):
+            self.timeshift_plan.update(lv,state='done',path=job.get('recording_path',''),message='取得完了')
+        else:
+            attempts=entry['attempts']+1
+            if attempts>=MAX_ATTEMPTS:
+                self.timeshift_plan.update(lv,state='failed',attempts=attempts,message='取得に失敗しました（3回）')
+                self.notify_windows(tr('タイムシフトの取得に失敗しました'),f"{entry['title']}\n{tr('3回試しましたが取得できませんでした。')}")
+            else:
+                self.timeshift_plan.update(lv,state='ready',attempts=attempts,next_at=time.time()+RETRY_SECONDS,
+                                           message=f'取得に失敗しました。30分後に再試行します（{attempts}/{MAX_ATTEMPTS}）')
+        self.save_state();self.refresh_reservations()
 
     def maybe_notify_live_started(self,generation,program):
         """Toast a stream start received via WebPush (never by polling).
@@ -2101,9 +2249,64 @@ class StudioApp:
     def open_schedule_picker(self,mode='play'):
         from .discovery_ui import SchedulePicker
         SchedulePicker(self.root,self.cookies(),self.add_reservation,ffmpeg_path=self.settings['ffmpeg_path'],mode=mode,on_reservations=self.open_reservations,
-                       reserved_keys=self.scheduler.keys,on_uncheck=self.remove_reservation)
+                       reserved_keys=self.scheduler.keys,on_uncheck=self.remove_reservation,
+                       list_rules=self.reservation_rules,remove_rule=self.remove_rule,search_rules=self.search_rules_now)
+    def reservation_rules(self,kind):
+        """Saved official tag ('official_tag') or keyword ('keyword') rules."""
+        field='official_tag' if kind=='official_tag' else 'keyword'
+        rules=[]
+        for r in self.scheduler.snapshot():
+            if not r.get(field):continue
+            next_at=r.get('search_next_at') or 0
+            rules.append({'id':r['id'],'value':r[field],'title':r.get('title',''),'mode':r['mode'],'via_timeshift':bool(r.get('via_timeshift')),
+                          'record_scope':r.get('record_scope','full'),'message':r.get('message') or '',
+                          'next_search':datetime.fromtimestamp(next_at,JST).strftime('%m/%d %H:%M') if next_at else ''})
+        return sorted(rules,key=lambda r:(r['value'].casefold(),r['mode'],r['record_scope']))
+    def search_rules_now(self,ids):
+        """Official search for these rules at the next tick (about a second)."""
+        count=self.scheduler.search_now(set(ids))
+        if count:self.save_state();self.refresh_reservations()
+        return count
+    def remove_rule(self,ident):
+        self.scheduler.remove(ident)
+        self.save_state();self.refresh_reservations()
+    def seed_default_rules(self):
+        """Register the anime screening comments rule once by default.
+
+        Only the first start after this version adds it; a user who deletes
+        the rule does not get it back.
+        """
+        if self.state.get('default_anime_comments_rule'):return
+        try:self.scheduler.add({'official_tag':ANIME_TAG,'record_scope':'comments','anime_filter':True},'record')
+        except ValueError:pass  # already registered, or the reservation list is full
+        self.state['default_anime_comments_rule']=True
+        self.save_state()
+
+    def add_anime_comments_rule(self,show=False):
+        """Daily rule: save only the comments of official anime screenings.
+
+        show: tell the result in a dialog over the reservation window (the
+        button); the main window's status line is not visible from there.
+        """
+        rule={'official_tag':ANIME_TAG,'record_scope':'comments','anime_filter':True}
+        registered=any(str(r.get('official_tag') or '').strip().casefold()==ANIME_TAG and r.get('record_scope','full')=='comments'
+                       for r in self.scheduler.snapshot())
+        error='' if registered else self.add_reservation(rule,'record',show=False)
+        if not registered and not error:
+            self.status.set(tr('アニメ上映会のコメントを毎日3時の検索で自動予約します。'))
+            self.save_state();self.refresh_reservations()
+        if show:
+            parent=self.reservation_window if self.reservation_window and self.reservation_window.winfo_exists() else self.root
+            if error:messagebox.showwarning(tr('チャンネルのアニメのコメントを毎日自動保存'),tr(error),parent=parent)
+            else:
+                text=tr('アニメ上映会のコメントの自動保存は登録済みです。') if registered else tr('アニメ上映会のコメントの自動保存を登録しました。毎日3時の検索で上映会を予約します。')
+                messagebox.showinfo(tr('チャンネルのアニメのコメントを毎日自動保存'),text,parent=parent)
+        return tr('アニメ上映会のコメントの自動保存は登録済みです。') if registered else error
+
     def add_reservation(self,program,mode,show=True):
         """Returns '' on success (or already reserved), otherwise the error text."""
+        if program.get('via_timeshift') and not (program.get('keyword') or program.get('official_tag')):
+            return self.add_timeshift_reservation(program,show)
         key=reservation_key(program)
         if key:
             wanted={'play','record'} if mode=='both' else {mode}
@@ -2117,7 +2320,9 @@ class StudioApp:
         kw=str(program.get('keyword') or '').strip()
         if kw:
             wanted={'play','record'} if mode=='both' else {mode}
-            occupied={m for r in self.scheduler.snapshot() if str(r.get('keyword') or '').strip().casefold()==kw.casefold() for m in (('play','record') if r['mode']=='both' else (r['mode'],))}
+            occupied={m for r in self.scheduler.snapshot() if str(r.get('keyword') or '').strip().casefold()==kw.casefold()
+                      and bool(r.get('via_timeshift'))==bool(program.get('via_timeshift')) and r.get('record_scope','full')==(program.get('record_scope') or 'full')
+                      for m in (('play','record') if r['mode']=='both' else (r['mode'],))}
             missing=wanted-occupied
             if not missing:
                 msg=tr('このキーワードは同じ動作で登録済みです。');self.status.set(msg);return msg
@@ -2125,7 +2330,9 @@ class StudioApp:
         tag=str(program.get('official_tag') or '').strip()
         if tag:
             wanted={'play','record'} if mode=='both' else {mode}
-            occupied={m for r in self.scheduler.snapshot() if str(r.get('official_tag') or '').strip().casefold()==tag.casefold() for m in (('play','record') if r['mode']=='both' else (r['mode'],))}
+            scope=program.get('record_scope') or 'full'
+            occupied={m for r in self.scheduler.snapshot() if str(r.get('official_tag') or '').strip().casefold()==tag.casefold() and r.get('record_scope','full')==scope
+                      and bool(r.get('via_timeshift'))==bool(program.get('via_timeshift')) for m in (('play','record') if r['mode']=='both' else (r['mode'],))}
             missing=wanted-occupied
             if not missing:
                 msg=tr('このタグは同じ動作で登録済みです。');self.status.set(msg);return msg
@@ -2146,6 +2353,25 @@ class StudioApp:
         if show:self.open_reservations()
         else:self.refresh_reservations()
         return ''
+    def add_timeshift_reservation(self,program,show=True):
+        """One program, recorded from its timeshift after the broadcast."""
+        url=str(program.get('url') or '')
+        try:
+            lv=normalize_url(url or str(program.get('id') or '')).rsplit('/',1)[-1]
+            old=self.timeshift_plan.get(lv)
+            widened=bool(old and old['record_scope']!='full' and old['state'] not in ('done','skipped','failed','fetching'))
+            added=self.timeshift_plan.add(dict(program,url=f'https://live.nicovideo.jp/watch/{lv}',record_scope='full',
+                                               explicit=True,source=tr('手動（タイムシフト）')))
+        except ValueError:
+            msg=tr('番組URLまたは lv 番組番号を確認してください。');self.status.set(msg);return msg
+        if not added and not widened:
+            msg=tr('この番組はタイムシフトの予定に入っています。');self.status.set(msg);return msg
+        self.drop_duplicate_comments()
+        self.timeshift_last_run=0;self.save_state()
+        self.status.set(tr('タイムシフトで録画する予定に追加しました。放送前にタイムシフト予約し、放送後に録画します（ログインとアプリの起動が必要）。'))
+        if show:self.open_reservations()
+        else:self.refresh_reservations()
+        return ''
     def remove_reservation(self,program,mode):
         self.scheduler.remove_key(reservation_key(program),mode)
         self.save_state();self.refresh_reservations();self.status.set(tr('予約を解除しました。'))
@@ -2159,7 +2385,7 @@ class StudioApp:
         content=zoom_container(top,always=True)
         book=ttk.Notebook(content);book.pack(fill='both',expand=True,padx=16,pady=16)
         tabs=[]
-        for label in (tr('予約'),tr('実行履歴')):
+        for label in (tr('予約'),tr('実行履歴'),tr('タイムシフト')):
             frame=ttk.Frame(book);book.add(frame,text=label);tabs.append(frame)
         reserved=ScrollableTree(tabs[0],columns=('start','mode','title','source','state'),show='headings')
         self.reservations_tree=reserved.tree
@@ -2167,7 +2393,10 @@ class StudioApp:
         reserved.pack(fill='both',expand=True)
         ttk.Button(reservation_actions,text=tr('予約を追加'),command=self.open_schedule_picker).pack(side='left')
         def remove():
-            for ident in self.reservations_tree.selection():self.scheduler.remove(ident)
+            for ident in self.reservations_tree.selection():
+                if ident.startswith('ts-'):self.cancel_timeshift(ident[3:])
+                else:
+                    for one in getattr(self,'_reservation_groups',{}).get(ident,[ident]):self.scheduler.remove(one)
             self.save_state();self.refresh_reservations()
         remove_button=ttk.Button(reservation_actions,text=tr('選択した予約を削除'),command=remove)
         remove_button.pack(side='left',padx=8)
@@ -2178,7 +2407,7 @@ class StudioApp:
             if not row:return
             self.reservations_tree.selection_set(row);self.reservations_tree.focus(row)
             rec=next((r for r in self.scheduler.snapshot() if r['id']==row),None)
-            url=web_url_for_item(rec) if rec else ''
+            url=web_url_for_item(rec) if rec else ('https://live.nicovideo.jp/watch/'+row[3:] if row.startswith('ts-') else '')
             menu=tk.Menu(self.reservations_tree,tearoff=False)
             if url:
                 menu.add_command(label=tr('既定のブラウザで表示する'),command=lambda u=url:webbrowser.open(u))
@@ -2192,12 +2421,11 @@ class StudioApp:
             self.executions.clear();self.save_state();self.refresh_reservations()
         ttk.Button(history_actions,text=tr('実行履歴をクリア'),command=clear_history).pack(side='left')
         def show_actions(event=None):
-            reserved_tab=book.index('current')==0
+            current=book.index('current');reserved_tab=current==0
             remove_button.configure(state='normal' if reserved_tab else 'disabled')
-            if reserved_tab:
-                history_actions.pack_forget();reservation_actions.pack(side='left')
-            else:
-                reservation_actions.pack_forget();history_actions.pack(side='left')
+            reservation_actions.pack_forget();history_actions.pack_forget()
+            if reserved_tab:reservation_actions.pack(side='left')
+            elif current==1:history_actions.pack(side='left')
         book.bind('<<NotebookTabChanged>>',show_actions)
         show_actions()
         executed=ScrollableTree(tabs[1],columns=('time','title','source','status'),show='headings')
@@ -2214,8 +2442,141 @@ class StudioApp:
             try:menu.tk_popup(event.x_root,event.y_root)
             finally:menu.grab_release()
         self.execution_tree.bind('<Button-3>',execution_context)
-        executed.pack(fill='both',expand=True);self.refresh_reservations()
+        executed.pack(fill='both',expand=True)
+        self.build_timeshift_tab(tabs[2])
+        self.refresh_reservations()
         fit_window(top,940,500,flex=book)
+    def build_timeshift_tab(self,frame):
+        """Timeshift auto-reservation switch, budget and candidates (design 3.4)."""
+        bar=ttk.Frame(frame);bar.pack(side='top',fill='x',pady=(8,4))
+        # One choice for anime screenings instead of a rule button plus two
+        # switches: it adds/removes the anime comments rule and sets
+        # timeshift_auto / timeshift_only together.
+        ttk.Label(bar,text=tr('アニメ上映会のコメント')).pack(side='left',padx=(0,6))
+        self.anime_mode_var=tk.StringVar(value=self.anime_mode())
+        def chose():
+            mode=self.anime_mode_var.get()
+            if not self.set_anime_mode(mode,parent=frame.winfo_toplevel()):
+                self.anime_mode_var.set(self.anime_mode())
+            self.refresh_reservations()
+        for value,label in (('off',tr('使わない')),('live',tr('生放送だけ')),('timeshift',tr('タイムシフトだけ')),('both',tr('両方'))):
+            ttk.Radiobutton(bar,text=label,value=value,variable=self.anime_mode_var,command=chose).pack(side='left',padx=(0,6))
+        ttk.Button(bar,text=tr('今すぐ確認'),command=self.check_timeshift_now).pack(side='right')
+        ttk.Label(bar,text=tr('使ってよい枠')).pack(side='left',padx=(16,4))
+        self.timeshift_budget_var=tk.StringVar(value=str(self.settings['reservation_budget']))
+        def budget_changed(*_):
+            try:value=int(self.timeshift_budget_var.get())
+            except ValueError:return
+            if 1<=value<=100 and value!=self.settings['reservation_budget']:
+                self.settings['reservation_budget']=value;self.store.save_settings(self.settings)
+        ttk.Spinbox(bar,from_=1,to=100,width=4,textvariable=self.timeshift_budget_var,command=budget_changed).pack(side='left')
+        self.timeshift_budget_var.trace_add('write',budget_changed)
+        self.timeshift_status_label=ttk.Label(frame,text='');self.timeshift_status_label.pack(side='top',fill='x',pady=(0,4))
+        tree=ScrollableTree(frame,columns=('start','kind','title','source','state'),show='headings')
+        self.timeshift_tree=tree.tree
+        for k,title,width in [('start',tr('開始予定'),120),('kind',tr('動作'),90),('title',tr('番組'),330),('source',tr('予約元'),150),('state',tr('状態'),240)]:
+            self.timeshift_tree.heading(k,text=title,anchor='w');self.timeshift_tree.column(k,width=width,anchor='w')
+        tree.pack(fill='both',expand=True)
+        def cancel(event=None):
+            picked=[iid[3:] for iid in self.timeshift_tree.selection() if iid.startswith('ts-')]
+            entries=[e for e in (self.timeshift_plan.get(lv) for lv in picked) if e and e['state'] not in ('done','skipped','failed','fetching')]
+            if not entries:return
+            names='\n'.join(e['title'] for e in entries[:10])
+            if not messagebox.askyesno(tr('タイムシフトの予定を取り消す'),tr('次の予定を取り消しますか？\nアプリが入れたタイムシフト予約は、次の確認（5分以内）でニコニコの予約リストからも削除します。')+'\n\n'+names,parent=frame.winfo_toplevel()):return
+            for e in entries:self.cancel_timeshift(e['id'])
+            self.save_state();self.refresh_reservations()
+        def context(event):
+            row=self.timeshift_tree.identify_row(event.y)
+            if not row:return
+            if row not in self.timeshift_tree.selection():self.timeshift_tree.selection_set(row)
+            menu=tk.Menu(self.timeshift_tree,tearoff=False)
+            menu.add_command(label=tr('既定のブラウザで表示する'),command=lambda u='https://live.nicovideo.jp/watch/'+row[3:]:webbrowser.open(u))
+            menu.add_separator()
+            menu.add_command(label=tr('選択した予定を取り消す'),command=cancel)
+            try:menu.tk_popup(event.x_root,event.y_root)
+            finally:menu.grab_release()
+        self.timeshift_tree.bind('<Button-3>',context)
+        self.timeshift_tree.bind('<Delete>',cancel)
+    def drop_duplicate_comments(self):
+        """A program that is recorded (live or from its timeshift) gets no
+        separate comments-only save: the recording carries the comments."""
+        changed=False
+        for e in self.timeshift_plan.snapshot():
+            if e['state'] in ('done','skipped','failed','fetching'):continue
+            if e['record_scope']=='full':
+                # Only once the timeshift is reserved: if it never is, the
+                # live comments save is all that is left.
+                if e['state'] in ('reserved','ready'):changed|=bool(self.scheduler.drop_comments_only(e['url']))
+            elif self.scheduler.records_program(e['url']):
+                self.timeshift_plan.update(e['id'],state='skipped',message='録画予約があるため取得しません')
+                changed=True
+        if changed:self.timeshift_last_run=0
+        return changed
+    def timeshift_rows(self):
+        """Timeshift plans still to run, as listed in the reservation tab."""
+        auto=bool(self.settings.get('timeshift_auto'))
+        return [e for e in self.timeshift_plan.snapshot() if e['state'] in ('candidate','reserved','ready','fetching')
+                and (auto or e['explicit'] or e['reserved_by_app'])]
+    def cancel_timeshift(self,lv):
+        e=self.timeshift_plan.get(lv)
+        if not e or e['state'] in ('done','skipped','failed','fetching'):return False
+        self.timeshift_plan.update(lv,state='skipped',message='取り消しました')
+        self.timeshift_last_run=0
+        return True
+    def anime_mode(self):
+        """'off', 'live', 'timeshift' or 'both' from the rule and the switches."""
+        rule=any(str(r.get('official_tag') or '').strip().casefold()==ANIME_TAG and r.get('record_scope','full')=='comments'
+                 and r.get('anime_filter') and not r.get('via_timeshift') for r in self.scheduler.snapshot())
+        if not rule:return 'off'
+        if not self.settings.get('timeshift_auto'):return 'live'
+        return 'timeshift' if self.settings.get('timeshift_only') else 'both'
+    def set_anime_mode(self,mode,parent=None):
+        """Apply one anime screening choice; False if the user declined."""
+        if mode not in ('off','live','timeshift','both'):return False
+        uses_timeshift=mode in ('timeshift','both')
+        if uses_timeshift and not self.settings.get('timeshift_auto') and not messagebox.askyesno(tr('タイムシフト自動予約'),
+                tr('ニコニコのタイムシフト予約リストを、このアプリが自動で追加・削除します。\n'
+                   'アニメ上映会のコメントを放送後にタイムシフトから取得し、取得が終わったら予約を削除して枠を空けます。\n'
+                   '自分で入れた予約は削除しません。\n\nオンにしますか？'),parent=parent or self.root):
+            return False
+        rules=[r for r in self.scheduler.snapshot() if str(r.get('official_tag') or '').strip().casefold()==ANIME_TAG
+               and r.get('record_scope','full')=='comments' and r.get('anime_filter') and not r.get('via_timeshift')]
+        if mode=='off':
+            for r in rules:self.scheduler.remove(r['id'])
+        elif not rules:
+            error=self.add_reservation({'official_tag':ANIME_TAG,'record_scope':'comments','anime_filter':True},'record',show=False)
+            if error:
+                messagebox.showwarning(tr('アニメ上映会のコメント'),tr(error),parent=parent or self.root);return False
+        self.settings['timeshift_auto']=uses_timeshift
+        self.settings['timeshift_only']=mode=='timeshift'
+        self.store.save_settings(self.settings)
+        self.timeshift_last_run=0;self.save_state();self.refresh_timeshift_tab()
+        return True
+    def check_timeshift_now(self):
+        if self.timeshift_busy:
+            self.timeshift_status=tr('タイムシフト：確認中です…');self.refresh_timeshift_tab();return
+        self.timeshift_status=tr('タイムシフト：確認しています…');self.refresh_timeshift_tab()
+        self.run_timeshift(time.time())
+        if not self.timeshift_busy:self.refresh_timeshift_tab()  # e.g. login required
+    def refresh_timeshift_tab(self):
+        tree=getattr(self,'timeshift_tree',None)
+        if not tree or not tree.winfo_exists():return
+        if hasattr(self,'anime_mode_var'):self.anime_mode_var.set(self.anime_mode())
+        if not self.settings.get('timeshift_auto'):
+            status=tr('アニメ上映会はタイムシフトを使いません。「タイムシフトだけ」「両方」にすると、03:00 の検索で見つけた上映会を放送の{0}分前に予約します。').format(self.settings['reserve_lead_minutes'])
+            if self.timeshift_plan.has_explicit_work():
+                status+='\n'+(self.timeshift_status or tr('「タイムシフトで録画」の予約は、オフでも5分ごとに処理します。'))
+        else:
+            status=self.timeshift_status or tr('タイムシフト自動予約：次の確認を待っています（5分ごと）。')
+            if self.settings.get('timeshift_only'):
+                status+='\n'+tr('タイムシフトだけで保存します。予約できなかった番組（予約期限切れ・枠不足・アプリが起動していなかった）のコメントは保存されません。')
+        self.timeshift_status_label.configure(text=status)
+        tree.delete(*tree.get_children())
+        for e in sorted(self.timeshift_plan.snapshot(),key=lambda e:(e['start'] or 0,e['id'])):
+            start=datetime.fromtimestamp(e['start']).strftime('%y/%m/%d %H:%M') if e['start'] else tr('未定')
+            kind=tr('タイムシフト録画') if e['record_scope']=='full' else tr('コメント保存')
+            source=e['source'] or (tr('アニメ上映会') if not e['explicit'] else '')
+            tree.insert('','end',iid='ts-'+e['id'],values=(start,kind,e['title'],source,tr(e['message'] or e['state'],context='state')))
     def on_toggle_hide_anytime(self):
         self.settings['hide_anytime']=bool(self.hide_anytime.get())
         self.store.save_settings(self.settings)
@@ -2228,6 +2589,16 @@ class StudioApp:
         cur,rev=self.execution_sort
         self.execution_sort=(col,not rev if cur==col else False)
         self.refresh_reservations()
+    def reservation_message(self,r):
+        """State column text of one saved reservation (translated)."""
+        message=r.get('message') or STATE.get(r['state'],r['state'])
+        if r['state']=='waiting':
+            if (r.get('keyword') or r.get('official_tag')) and message in ('待機中','待機'):
+                return tr('次の公式検索: {0}（日本時間）').format(datetime.fromtimestamp(r['search_next_at'],JST).strftime('%y/%m/%d %H:%M'))
+            if not (r.get('keyword') or r.get('official_tag') or r.get('notify_user_id') or r.get('user_id') or r.get('channel_id') or r.get('notify_channel_id') or r.get('url')):
+                return tr('通知対象が不明です。配信者の予約または通知設定を確認してください。')
+            if message in ('待機中','待機'):return tr('プッシュ通知待ち')
+        return tr(message,context='state')
     def refresh_reservations(self):
         if not self.reservation_window or not self.reservation_window.winfo_exists():return
         col,rev=self.reservation_sort
@@ -2237,27 +2608,49 @@ class StudioApp:
         self.reservations_tree.delete(*self.reservations_tree.get_children())
         snapshot=self.scheduler.snapshot()
         rules=[r for r in snapshot if r.get('keyword') or r.get('official_tag')]
-        rows=[]
+        rows=[];groups={};self._reservation_groups={}
         for idx,r in enumerate(snapshot):
+            is_rule=bool(r.get('keyword') or r.get('official_tag'))
+            # 随時を表示しない hides everything without a start time, daily
+            # rules included (they are listed in the schedule picker's
+            # 公式タグ / 公式キーワード tabs, where they can be deleted).
             if self.hide_anytime.get() and not r.get('start'):
                 continue
+            if not r.get('url') and not is_rule and r['mode'] in ('play','record'):
+                # A broadcaster's play and record reservations share one row.
+                gkey=(reservation_key(r),r.get('record_scope','full'))
+                if gkey in groups:
+                    first=groups[gkey];first['_modes'].add(r['mode']);first['_ids'].append(r['id'])
+                    first['_messages'].append(self.reservation_message(r))
+                    continue
+                r=dict(r,_modes={r['mode']},_ids=[r['id']],_messages=[self.reservation_message(r)])
+                groups[gkey]=r
             start=datetime.fromtimestamp(r['start']).strftime('%y/%m/%d %H:%M') if r['start'] else tr('随時')
-            message=r.get('message') or STATE.get(r['state'],r['state'])
-            if r['state']=='waiting':
-                if (r.get('keyword') or r.get('official_tag')) and message in ('待機中','待機'):
-                    message=tr('次の公式検索: {0}（日本時間）').format(datetime.fromtimestamp(r['search_next_at'],JST).strftime('%y/%m/%d %H:%M'))
-                elif not (r.get('keyword') or r.get('official_tag') or r.get('notify_user_id') or r.get('user_id') or r.get('channel_id') or r.get('notify_channel_id') or r.get('url')):message=tr('通知対象が不明です。配信者の予約または通知設定を確認してください。')
-                elif message in ('待機中','待機'):message=tr('プッシュ通知待ち')
+            message=r['_messages'][0] if '_messages' in r else self.reservation_message(r)
             source=r.get('source') or ''
             if not source and r.get('url') and rules:
                 matched=next((rule for rule in rules if r['url'] in rule.get('seen',[])),None)
                 if matched:source=matched['title']
-            rows.append((idx,r,(start,tr(MODE[r['mode']]),r['title'],source or tr('手動'),tr(message,context='state'))))
+            rows.append((idx,r,[start,tr('タイムシフト録画') if r.get('via_timeshift') else tr(mode_label(r['mode'],r.get('record_scope','full'))),r['title'],source or tr('手動'),message]))
+        for _,r,values in rows:
+            if '_ids' not in r:continue
+            self._reservation_groups[r['id']]=r['_ids']
+            if r['_modes']=={'play','record'}:values[1]=tr(mode_label('both'))
+            texts=list(dict.fromkeys(r['_messages']))
+            if len(texts)>1:values[4]=' / '.join(texts)
+        base=len(rows)
+        for e in self.timeshift_rows():
+            start=datetime.fromtimestamp(e['start']).strftime('%y/%m/%d %H:%M') if e['start'] else tr('未定')
+            kind=tr('タイムシフト録画') if e['record_scope']=='full' else tr('タイムシフト（コメント）')
+            rows.append((base,{'id':'ts-'+e['id'],'start':e['start']},
+                         [start,kind,e['title'],e['source'] or tr('アニメ上映会'),tr(e['message'] or e['state'],context='state')]))
+            base+=1
         if col:
             cidx={'start':0,'mode':1,'title':2,'source':3,'state':4}[col]
             if col=='start':rows.sort(key=lambda item:(item[1].get('start',0) or 0,item[2][2].casefold(),item[0]),reverse=rev)
             else:rows.sort(key=lambda item:(str(item[2][cidx]).casefold(),item[2][2].casefold(),item[0]),reverse=rev)
-        for _,r,values in rows:self.reservations_tree.insert('','end',iid=r['id'],values=values)
+        for _,r,values in rows:self.reservations_tree.insert('','end',iid=r['id'],values=tuple(values))
+        self.refresh_timeshift_tab()
         restore=[r['id'] for _,r,_ in rows if r['id'] in selected]
         if restore:self.reservations_tree.selection_set(restore)
         ecol,erev=self.execution_sort
