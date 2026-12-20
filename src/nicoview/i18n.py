@@ -985,6 +985,9 @@ ENGLISH = {
     'アニメ上映会のコメントを毎日3時の検索で自動予約します。': 'Anime screening comments will be reserved by the daily 3:00 search.',
     'アニメ上映会のコメント（毎日自動）': 'Anime screening comments (daily, automatic)',
     'コメントだけの保存は録画として予約してください。': 'Reserve comments-only saving as a recording.',
+    'アニメ上映会のコメントの自動保存は登録済みです。': 'Auto-saving anime screening comments is already registered.',
+    'アニメ上映会のコメントの自動保存を登録しました。毎日3時の検索で上映会を予約します。': 'Registered auto-saving of anime screening comments. The daily 3:00 search reserves screenings.',
+    '「随時を表示しない」のチェックを外すと一覧に表示されます。': 'Uncheck Hide "Any time" to show it in the list.',
 }
 
 # Only application messages use tr(); titles and user content are shown directly.

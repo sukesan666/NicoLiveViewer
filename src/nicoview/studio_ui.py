@@ -2139,13 +2139,29 @@ class StudioApp:
         self.state['default_anime_comments_rule']=True
         self.save_state()
 
-    def add_anime_comments_rule(self):
-        """Daily rule: save only the comments of official anime screenings."""
-        error=self.add_reservation({'official_tag':ANIME_TAG,'record_scope':'comments','anime_filter':True},'record',show=False)
-        if not error:
+    def add_anime_comments_rule(self,show=False):
+        """Daily rule: save only the comments of official anime screenings.
+
+        show: tell the result in a dialog over the reservation window (the
+        button); the main window's status line is not visible from there.
+        """
+        rule={'official_tag':ANIME_TAG,'record_scope':'comments','anime_filter':True}
+        registered=any(str(r.get('official_tag') or '').strip().casefold()==ANIME_TAG and r.get('record_scope','full')=='comments'
+                       for r in self.scheduler.snapshot())
+        error='' if registered else self.add_reservation(rule,'record',show=False)
+        if not registered and not error:
             self.status.set(tr('アニメ上映会のコメントを毎日3時の検索で自動予約します。'))
             self.save_state();self.refresh_reservations()
-        return error
+        if show:
+            parent=self.reservation_window if self.reservation_window and self.reservation_window.winfo_exists() else self.root
+            if error:messagebox.showwarning(tr('チャンネルのアニメのコメントを毎日自動保存'),tr(error),parent=parent)
+            else:
+                text=tr('アニメ上映会のコメントの自動保存は登録済みです。') if registered else tr('アニメ上映会のコメントの自動保存を登録しました。毎日3時の検索で上映会を予約します。')
+                if self.hide_anytime.get():
+                    # Rules have no start time, so 随時を表示しない hides them.
+                    text+='\n'+tr('「随時を表示しない」のチェックを外すと一覧に表示されます。')
+                messagebox.showinfo(tr('チャンネルのアニメのコメントを毎日自動保存'),text,parent=parent)
+        return tr('アニメ上映会のコメントの自動保存は登録済みです。') if registered else error
 
     def add_reservation(self,program,mode,show=True):
         """Returns '' on success (or already reserved), otherwise the error text."""
@@ -2212,7 +2228,7 @@ class StudioApp:
         for k,title,width in [('start',tr('開始予定'),130),('mode',tr('動作'),90),('title',tr('番組・ユーザー'),310),('source',tr('予約元'),160),('state',tr('状態'),220)]:self.reservations_tree.heading(k,text=title,anchor='w',command=lambda col=k:self.sort_reservations(col));self.reservations_tree.column(k,width=width,anchor='w')
         reserved.pack(fill='both',expand=True)
         ttk.Button(reservation_actions,text=tr('予約を追加'),command=self.open_schedule_picker).pack(side='left')
-        ttk.Button(reservation_actions,text=tr('チャンネルのアニメのコメントを毎日自動保存'),command=self.add_anime_comments_rule).pack(side='left',padx=(8,0))
+        ttk.Button(reservation_actions,text=tr('チャンネルのアニメのコメントを毎日自動保存'),command=lambda:self.add_anime_comments_rule(show=True)).pack(side='left',padx=(8,0))
         def remove():
             for ident in self.reservations_tree.selection():self.scheduler.remove(ident)
             self.save_state();self.refresh_reservations()
