@@ -189,8 +189,9 @@ class IntegrationTests(unittest.TestCase):
             s.add({'official_tag': '音楽', 'via_timeshift': True}, 'play')
         for r in s.records: r['search_next_at'] = NOW - 1
         catalog = MagicMock()
-        catalog.search.return_value = [{'url': 'https://live.nicovideo.jp/watch/lv8', 'title': '特番ライブ', 'provider': 'official',
-                                        'status': 'RESERVED', 'start': NOW + 9000}]
+        # Keyword rules filter the official timetable.
+        catalog.official_week.return_value = [{'url': 'https://live.nicovideo.jp/watch/lv8', 'title': '特番ライブ', 'provider': 'official',
+                                               'status': 'RESERVED', 'start': NOW + 9000}]
         s.expand_rules(catalog, NOW)
         found = s.take_timeshift_found()
         self.assertEqual([(f['url'], f['record_scope'], f['explicit']) for f in found],

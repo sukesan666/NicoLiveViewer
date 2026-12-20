@@ -987,6 +987,7 @@ ENGLISH = {
     'コメントだけの保存は録画として予約してください。': 'Reserve comments-only saving as a recording.',
     'アニメ上映会のコメントの自動保存は登録済みです。': 'Auto-saving anime screening comments is already registered.',
     'タイムシフト': 'Timeshift',
+    '番組URLまたは lv 番組番号を確認してください。': 'Check the program URL or lv number.',
     'タイムシフトで録画を予約': 'Reserve recording from timeshift',
     'タイムシフト録画': 'Timeshift recording',
     'アニメ上映会': 'Anime screening',
