@@ -2242,7 +2242,7 @@ class StudioApp:
         from .discovery_ui import SchedulePicker
         SchedulePicker(self.root,self.cookies(),self.add_reservation,ffmpeg_path=self.settings['ffmpeg_path'],mode=mode,on_reservations=self.open_reservations,
                        reserved_keys=self.scheduler.keys,on_uncheck=self.remove_reservation,
-                       list_rules=self.reservation_rules,remove_rule=self.remove_rule)
+                       list_rules=self.reservation_rules,remove_rule=self.remove_rule,search_rules=self.search_rules_now)
     def reservation_rules(self,kind):
         """Saved official tag ('official_tag') or keyword ('keyword') rules."""
         field='official_tag' if kind=='official_tag' else 'keyword'
@@ -2254,6 +2254,11 @@ class StudioApp:
                           'record_scope':r.get('record_scope','full'),'message':r.get('message') or '',
                           'next_search':datetime.fromtimestamp(next_at,JST).strftime('%m/%d %H:%M') if next_at else ''})
         return sorted(rules,key=lambda r:(r['value'].casefold(),r['mode'],r['record_scope']))
+    def search_rules_now(self,ids):
+        """Official search for these rules at the next tick (about a second)."""
+        count=self.scheduler.search_now(set(ids))
+        if count:self.save_state();self.refresh_reservations()
+        return count
     def remove_rule(self,ident):
         self.scheduler.remove(ident)
         self.save_state();self.refresh_reservations()

@@ -218,6 +218,18 @@ class IntegrationTests(unittest.TestCase):
         p.update('lv1', reserved_by_app=False)
         self.assertEqual(plan(p.snapshot(), {'lv1': {}}, 8, NOW), [])
 
+    def test_search_now_makes_only_chosen_rules_due(self):
+        s = Scheduler()
+        tag = s.add({'official_tag': 'アニメ'}, 'record')
+        keyword = s.add({'keyword': 'ライブ'}, 'record')
+        program = s.add({'url': 'https://live.nicovideo.jp/watch/lv3', 'start': NOW + 9000}, 'record')
+        self.assertFalse(s.search_due(NOW))
+        self.assertEqual(s.search_now({tag, program}, NOW), 1)  # a program is not a rule
+        self.assertTrue(s.search_due(NOW))
+        due = [r['id'] for r in s.records if r.get('search_next_at', NOW + 1) <= NOW]
+        self.assertEqual(due, [tag])
+        self.assertNotIn(keyword, due)
+
     def test_settings_defaults_and_bounds(self):
         d = clean_settings({})
         self.assertEqual((d['timeshift_auto'], d['reservation_budget'], d['reserve_lead_minutes']), (False, 8, 120))

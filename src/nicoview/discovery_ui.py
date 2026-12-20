@@ -32,11 +32,11 @@ def thumbnail_png(raw,ffmpeg_path):
 
 class _Selector:
     def __init__(self, root, cookies, on_select, schedule=False,ffmpeg_path='',schedule_mode=None,on_reservations=None,reserved_keys=None,on_uncheck=None,
-                 list_rules=None,remove_rule=None):
+                 list_rules=None,remove_rule=None,search_rules=None):
         self.on_select=on_select
         # Saved official tag / keyword rules: listed in their tabs when the
         # input is empty, and deleted from there (list_rules(kind) -> dicts).
-        self.list_rules=list_rules;self.remove_rule=remove_rule;self.rule_rows={}
+        self.list_rules=list_rules;self.remove_rule=remove_rule;self.search_rules=search_rules;self.rule_rows={}
         # When both are given, a checkbox mirrors a saved reservation (check = reserve, uncheck = cancel).
         self.reserved_keys=reserved_keys;self.on_uncheck=on_uncheck
         self.ffmpeg_path=ffmpeg_path
@@ -68,6 +68,7 @@ class _Selector:
         self.entry.bind('<Return>',lambda e:self.request_load(force=True))
         ttk.Button(self._search_bar,text=tr('検索'),command=lambda:self.request_load(force=True)).pack(side='left',padx=(8,0))
         self._rule_delete_button=ttk.Button(self._search_bar,text=tr('選択した登録を削除'),command=lambda:self.delete_rules(self.tree.selection()))
+        self._rule_search_button=ttk.Button(self._search_bar,text=tr('今すぐ登録'),command=self.search_rules_now)
         self.status=tk.StringVar(value='')
         self._status_label=ttk.Label(content,textvariable=self.status,wraplength=940)
         self._status_label.pack(fill='x',padx=10,pady=4)
@@ -118,9 +119,10 @@ class _Selector:
                 self._search_bar.pack_forget()
         rule_tab=bool(self.schedule and self.list_rules and self.remove_rule and self.kind in ('keyword','official_tag'))
         if rule_tab and not self._rule_delete_button.winfo_manager():
+            if self.search_rules:self._rule_search_button.pack(side='left',padx=(8,0))
             self._rule_delete_button.pack(side='left',padx=(8,0))
         elif not rule_tab and self._rule_delete_button.winfo_manager():
-            self._rule_delete_button.pack_forget()
+            self._rule_search_button.pack_forget();self._rule_delete_button.pack_forget()
 
     def _on_tab_changed(self,_event=None):
         self._sync_search_bar()
@@ -358,6 +360,21 @@ class _Selector:
         else:
             self.status.set(tr('登録済みの{0}はありません。入力欄に入れて「検索」で番組を見るか、上の予約ボタンで登録してください。公式検索は毎日午前3時（日本時間）、取得失敗時は1時間おきです。').format(label))
 
+    def search_rules_now(self):
+        """Run the official search of the selected rules (all in this tab
+        when none is selected) now instead of at 3:00."""
+        if not self.search_rules or self.kind not in ('keyword','official_tag'):return
+        if self.query.get().strip():
+            self.query.set('');self.request_load(force=True)
+            self.status.set(tr('登録済みの一覧に戻しました。選んで（または選ばずに全部）もう一度「今すぐ登録」を押してください。'));return
+        picked=[self.rule_rows[k]['id'] for k in self.tree.selection() if k in self.rule_rows]
+        ids=picked or [r['id'] for r in self.rule_rows.values()]
+        if not ids:
+            self.status.set(tr('登録がありません。入力欄に入れて上の予約ボタンで登録してください。'));return
+        count=self.search_rules(ids)
+        self.status.set(tr('{0}件の登録で公式検索を始めました。見つかった番組は予約に追加され、通知でお知らせします。').format(count) if count
+                        else tr('検索できる登録がありませんでした（無効になっている登録は検索しません）。'))
+
     def delete_rules(self,keys):
         rules=[self.rule_rows[k] for k in keys if k in self.rule_rows]
         if not rules or not self.remove_rule:return
@@ -483,6 +500,6 @@ class DiscoveryWindow(_Selector):
     def __init__(self,root,cookies,on_select,ffmpeg_path=''):super().__init__(root,cookies,on_select,False,ffmpeg_path)
 
 class SchedulePicker(_Selector):
-    def __init__(self,root,cookies,on_select,ffmpeg_path='',mode='play',on_reservations=None,reserved_keys=None,on_uncheck=None,list_rules=None,remove_rule=None):
+    def __init__(self,root,cookies,on_select,ffmpeg_path='',mode='play',on_reservations=None,reserved_keys=None,on_uncheck=None,list_rules=None,remove_rule=None,search_rules=None):
         if mode not in ('play','record','both'):raise ValueError(tr('予約方法が不正です。'))
-        super().__init__(root,cookies,on_select,True,ffmpeg_path,mode,on_reservations,reserved_keys,on_uncheck,list_rules,remove_rule)
+        super().__init__(root,cookies,on_select,True,ffmpeg_path,mode,on_reservations,reserved_keys,on_uncheck,list_rules,remove_rule,search_rules)

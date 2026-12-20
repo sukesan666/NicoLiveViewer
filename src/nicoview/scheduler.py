@@ -313,6 +313,16 @@ class Scheduler:
         return any((r.get('keyword') or r.get('official_tag')) and r['state']=='waiting'
                    and r['search_next_at']<=now for r in self.snapshot())
 
+    def search_now(self,ids,now=None):
+        """Make these rules' official search due now; returns how many."""
+        now=time.time() if now is None else now
+        count=0
+        with self.lock:
+            for rule in self.records:
+                if rule['id'] in ids and (rule.get('keyword') or rule.get('official_tag')) and rule['state']=='waiting':
+                    rule['search_next_at']=now;rule['message']='今すぐ検索します';count+=1
+        return count
+
     def defer_searches(self,now):
         """Back off remaining due searches if setup/processing itself failed."""
         with self.lock:
