@@ -232,6 +232,50 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(due, [tag])
         self.assertNotIn(keyword, due)
 
+    def test_recording_replaces_pending_comments_only_save(self):
+        url = 'https://live.nicovideo.jp/watch/lv7'
+        s = Scheduler()
+        s.add({'url': url, 'start': NOW + 9000, 'record_scope': 'comments'}, 'record')
+        s.add({'url': url, 'start': NOW + 9000}, 'record')
+        self.assertEqual([r.get('record_scope') for r in s.records], ['full'])
+        with self.assertRaisesRegex(ValueError, '録画予約済み'):
+            s.add({'url': url, 'start': NOW + 9000, 'record_scope': 'comments'}, 'record')
+        self.assertTrue(s.records_program(url))
+        # Playing only does not count as recording.
+        s2 = Scheduler()
+        s2.add({'url': url, 'start': NOW + 9000}, 'play')
+        s2.add({'url': url, 'start': NOW + 9000, 'record_scope': 'comments'}, 'record')
+        self.assertFalse(s2.records_program(url))
+
+    def test_tag_recording_rule_takes_over_comments_reservation(self):
+        url = 'https://live.nicovideo.jp/watch/lv8'
+        s = Scheduler()
+        s.add({'url': url, 'start': NOW + 9000, 'record_scope': 'comments'}, 'record')
+        s.add({'official_tag': '音楽'}, 'record')
+        catalog = MagicMock()
+        catalog.search.return_value = [{'url': url, 'title': '番組', 'provider': 'official', 'status': 'RESERVED', 'start': NOW + 9000}]
+        s.expand_rules(catalog, NOW + 86400 * 2)
+        lives = [r for r in s.records if r.get('url') == url]
+        self.assertEqual([(r['mode'], r['record_scope']) for r in lives], [('record', 'full')])
+
+    def test_duplicate_comments_dropped_on_both_sides(self):
+        from types import SimpleNamespace
+        from nicoview.studio_ui import StudioApp
+        s = Scheduler()
+        live_url = 'https://live.nicovideo.jp/watch/lv11'
+        ts_url = 'https://live.nicovideo.jp/watch/lv12'
+        s.add({'url': live_url, 'start': NOW + 9000}, 'record')  # live recording
+        s.add({'url': ts_url, 'start': NOW + 9000, 'record_scope': 'comments'}, 'record')
+        tp = TimeshiftPlan([])
+        tp.add({'url': live_url, 'title': 'a', 'start': NOW + 9000, 'record_scope': 'comments'})
+        tp.add({'url': ts_url, 'title': 'b', 'start': NOW + 9000, 'record_scope': 'full', 'explicit': True})
+        app = SimpleNamespace(scheduler=s, timeshift_plan=tp, timeshift_last_run=NOW)
+        self.assertTrue(StudioApp.drop_duplicate_comments(app))
+        self.assertEqual(tp.get('lv11')['state'], 'skipped')  # live recording covers it
+        self.assertEqual([r for r in s.records if r['url'] == ts_url], [])  # timeshift recording covers it
+        self.assertEqual(tp.get('lv12')['state'], 'candidate')
+        self.assertFalse(StudioApp.drop_duplicate_comments(app))
+
     def test_settings_defaults_and_bounds(self):
         d = clean_settings({})
         self.assertEqual((d['timeshift_auto'], d['reservation_budget'], d['reserve_lead_minutes']), (False, 8, 120))

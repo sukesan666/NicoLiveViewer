@@ -1006,6 +1006,7 @@ class StudioApp:
                     for program in self.scheduler.take_timeshift_found():
                         try:self.timeshift_plan.add(program)
                         except ValueError:pass
+                    self.drop_duplicate_comments()
                     if added:self.events.put(('reservations_added',added))
                 except Exception:
                     self.scheduler.defer_searches(now)
@@ -1033,6 +1034,7 @@ class StudioApp:
         Only reservations this app made are ever deleted.
         """
         self.timeshift_last_run=now
+        if self.drop_duplicate_comments():self.save_state()
         cookies=self.cookies()
         if not any(c.get('name')=='user_session' for c in cookies):
             self.timeshift_status=tr('タイムシフト自動予約：ログインが必要です。');return
@@ -2350,12 +2352,15 @@ class StudioApp:
         url=str(program.get('url') or '')
         try:
             lv=normalize_url(url or str(program.get('id') or '')).rsplit('/',1)[-1]
+            old=self.timeshift_plan.get(lv)
+            widened=bool(old and old['record_scope']!='full' and old['state'] not in ('done','skipped','failed','fetching'))
             added=self.timeshift_plan.add(dict(program,url=f'https://live.nicovideo.jp/watch/{lv}',record_scope='full',
                                                explicit=True,source=tr('手動（タイムシフト）')))
         except ValueError:
             msg=tr('番組URLまたは lv 番組番号を確認してください。');self.status.set(msg);return msg
-        if not added:
+        if not added and not widened:
             msg=tr('この番組はタイムシフトの予定に入っています。');self.status.set(msg);return msg
+        self.drop_duplicate_comments()
         self.timeshift_last_run=0;self.save_state()
         self.status.set(tr('タイムシフトで録画する予定に追加しました。放送前にタイムシフト予約し、放送後に録画します（ログインとアプリの起動が必要）。'))
         if show:self.open_reservations()
@@ -2486,6 +2491,19 @@ class StudioApp:
             finally:menu.grab_release()
         self.timeshift_tree.bind('<Button-3>',context)
         self.timeshift_tree.bind('<Delete>',cancel)
+    def drop_duplicate_comments(self):
+        """A program that is recorded (live or from its timeshift) gets no
+        separate comments-only save: the recording carries the comments."""
+        changed=False
+        for e in self.timeshift_plan.snapshot():
+            if e['state'] in ('done','skipped','failed','fetching'):continue
+            if e['record_scope']=='full':
+                changed|=bool(self.scheduler.drop_comments_only(e['url']))
+            elif self.scheduler.records_program(e['url']):
+                self.timeshift_plan.update(e['id'],state='skipped',message='録画予約があるため取得しません')
+                changed=True
+        if changed:self.timeshift_last_run=0
+        return changed
     def timeshift_rows(self):
         """Timeshift plans still to run, as listed in the reservation tab."""
         auto=bool(self.settings.get('timeshift_auto'))

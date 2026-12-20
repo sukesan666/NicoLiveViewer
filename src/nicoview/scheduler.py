@@ -12,6 +12,9 @@ from .url import normalize_url
 def keyword_text(value):
     return unicodedata.normalize('NFKC',str(value)).casefold().strip()
 
+def _comments_only(record):
+    return record.get('mode')=='record' and record.get('record_scope','full')=='comments'
+
 def reservation_key(item):
     """Key shared by picker rows and saved reservations: 'lv123', 'channel:ch456', or 'user:456'."""
     if not isinstance(item,dict) or item.get('keyword') or item.get('official_tag'):return ''
@@ -237,14 +240,35 @@ class Scheduler:
                        and bool(r.get('via_timeshift'))==via_timeshift and (r['mode']==mode or r['mode']=='both' or mode=='both') for r in self.records):
                     raise ValueError('このタグは同じ動作で登録済みです。')
             key=reservation_key(item)
+            replaced=[]
             if not _restore and key:
-                if any(reservation_key(r)==key and (r['mode']==mode or r['mode']=='both' or mode=='both') for r in self.records):
+                records_here=mode in ('record','both')
+                for r in self.records:
+                    if reservation_key(r)!=key or not (r['mode']==mode or r['mode']=='both' or mode=='both'):continue
+                    if record_scope=='full' and records_here and _comments_only(r) and r['state']=='waiting':
+                        # A recording saves the comments too: it replaces a
+                        # pending comments-only save of the same program.
+                        replaced.append(r['id']);continue
+                    if record_scope=='comments' and r['mode'] in ('record','both') and r.get('record_scope','full')=='full':
+                        raise ValueError('この番組は録画予約済みです（録画でコメントも保存されます）。')
                     raise ValueError('この番組・ユーザーは予約済みです。')
-            if len(self.records)>=500:raise ValueError('予約は500件までです。')
+            if len(self.records)-len(replaced)>=500:raise ValueError('予約は500件までです。')
+            if replaced:self.records=[r for r in self.records if r['id'] not in replaced]
             self.records.append(item)
         return item['id']
     def snapshot(self):
         with self.lock:return copy.deepcopy(self.records)
+    def records_program(self,url):
+        """True if a pending or running live recording (with comments) has this program."""
+        with self.lock:
+            return any(r.get('url')==url and r['mode'] in ('record','both') and r.get('record_scope','full')=='full'
+                       and r['state'] in ('waiting','queued','started') for r in self.records)
+    def drop_comments_only(self,url):
+        """Remove pending comments-only saves of this program; returns how many."""
+        with self.lock:
+            before=len(self.records)
+            self.records=[r for r in self.records if not (r.get('url')==url and _comments_only(r) and r['state']=='waiting')]
+            return before-len(self.records)
     def remove(self,ident):
         with self.lock:self.records=[r for r in self.records if r['id']!=ident]
     def expire_recordings(self,now=None,protected_ids=()):
@@ -383,7 +407,10 @@ class Scheduler:
                     wanted={'play','record'} if rule['mode']=='both' else {rule['mode']}
                     occupied=set()
                     for existing in self.records:
-                        if existing['url']==url:occupied.update({'play','record'} if existing['mode']=='both' else {existing['mode']})
+                        if existing['url']!=url:continue
+                        if rule.get('record_scope','full')=='full' and _comments_only(existing) and existing['state']=='waiting':
+                            continue  # the recording replaces it (see add)
+                        occupied.update({'play','record'} if existing['mode']=='both' else {existing['mode']})
                     missing=wanted-occupied
                     if missing:
                         mode='both' if len(missing)==2 else next(iter(missing))
