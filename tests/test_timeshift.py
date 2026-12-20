@@ -71,6 +71,13 @@ class PlannerTests(unittest.TestCase):
         self.assertIn(('delete', 'lv4'), actions)
         self.assertFalse([a for a in actions if a[1] == 'lv5'])
 
+    def test_finished_reservation_already_gone_is_forgotten_not_deleted(self):
+        done = entry('lv1', NOW - 9000, 'done', reserved_by_app=True)
+        self.assertEqual(plan([done], {}, budget=8, now=NOW), [('forget', 'lv1')])
+        # A held-but-gone entry does not use up the budget.
+        cands = [entry('lv2', NOW + 3600, deadline=NOW + 1000)]
+        self.assertIn(('reserve', 'lv2'), plan([done] + cands, {}, budget=1, now=NOW))
+
     def test_retry_waits_and_publication_end_frees_the_slot(self):
         waiting = entry('lv1', NOW - 7200, 'ready', reserved_by_app=True, next_at=NOW + 60)
         self.assertEqual(plan([waiting], {'lv1': {}}, 8, NOW), [])
@@ -272,9 +279,42 @@ class IntegrationTests(unittest.TestCase):
         app = SimpleNamespace(scheduler=s, timeshift_plan=tp, timeshift_last_run=NOW)
         self.assertTrue(StudioApp.drop_duplicate_comments(app))
         self.assertEqual(tp.get('lv11')['state'], 'skipped')  # live recording covers it
+        # Not reserved yet: the live comments save stays as the fallback.
+        self.assertEqual(len([r for r in s.records if r['url'] == ts_url]), 1)
+        tp.update('lv12', state='reserved', reserved_by_app=True)
+        self.assertTrue(StudioApp.drop_duplicate_comments(app))
         self.assertEqual([r for r in s.records if r['url'] == ts_url], [])  # timeshift recording covers it
-        self.assertEqual(tp.get('lv12')['state'], 'candidate')
         self.assertFalse(StudioApp.drop_duplicate_comments(app))
+
+    def test_explicit_request_revives_cancelled_plan(self):
+        tp = TimeshiftPlan([])
+        tp.add({'url': 'https://live.nicovideo.jp/watch/lv1', 'title': 'a', 'start': NOW + 9000, 'record_scope': 'full', 'explicit': True})
+        tp.update('lv1', state='skipped', message='取り消しました')
+        self.assertFalse(tp.add({'url': 'https://live.nicovideo.jp/watch/lv1', 'record_scope': 'comments'}))  # not by a rule
+        self.assertEqual(tp.get('lv1')['state'], 'skipped')
+        self.assertTrue(tp.add({'url': 'https://live.nicovideo.jp/watch/lv1', 'record_scope': 'full', 'explicit': True}))
+        self.assertEqual(tp.get('lv1')['state'], 'candidate')
+        # Still holding the app's reservation: reuse it.
+        tp.update('lv1', state='failed', reserved_by_app=True, deleted=False, attempts=3)
+        tp.add({'url': 'https://live.nicovideo.jp/watch/lv1', 'record_scope': 'full', 'explicit': True})
+        self.assertEqual((tp.get('lv1')['state'], tp.get('lv1')['attempts']), ('reserved', 0))
+
+    def test_restore_keeps_the_newest_entries(self):
+        records = [{'id': f'lv{i}', 'start': NOW, 'state': 'done'} for i in range(1, 601)]
+        tp = TimeshiftPlan(records)
+        self.assertIsNone(tp.get('lv1'))
+        self.assertIsNotNone(tp.get('lv600'))
+
+    def test_programs_on_air_are_not_timeshift_candidates(self):
+        s = Scheduler()
+        s.add({'official_tag': '音楽', 'via_timeshift': True}, 'record')
+        catalog = MagicMock()
+        catalog.search.return_value = [
+            {'url': 'https://live.nicovideo.jp/watch/lv21', 'title': 'a', 'provider': 'official', 'status': 'ON_AIR', 'start': NOW - 60},
+            {'url': 'https://live.nicovideo.jp/watch/lv22', 'title': 'b', 'provider': 'official', 'status': 'RESERVED', 'start': NOW + 9000}]
+        s.expand_rules(catalog, NOW + 86400 * 2)
+        self.assertEqual([f['url'][-4:] for f in s.take_timeshift_found()], ['lv22'])
+        self.assertEqual([r for r in s.records if r.get('url')], [])  # never recorded live
 
     def test_settings_defaults_and_bounds(self):
         d = clean_settings({})

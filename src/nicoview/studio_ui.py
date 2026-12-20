@@ -1041,6 +1041,7 @@ class StudioApp:
         self.timeshift_busy=True
         budget=self.settings['reservation_budget'];lead=self.settings['reserve_lead_minutes']*60
         auto=bool(self.settings.get('timeshift_auto'))
+        timeshift_only=auto and bool(self.settings.get('timeshift_only'))
         def run():
             from .timeshift import FETCH_DELAY,CHECK_SECONDS,FREE_LIMIT,TimeshiftClient,TimeshiftError,plan
             client=None;status=''
@@ -1070,10 +1071,15 @@ class StudioApp:
                         elif action=='adopt':
                             tp.update(lv,state='reserved',reserved_by_app=False,next_at=0,message='タイムシフト予約済み（手動）')
                         elif action=='skip':
-                            tp.update(lv,state='skipped',message='予約期限を過ぎました（生放送の保存のみ）')
-                            self.events.put(('timeshift_notice',(tr('タイムシフト予約できませんでした'),entry['title']+'\n'+tr('予約期限を過ぎました。'))))
+                            live_backup=not entry['explicit'] and not timeshift_only
+                            tp.update(lv,state='skipped',message='予約期限を過ぎました（生放送の保存のみ）' if live_backup else '予約期限を過ぎました')
+                            # Only news: a stale candidate (the switch was off,
+                            # the app was closed) is skipped quietly.
+                            if not live_backup and now-entry['deadline']<3600:
+                                self.events.put(('timeshift_notice',(tr('タイムシフト予約できませんでした'),entry['title']+'\n'+tr('予約期限を過ぎました。'))))
                         elif action=='forget':
-                            tp.update(lv,state='skipped',reserved_by_app=False,message='タイムシフト予約が削除されていました')
+                            if entry['state'] in ('done','skipped','failed'):tp.update(lv,deleted=True)
+                            else:tp.update(lv,state='skipped',reserved_by_app=False,message='タイムシフト予約が削除されていました')
                         elif action=='fetch':
                             tp.update(lv,state='fetching',message='取得を開始しています')
                             self.events.put(('timeshift_fetch',lv))
@@ -2498,7 +2504,9 @@ class StudioApp:
         for e in self.timeshift_plan.snapshot():
             if e['state'] in ('done','skipped','failed','fetching'):continue
             if e['record_scope']=='full':
-                changed|=bool(self.scheduler.drop_comments_only(e['url']))
+                # Only once the timeshift is reserved: if it never is, the
+                # live comments save is all that is left.
+                if e['state'] in ('reserved','ready'):changed|=bool(self.scheduler.drop_comments_only(e['url']))
             elif self.scheduler.records_program(e['url']):
                 self.timeshift_plan.update(e['id'],state='skipped',message='録画予約があるため取得しません')
                 changed=True
@@ -2581,6 +2589,16 @@ class StudioApp:
         cur,rev=self.execution_sort
         self.execution_sort=(col,not rev if cur==col else False)
         self.refresh_reservations()
+    def reservation_message(self,r):
+        """State column text of one saved reservation (translated)."""
+        message=r.get('message') or STATE.get(r['state'],r['state'])
+        if r['state']=='waiting':
+            if (r.get('keyword') or r.get('official_tag')) and message in ('待機中','待機'):
+                return tr('次の公式検索: {0}（日本時間）').format(datetime.fromtimestamp(r['search_next_at'],JST).strftime('%y/%m/%d %H:%M'))
+            if not (r.get('keyword') or r.get('official_tag') or r.get('notify_user_id') or r.get('user_id') or r.get('channel_id') or r.get('notify_channel_id') or r.get('url')):
+                return tr('通知対象が不明です。配信者の予約または通知設定を確認してください。')
+            if message in ('待機中','待機'):return tr('プッシュ通知待ち')
+        return tr(message,context='state')
     def refresh_reservations(self):
         if not self.reservation_window or not self.reservation_window.winfo_exists():return
         col,rev=self.reservation_sort
@@ -2603,28 +2621,23 @@ class StudioApp:
                 gkey=(reservation_key(r),r.get('record_scope','full'))
                 if gkey in groups:
                     first=groups[gkey];first['_modes'].add(r['mode']);first['_ids'].append(r['id'])
-                    first['_messages'].append(r.get('message') or STATE.get(r['state'],r['state']))
+                    first['_messages'].append(self.reservation_message(r))
                     continue
-                r=dict(r,_modes={r['mode']},_ids=[r['id']],_messages=[r.get('message') or STATE.get(r['state'],r['state'])])
+                r=dict(r,_modes={r['mode']},_ids=[r['id']],_messages=[self.reservation_message(r)])
                 groups[gkey]=r
             start=datetime.fromtimestamp(r['start']).strftime('%y/%m/%d %H:%M') if r['start'] else tr('随時')
-            message=r.get('message') or STATE.get(r['state'],r['state'])
-            if r['state']=='waiting':
-                if (r.get('keyword') or r.get('official_tag')) and message in ('待機中','待機'):
-                    message=tr('次の公式検索: {0}（日本時間）').format(datetime.fromtimestamp(r['search_next_at'],JST).strftime('%y/%m/%d %H:%M'))
-                elif not (r.get('keyword') or r.get('official_tag') or r.get('notify_user_id') or r.get('user_id') or r.get('channel_id') or r.get('notify_channel_id') or r.get('url')):message=tr('通知対象が不明です。配信者の予約または通知設定を確認してください。')
-                elif message in ('待機中','待機'):message=tr('プッシュ通知待ち')
+            message=r['_messages'][0] if '_messages' in r else self.reservation_message(r)
             source=r.get('source') or ''
             if not source and r.get('url') and rules:
                 matched=next((rule for rule in rules if r['url'] in rule.get('seen',[])),None)
                 if matched:source=matched['title']
-            rows.append((idx,r,[start,tr('タイムシフト録画') if r.get('via_timeshift') else tr(mode_label(r['mode'],r.get('record_scope','full'))),r['title'],source or tr('手動'),tr(message,context='state')]))
+            rows.append((idx,r,[start,tr('タイムシフト録画') if r.get('via_timeshift') else tr(mode_label(r['mode'],r.get('record_scope','full'))),r['title'],source or tr('手動'),message]))
         for _,r,values in rows:
             if '_ids' not in r:continue
             self._reservation_groups[r['id']]=r['_ids']
             if r['_modes']=={'play','record'}:values[1]=tr(mode_label('both'))
             texts=list(dict.fromkeys(r['_messages']))
-            if len(texts)>1:values[4]=' / '.join(tr(t,context='state') for t in texts)
+            if len(texts)>1:values[4]=' / '.join(texts)
         base=len(rows)
         for e in self.timeshift_rows():
             start=datetime.fromtimestamp(e['start']).strftime('%y/%m/%d %H:%M') if e['start'] else tr('未定')

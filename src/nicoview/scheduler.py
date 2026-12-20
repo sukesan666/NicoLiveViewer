@@ -389,7 +389,9 @@ class Scheduler:
                     try:url=normalize_url(program.get('url',''))
                     except ValueError:continue
                     anime_comments=bool(rule.get('anime_filter') and rule.get('record_scope','full')=='comments')
-                    if anime_comments or rule.get('via_timeshift'):
+                    if (anime_comments or rule.get('via_timeshift')) and program.get('status')!='ON_AIR':
+                        # On air: too late to reserve a timeshift (general
+                        # members reserve until 30 minutes before opening).
                         found={'url':url,'title':str(program.get('title') or url)[:300],
                             'start':program.get('start',0),'channel_id':program.get('channel_id') or '',
                             'thumbnail':_thumbnail_url(program.get('thumbnail')),
@@ -400,9 +402,9 @@ class Scheduler:
                                          episode=anime_episode(program.get('title')))
                         self.timeshift_found.append(found)
                         del self.timeshift_found[:-500]
-                        # Not marked seen: turning the live save back on still
-                        # reserves the programs still to come.
-                        if rule.get('via_timeshift') or not self.anime_live_save:continue
+                    # Not marked seen: turning the live save back on still
+                    # reserves the programs still to come.
+                    if rule.get('via_timeshift') or (anime_comments and not self.anime_live_save):continue
                     if url in rule['seen']:continue
                     wanted={'play','record'} if rule['mode']=='both' else {rule['mode']}
                     occupied=set()

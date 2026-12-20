@@ -172,7 +172,8 @@ class TimeshiftPlan:
     def __init__(self, records=None):
         self.lock = threading.RLock()
         self.entries = {}
-        for r in (records if isinstance(records, list) else [])[:500]:
+        # Newest last (insertion order): keep the latest 500.
+        for r in (records if isinstance(records, list) else [])[-500:]:
             try:
                 self._restore(r)
             except (TimeshiftError, TypeError, ValueError, AttributeError):
@@ -218,6 +219,14 @@ class TimeshiftPlan:
         with self.lock:
             old = self.entries.get(lv)
             if old:
+                if program.get('explicit') and old['state'] in ('skipped', 'failed'):
+                    # The user asks again for a cancelled or failed one: plan
+                    # it anew. A reservation the app still holds is reused.
+                    holding = old['reserved_by_app'] and not old['deleted']
+                    old.update(state='reserved' if holding else 'candidate', explicit=True, attempts=0, next_at=0,
+                               record_scope='full' if program.get('record_scope') == 'full' else old['record_scope'],
+                               message='タイムシフト予約済み（アプリ）' if holding else '予約候補')
+                    return True
                 # A video rule finding an anime candidate widens it (the
                 # recording carries the comments too).
                 if program.get('record_scope') == 'full' and old['state'] not in FINAL + ('fetching',):
@@ -273,7 +282,7 @@ def plan(entries, reservations, budget, now, lead=7200, limit=FREE_LIMIT):
     """
     actions = []
     reserved_ids = set(reservations)
-    app_ids = {e['id'] for e in entries if e['reserved_by_app'] and not e['deleted']}
+    app_ids = {e['id'] for e in entries if e['reserved_by_app'] and not e['deleted']} & reserved_ids
     for e in entries:
         lv = e['id']
         if e['reserved_by_app'] and not e['deleted'] and lv not in reserved_ids and e['state'] not in FINAL:
@@ -311,7 +320,9 @@ def plan(entries, reservations, budget, now, lead=7200, limit=FREE_LIMIT):
             if e['next_at'] <= now:
                 actions.append(('fetch', lv))
         elif state in FINAL and e['reserved_by_app'] and not e['deleted']:
-            actions.append(('delete', lv))
+            # Already gone from the list (expired or deleted by hand): just
+            # note it; deleting it again would fail every five minutes.
+            actions.append(('delete' if lv in reserved_ids else 'forget', lv))
         if state in ('reserved', 'ready') and e['reserved_by_app'] and not e['deleted'] \
                 and e['publication_end'] and now >= e['publication_end'] - 86400:
             actions.append(('delete', lv))

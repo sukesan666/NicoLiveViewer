@@ -987,6 +987,7 @@ ENGLISH = {
     'コメントだけの保存は録画として予約してください。': 'Reserve comments-only saving as a recording.',
     'アニメ上映会のコメントの自動保存は登録済みです。': 'Auto-saving anime screening comments is already registered.',
     'タイムシフト': 'Timeshift',
+    '予約期限を過ぎました': 'Reservation deadline passed',
     'この番組は録画予約済みです（録画でコメントも保存されます）。': 'This program is already reserved for recording (the recording saves the comments too).',
     '録画予約があるため取得しません': 'Not fetched: the program is reserved for recording',
     '今すぐ登録': 'Register now',
