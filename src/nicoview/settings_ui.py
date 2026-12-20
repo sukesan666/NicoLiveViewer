@@ -109,9 +109,11 @@ class SettingsDialog(_SettingsBase):
         self._entry(page,'svp_player_path',tr('SVP用 mpv'),file=True)
         self._check(page,'reconnect',tr('切断時に再接続'))
         self._check(page,'game_topmost',tr('ニコ生ゲームの画面を最前面に表示'))
-        self._check(page,'game_auto_open',tr('ニコ生ゲームが始まったら自動でゲーム画面を開く'))
-        if os.name=='nt':
-            self._check(page,'game_overlay',tr('ニコ生ゲームを再生中の映像の上に重ねて表示する（ゲームの背景は黒になります）'))
+        # Laying the game over mpv's video needs Win32: elsewhere a started
+        # game can only get a window of its own.
+        displays={'overlay':tr('再生中の映像に重ねる（ゲーム中は背景が黒になります）')} if os.name=='nt' else {}
+        displays.update({'window':tr('別ウィンドウで開く'),'off':tr('自動では表示しない（「ゲーム」ボタンで開く）')})
+        self._mapped_choice(page,'game_display',tr('ニコ生ゲームが始まったとき'),displays)
         self._check(page,'inhibit_sleep',tr('処理中は自動スリープを抑制'))
         self._check(page,'startup',tr('Windows サインイン時に起動'))
         self._check(page,'tray',tr('閉じる操作で通知領域に常駐'))

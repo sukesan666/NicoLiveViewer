@@ -13,7 +13,7 @@ DEFAULTS = {'font':'Meiryo','size':28,'delay':0.0,'enabled':True,'comment_render
  'kick_mpc_be_path':'','login_browser':'auto','login_browser_path':'','kick_notify':True,'kick_follow_disabled':[],'kick_follow_auto_start':[],'twitcasting_follow_auto_start':[],
  'kick_auto_reload_subtitles':True,'kick_video_renderer':'madvr','kick_svp_mode':'keep',
  'kick_svp_filter':'avisynth','kick_svp_auto_start':True,'kick_svp_manager_path':'',
- 'kick_fullscreen':False,'kick_monitor':0,'kick_auto_recover':True,'kick_close_on_end':True,'game_topmost':True,'game_auto_open':False,'game_overlay':False,
+ 'kick_fullscreen':False,'kick_monitor':0,'kick_auto_recover':True,'kick_close_on_end':True,'game_topmost':True,'game_display':'overlay',
  'kick_comments_enabled':True,'kick_show_special':True,'kick_comment_renderer':'overlay','kick_comment_mode':'flow',
  'kick_comment_font':'Meiryo','kick_comment_delay':0.0,'kick_comment_size':44,'kick_comment_duration':7.0,
  'kick_comment_lanes':12,'kick_comment_opacity':100,'kick_comment_outline':3,
@@ -31,6 +31,9 @@ KICK_COMMENT_RENDERERS=('overlay','ass')
 COMMENT_RENDERERS=('overlay','osd')
 KICK_COMMENT_MODES=('flow','bottom')
 TWITCASTING_QUALITIES=('high','medium','low')
+# How a Niconico live game that starts is shown: laid over the player's
+# video, in a window of its own, or not at all (the Game button still opens it).
+GAME_DISPLAYS=('overlay','window','off')
 
 def clean_settings(values, fonts=None):
     result=copy.deepcopy(DEFAULTS)
@@ -59,7 +62,7 @@ def clean_settings(values, fonts=None):
         result[key]=int(result[key])
     for key in ('enabled','svp_enabled','muted','reconnect','inhibit_sleep','startup','tray','quiet_enabled','first_run_complete','hide_anytime','windows_notifications',
                         'live_notify_official','live_notify_channels','live_notify_users','kick_notify',
-                        'kick_auto_reload_subtitles','kick_svp_auto_start','kick_fullscreen','kick_auto_recover','kick_close_on_end','game_topmost','game_auto_open','game_overlay',
+                        'kick_auto_reload_subtitles','kick_svp_auto_start','kick_fullscreen','kick_auto_recover','kick_close_on_end','game_topmost',
                         'kick_comments_enabled','kick_show_special','kick_comment_show_author','kick_comment_show_emotes',
                         'kick_use_shared_ng_words','kick_watch_tracking','kick_auto_claim_rewards','twitcasting_comments_enabled','twitcasting_items_enabled','twitcasting_notify','twitcasting_svp_enabled'):
         if isinstance(values.get(key),bool): result[key]=values[key]
@@ -70,6 +73,9 @@ def clean_settings(values, fonts=None):
     if values.get('kick_comment_renderer') in KICK_COMMENT_RENDERERS: result['kick_comment_renderer']=values['kick_comment_renderer']
     if values.get('comment_renderer') in COMMENT_RENDERERS: result['comment_renderer']=values['comment_renderer']
     if values.get('kick_comment_mode') in KICK_COMMENT_MODES: result['kick_comment_mode']=values['kick_comment_mode']
+    if values.get('game_display') in GAME_DISPLAYS: result['game_display']=values['game_display']
+    elif values.get('game_overlay') is True: result['game_display']='overlay'
+    elif values.get('game_auto_open') is True: result['game_display']='window'
     if values.get('twitcasting_quality') in TWITCASTING_QUALITIES: result['twitcasting_quality']=values['twitcasting_quality']
     lang=values.get('kick_default_language')
     if isinstance(lang,str) and (lang=='' or (lang.isascii() and lang.isalpha() and len(lang)<=8)):
