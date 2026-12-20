@@ -638,12 +638,6 @@ class Worker:
                         if slate and not self.stop.is_set():
                             self.recording.write(slate)
                     self.event('status','再生・録画中' if self.mode=='both' else '録画中')
-                if completed and self.seekable:
-                    # A timeshift video can finish in under a minute; let the
-                    # archive comment download start before judging it done.
-                    deadline=time.monotonic()+30
-                    while not (self.receiver and self.receiver.thread) and time.monotonic()<deadline:
-                        if self.stop.wait(.2):break
                 if completed and self.seekable and self.receiver and self.receiver.thread:
                     self.event('status','過去コメントの保存を完了しています…')
                     completed=self.receiver.wait_complete(self.stop)
