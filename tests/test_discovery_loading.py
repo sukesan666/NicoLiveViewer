@@ -1,3 +1,4 @@
+import gc
 import threading
 import time
 import tkinter as tk
@@ -17,6 +18,11 @@ def row(number):
 
 class DiscoveryLoadingTests(unittest.TestCase):
     def setUp(self):
+        # Tk variables left in reference cycles by earlier tests must be
+        # collected here, on the main thread: collected on a thumbnail worker
+        # thread instead, each Variable.__del__ waits about a second for a
+        # Tk main loop that tests never run, and the loading times out.
+        gc.collect()
         self.root=tk.Tk();self.root.withdraw();self.window=None
 
     def tearDown(self):

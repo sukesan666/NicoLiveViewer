@@ -431,6 +431,12 @@ class StudioApp:
         retries=self.jobs[ident]['retries']+1 if ident in self.jobs else 0
         ever_ready=bool(self.jobs[ident].get('ever_ready') or self.jobs[ident].get('ready')) if ident in self.jobs else False
         disconnect_notified=bool(self.jobs[ident].get('disconnect_notified')) if ident in self.jobs else False
+        # A reconnect rebuilds the job: the game it was showing (or waiting
+        # to lay over the new player) must survive that.
+        game={k:v for k,v in self.jobs[ident].items() if k in ('game_running','game_auto','game_reopen')} if ident in self.jobs else {}
+        # The game message server only streams from now on: a game that
+        # ended while the stream was down never sends its end.
+        if game.get('game_running'):game['game_state_stale']=True
         title=str(program.get('title') or (Path(local_path).name if local_path else url) or tr('コメントのテスト'))
         source=''
         if schedule_id:
@@ -454,7 +460,14 @@ class StudioApp:
             'retries':retries,'error':False,'completed':False,'preview':preview,'schedule_id':schedule_id,
             'run_key':run_key,'restart_pending':False,'record_scope':record_scope,'timeshift_id':timeshift_id,
             'auth_snapshot':credentials,'ready':False,'ever_ready':ever_ready,'source':source,
-            'disconnect_notified':disconnect_notified,'error_notified':False}
+            'disconnect_notified':disconnect_notified,'error_notified':False,**game}
+        host=self.game_windows.get(ident)
+        if game.get('game_state_stale') and host and getattr(host,'auto',False):
+            # A screen that outlived the reconnect (a window of its own): its
+            # page may already have lost the game while the old job was in place.
+            lost=getattr(host,'game_running',None) is False
+            self.root.after(self.GAME_END_GRACE_MS if lost else self.GAME_STALE_CHECK_MS,
+                            lambda:self.close_ended_game(ident,host))
         label=tr(mode_label(mode,record_scope))
         if self.tree.exists(ident):self.tree.item(ident,values=(tr('ニコ生'),label,title,tr('接続中')))
         else:self.tree.insert('',0,iid=ident,values=(tr('ニコ生'),label,title,tr('接続中')))
@@ -552,7 +565,18 @@ class StudioApp:
             if job.get('timeshift_id'):self.timeshift_job_finished(dict(job,completed=False))
             self.remove_job(ident)
 
-    # --- Niconico live games (Akashic) in their own window ---------------
+    # --- Niconico live games (Akashic): over the video or in a window -----
+
+    # A game closed by the broadcaster may start its next round soon after:
+    # a screen opened for it waits this long before closing with it.
+    GAME_END_GRACE_MS=15000
+    # With the game state unsure (after a reconnect), a screen opened for a
+    # game that its page never shows is closed after this long.
+    GAME_STALE_CHECK_MS=60000
+
+    def game_overlay_wanted(self):
+        """True when games are to be laid over mpv's video (Windows only)."""
+        return os.name=='nt' and self.settings.get('game_display','overlay')=='overlay'
 
     def game_target(self,ident=None):
         """(ident, job, lvNNN) of the selected (or given) live program,
@@ -568,7 +592,9 @@ class StudioApp:
             self.status.set(tr('タイムシフトのニコ生ゲームには対応していません。'));return None
         return ident,job,lv
 
-    def open_game(self,login=False,ident=None):
+    def open_game(self,login=False,ident=None,auto=False):
+        """Show the program's game. auto: opened because a game started,
+        so it also closes when the game ends."""
         target=self.game_target(ident)
         if not target:return
         ident,job,lv=target
@@ -580,6 +606,9 @@ class StudioApp:
                 self.status.set(tr('映像に重ねたニコ生ゲームを閉じました。'));return
             self.status.set(tr('ニコ生ゲームの画面はすでに開いています。'));return
         reason=game_supported()
+        if reason and auto:
+            # Not a browser tab popping up on its own at every game start.
+            self.status.set(tr(reason)[:300]);return
         if reason:
             webbrowser.open(watch_url(lv))
             self.status.set((tr(reason)+' '+tr('既定のブラウザで番組を開きました。'))[:300]);return
@@ -591,15 +620,18 @@ class StudioApp:
         title=tr('ニコ生ゲーム — {0}').format(job.get('title') or lv)
         # Over mpv's video when set and the player is known; the login
         # page always gets a window of its own.
-        follow=job.get('player_pid',0) if (os.name=='nt' and not login and self.settings.get('game_overlay',False)) else 0
+        follow=job.get('player_pid',0) if (not login and self.game_overlay_wanted()) else 0
         try:
             host.open(login_url(lv) if login else watch_url(lv),title,self.store.directory/'game-webview',
                       topmost=self.settings.get('game_topmost',True),cookies=[] if login else self.cookies(),
                       follow_pid=follow)
         except (OSError,ValueError):
             self.status.set(tr('ニコ生ゲームの画面を開けませんでした。'));return
-        host.overlay=bool(follow)
+        host.overlay=bool(follow);host.auto=bool(auto) and not login
+        job['game_auto']=host.auto
         self.game_windows[ident]=host
+        if host.auto and job.get('game_state_stale'):
+            self.root.after(self.GAME_STALE_CHECK_MS,lambda:self.close_ended_game(ident,host))
         self.status.set(tr('ゲーム画面でニコニコにログインしてください。ログインが終わると番組のゲームが表示されます。') if login
                         else tr('ニコ生ゲームを映像の上に重ねています…ゲームが動いている間だけ表示されます。') if follow
                         else tr('ニコ生ゲームの画面を開いています…'))
@@ -608,14 +640,49 @@ class StudioApp:
         """A game started or ended in a playing program (from the worker)."""
         if state not in ('start','end') or job.get('preview'):return
         job['game_running']=state=='start'
-        if state=='end':return
+        job.pop('game_state_stale',None)
         host=self.game_windows.get(ident)
+        if state=='end':
+            if job.get('game_auto'):
+                job.pop('game_reopen',None)  # no player to wait for any more
+            if host and getattr(host,'auto',False):
+                self.root.after(self.GAME_END_GRACE_MS,lambda:self.close_ended_game(ident,host))
+            return
         if host and host.running:return
-        if self.settings.get('game_auto_open',False) and not job.get('seekable'):
-            self.open_game(ident=ident)
-            self.status.set(tr('ニコ生ゲームが始まったので、ゲーム画面を開きました: {0}').format(job.get('title',''))[:300])
-        else:
-            self.status.set(tr('ニコ生ゲームが始まりました。「ゲーム」ボタンで表示できます: {0}').format(job.get('title',''))[:300])
+        display=self.settings.get('game_display','overlay')
+        title=job.get('title','')
+        if display not in ('overlay','window') or job.get('seekable'):
+            self.status.set(tr('ニコ生ゲームが始まりました。「ゲーム」ボタンで表示できます: {0}').format(title)[:300]);return
+        if self.game_overlay_wanted() and not job.get('player_pid') and not job.get('ready') and job.get('mode')!='record':
+            # mpv is not up yet: lay the game over it once job_ready names it.
+            # (Recording alone has no player: the game gets its own window.)
+            job['game_reopen']=True;job['game_auto']=True;return
+        self.open_game(ident=ident,auto=True)
+        if ident in self.game_windows:
+            self.status.set((tr('ニコ生ゲームが始まったので、映像に重ねて表示しています: {0}') if self.game_windows[ident].overlay
+                             else tr('ニコ生ゲームが始まったので、ゲーム画面を開きました: {0}')).format(title)[:300])
+
+    def close_ended_game(self,ident,host):
+        """Close a screen opened for a game that has ended and not restarted."""
+        job=self.jobs.get(ident)
+        if self.closed or not job or self.game_windows.get(ident) is not host:return
+        if job.get('game_running'):
+            # Only a state left over from before a reconnect gives way to
+            # the game page, which has not shown the game since.
+            if not job.get('game_state_stale') or getattr(host,'game_running',None) is True:return
+            job['game_running']=False;job.pop('game_state_stale',None)
+        self.close_game(ident)
+        self.status.set(tr('ニコ生ゲームが終わったので、ゲーム画面を閉じました: {0}').format(job.get('title',''))[:300])
+
+    def reopen_game(self,ident):
+        """Lay the game over a (new) player once it is ready."""
+        job=self.jobs.get(ident)
+        if self.closed or not job or ident in self.game_windows:return
+        if job.get('game_auto') and (not job.get('game_running') or self.settings.get('game_display','overlay')=='off'):
+            return  # the game it was for has ended, or is no longer to be shown
+        if not job.get('game_auto') and not (self.game_overlay_wanted() and job.get('player_pid')):
+            return  # an overlay opened by hand comes back only as an overlay
+        self.open_game(ident=ident,auto=job.get('game_auto',False))
 
     def open_game_login(self):
         self.open_game(login=True)
@@ -629,6 +696,13 @@ class StudioApp:
         kind=message.get('type')
         title=(self.jobs.get(ident) or {}).get('title','')
         if kind=='game':
+            # The page reports no game while it is still loading: only a game
+            # it has shown and lost counts (the stale check covers the rest).
+            was_running=getattr(host,'game_running',None) is True
+            host.game_running=bool(message.get('running'))
+            job=self.jobs.get(ident)
+            if was_running and not host.game_running and getattr(host,'auto',False) and job and job.get('game_state_stale'):
+                self.root.after(self.GAME_END_GRACE_MS,lambda:self.close_ended_game(ident,host))
             self.status.set((tr('ニコ生ゲームが始まりました: {0}') if message.get('running')
                              else tr('ニコ生ゲームは動いていません: {0}')).format(title)[:300])
         elif kind=='login' and message.get('logged_in') is False:
@@ -638,9 +712,10 @@ class StudioApp:
         elif kind=='closed':
             self.game_windows.pop(ident,None)
             job=self.jobs.get(ident)
-            if getattr(host,'overlay',False) and job and not job.get('manual_stop'):
-                # The overlay ends with its mpv; a reconnect starts a new
-                # one, so lay the game over that once it is ready.
+            if getattr(host,'overlay',False) and job and (not job.get('manual_stop') or job.get('restart_pending')):
+                # The overlay ends with its mpv; a reconnect (F5 too, which
+                # stops the old job first) starts a new one, so lay the game
+                # over that once it is ready.
                 job['game_reopen']=True
 
     def open_post(self):
@@ -737,8 +812,9 @@ class StudioApp:
             pid=event.get('player_pid')
             # mpv's process, for the game window to lie over its video.
             job['player_pid']=pid if isinstance(pid,int) and pid>0 else 0
-            if job.pop('game_reopen',False) and job['player_pid'] and self.settings.get('game_overlay',False):
-                self.root.after_idle(lambda ident=ident:ident in self.jobs and self.open_game(ident=ident))
+            # Without a player pid the game falls back to a window of its own.
+            if job.pop('game_reopen',False):
+                self.root.after_idle(lambda ident=ident:self.reopen_game(ident))
             job['ready']=True;job['ever_ready']=True;job['retries']=0;job['disconnect_notified']=False;job['error_notified']=False
             if not job['preview']:
                 # Reservation recording reaches job_ready the same way as
