@@ -223,6 +223,8 @@ class IntegrationTests(unittest.TestCase):
         tag = s.add({'official_tag': 'アニメ'}, 'record')
         keyword = s.add({'keyword': 'ライブ'}, 'record')
         program = s.add({'url': 'https://live.nicovideo.jp/watch/lv3', 'start': NOW + 9000}, 'record')
+        for r in s.records:
+            if r.get('keyword') or r.get('official_tag'):r['search_next_at'] = NOW + 86400  # already searched today
         self.assertFalse(s.search_due(NOW))
         self.assertEqual(s.search_now({tag, program}, NOW), 1)  # a program is not a rule
         self.assertTrue(s.search_due(NOW))
