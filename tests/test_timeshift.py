@@ -28,6 +28,12 @@ class PlannerTests(unittest.TestCase):
         actions = plan([entry('lv1', NOW + 3600)], {}, budget=8, now=NOW)
         self.assertEqual(actions, [('inspect', 'lv1')])
 
+    def test_unknown_start_time_is_inspected(self):
+        self.assertEqual(plan([entry('lv1', 0)], {}, budget=8, now=NOW), [('inspect', 'lv1')])
+        self.assertEqual(plan([entry('lv1', 0, next_at=NOW + 60)], {}, budget=8, now=NOW), [])
+        self.assertEqual(plan([entry('lv2', 0, 'reserved', reserved_by_app=True)], {'lv2': {}}, budget=8, now=NOW),
+                         [('inspect', 'lv2')])
+
     def test_budget_and_account_limit(self):
         entries = [entry(f'lv{i}', NOW + 3600 + i, deadline=NOW + 1000) for i in range(1, 6)]
         mine = [entry('lv90', NOW - 600, 'reserved', reserved_by_app=True)]

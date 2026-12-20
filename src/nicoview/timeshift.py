@@ -294,14 +294,18 @@ def plan(entries, reservations, budget, now, lead=7200, limit=FREE_LIMIT):
                 continue
             if e['deadline'] and now >= e['deadline']:
                 actions.append(('skip', lv))
-            elif e['start'] and now >= e['start'] - lead:
+            elif not e['start']:
+                # Unknown start time: read it from the watch page first.
+                if e['next_at'] <= now:
+                    actions.append(('inspect', lv))
+            elif now >= e['start'] - lead:
                 if not e['deadline']:
                     if e['next_at'] <= now:
                         actions.append(('inspect', lv))
                 else:
                     wanted.append(e)
         elif state == 'reserved':
-            if e['start'] and now >= e['start'] and e['next_at'] <= now:
+            if (not e['start'] or now >= e['start']) and e['next_at'] <= now:
                 actions.append(('inspect', lv))
         elif state == 'ready':
             if e['next_at'] <= now:
