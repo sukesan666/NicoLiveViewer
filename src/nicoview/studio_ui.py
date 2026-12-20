@@ -2230,7 +2230,22 @@ class StudioApp:
     def open_schedule_picker(self,mode='play'):
         from .discovery_ui import SchedulePicker
         SchedulePicker(self.root,self.cookies(),self.add_reservation,ffmpeg_path=self.settings['ffmpeg_path'],mode=mode,on_reservations=self.open_reservations,
-                       reserved_keys=self.scheduler.keys,on_uncheck=self.remove_reservation)
+                       reserved_keys=self.scheduler.keys,on_uncheck=self.remove_reservation,
+                       list_rules=self.reservation_rules,remove_rule=self.remove_rule)
+    def reservation_rules(self,kind):
+        """Saved official tag ('official_tag') or keyword ('keyword') rules."""
+        field='official_tag' if kind=='official_tag' else 'keyword'
+        rules=[]
+        for r in self.scheduler.snapshot():
+            if not r.get(field):continue
+            next_at=r.get('search_next_at') or 0
+            rules.append({'id':r['id'],'value':r[field],'title':r.get('title',''),'mode':r['mode'],
+                          'record_scope':r.get('record_scope','full'),'message':r.get('message') or '',
+                          'next_search':datetime.fromtimestamp(next_at,JST).strftime('%m/%d %H:%M') if next_at else ''})
+        return sorted(rules,key=lambda r:(r['value'].casefold(),r['mode'],r['record_scope']))
+    def remove_rule(self,ident):
+        self.scheduler.remove(ident)
+        self.save_state();self.refresh_reservations()
     def seed_default_rules(self):
         """Register the anime screening comments rule once by default.
 
