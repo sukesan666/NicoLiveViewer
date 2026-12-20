@@ -439,6 +439,13 @@ class StudioApp:
             'run_key':run_key,'restart_pending':False,
             'auth_snapshot':credentials,'ready':False,'ever_ready':ever_ready,'source':source,
             'disconnect_notified':disconnect_notified,'error_notified':False,**game}
+        host=self.game_windows.get(ident)
+        if game.get('game_state_stale') and host and getattr(host,'auto',False):
+            # A screen that outlived the reconnect (a window of its own): its
+            # page may already have lost the game while the old job was in place.
+            lost=getattr(host,'game_running',None) is False
+            self.root.after(self.GAME_END_GRACE_MS if lost else self.GAME_STALE_CHECK_MS,
+                            lambda:self.close_ended_game(ident,host))
         if self.tree.exists(ident):self.tree.item(ident,values=(tr('ニコ生'),tr(MODE[mode]),title,tr('接続中')))
         else:self.tree.insert('',0,iid=ident,values=(tr('ニコ生'),tr(MODE[mode]),title,tr('接続中')))
         self.tree.selection_set(ident)
@@ -681,9 +688,10 @@ class StudioApp:
         elif kind=='closed':
             self.game_windows.pop(ident,None)
             job=self.jobs.get(ident)
-            if getattr(host,'overlay',False) and job and not job.get('manual_stop'):
-                # The overlay ends with its mpv; a reconnect starts a new
-                # one, so lay the game over that once it is ready.
+            if getattr(host,'overlay',False) and job and (not job.get('manual_stop') or job.get('restart_pending')):
+                # The overlay ends with its mpv; a reconnect (F5 too, which
+                # stops the old job first) starts a new one, so lay the game
+                # over that once it is ready.
                 job['game_reopen']=True
 
     def open_post(self):

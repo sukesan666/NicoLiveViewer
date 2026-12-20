@@ -406,6 +406,68 @@ class StudioGameTests(unittest.TestCase):
         self.assertEqual(len(self.opened), 1)
         self.assertNotIn('j1', self.app.game_windows)
 
+    def launch_program(self):
+        import sys
+        self.app.settings.update(player_path=sys.executable, svp_enabled=False)
+        program = {'url': 'https://live.nicovideo.jp/watch/lv9', 'title': 'Prog'}
+        self.assertTrue(self.app.launch(program, 'play'), self.app.status.get())
+        return program, next(iter(self.app.jobs))
+
+    def test_a_window_open_across_a_reconnect_closes_when_its_page_lost_the_game(self):
+        program, ident = self.launch_program()
+        self.app.settings['game_display'] = 'window'
+        self.app.GAME_END_GRACE_MS = 0
+        with patch('nicoview.studio_ui.GameWindowHost', self.Host), \
+                patch('nicoview.studio_ui.game_supported', lambda: ''):
+            self.app.handle_event(ident, {'type': 'game_state', 'state': 'start'})
+        host = self.opened[-1][3]
+        self.app.game_event(ident, host, {'type': 'game', 'running': True})
+        self.app.game_event(ident, host, {'type': 'game', 'running': False})  # ended while down
+        self.app.jobs[ident]['controller'].busy = False
+        self.assertTrue(self.app.launch(program, 'play', replace_ident=ident))
+        self.root.after(20)
+        self.root.update()
+        self.assertTrue(host.closed)
+        self.assertNotIn(ident, self.app.game_windows)
+
+    def test_a_window_open_across_a_reconnect_gets_the_stale_check(self):
+        program, ident = self.launch_program()
+        self.app.settings['game_display'] = 'window'
+        self.app.GAME_STALE_CHECK_MS = 0
+        with patch('nicoview.studio_ui.GameWindowHost', self.Host), \
+                patch('nicoview.studio_ui.game_supported', lambda: ''):
+            self.app.handle_event(ident, {'type': 'game_state', 'state': 'start'})
+        host = self.opened[-1][3]
+        self.app.jobs[ident]['controller'].busy = False
+        self.assertTrue(self.app.launch(program, 'play', replace_ident=ident))
+        self.root.after(20)
+        self.root.update()
+        self.assertTrue(host.closed)  # its page never showed the game
+
+    @unittest.skipUnless(game_window.os.name == 'nt', 'overlay is Windows only')
+    def test_an_overlay_comes_back_after_f5(self):
+        job = self.add_job(player_pid=4321)
+        with patch('nicoview.studio_ui.GameWindowHost', self.Host), \
+                patch('nicoview.studio_ui.game_supported', lambda: ''):
+            self.app.handle_event('j1', {'type': 'game_state', 'state': 'start'})
+            host = self.opened[-1][3]
+            job.update(manual_stop=True, restart_pending=True)  # what stop_job(restarting=True) leaves
+            host.running = False
+            self.app.game_event('j1', host, {'type': 'closed'})
+        self.assertTrue(job['game_reopen'])
+
+    @unittest.skipUnless(game_window.os.name == 'nt', 'overlay is Windows only')
+    def test_an_overlay_stays_gone_after_the_program_is_stopped(self):
+        job = self.add_job(player_pid=4321)
+        with patch('nicoview.studio_ui.GameWindowHost', self.Host), \
+                patch('nicoview.studio_ui.game_supported', lambda: ''):
+            self.app.handle_event('j1', {'type': 'game_state', 'state': 'start'})
+            host = self.opened[-1][3]
+            job.update(manual_stop=True, restart_pending=False)
+            host.running = False
+            self.app.game_event('j1', host, {'type': 'closed'})
+        self.assertFalse(job.get('game_reopen'))
+
     def test_a_pending_game_is_dropped_when_set_to_off(self):
         job = self.add_job(game_running=True, game_auto=True, game_reopen=True)
         self.app.settings['game_display'] = 'off'
