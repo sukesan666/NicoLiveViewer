@@ -108,6 +108,7 @@ class StudioApp:
         self.background=background;self.tray=None;self.account=None;self.account_window=None
         self.sleep=SleepInhibitor();self.sound=NotificationSound();self.windows_notification=WindowsNotification();self.reservation_window=None
         self.page_host=None;self.page_body=None;self.page_name=None;self.body_content=None
+        self.page_back_stack=[];self.page_forward_stack=[];self._page_navigating=False
         self.reservation_sort=(None,False);self.execution_sort=(None,False);self._hidden_toplevels=[]
         self.webpush=None
         self.push_generation='';self.push_ready=False;self.last_push_check=0
@@ -185,6 +186,8 @@ class StudioApp:
             self.seed_default_rules()
             self.expire_recording_reservations()
             root.after(100,self.poll);root.after(1000,self.schedule_tick)
+            root.bind_all('<Alt-Left>',lambda e:'break' if self.page_back() else None)
+            root.bind_all('<Alt-Right>',lambda e:'break' if self.page_forward() else None)
             self.kick_register_protocol()
             if self.kick_session_store.load():
                 root.after(1500,self.kick_refresh_followed)
@@ -323,10 +326,13 @@ class StudioApp:
         """Switch the main window body to a sub-page; returns the frame the
         page builds into. Opening a page (or going back) closes the current
         one, so screens that used to be separate windows now live here."""
-        self.close_page()
+        if not self._page_navigating:
+            self.page_back_stack.append(self.page_name)
+            self.page_forward_stack.clear()
+        self._close_page()
         host=ttk.Frame(self.root);host.pack(fill='both',expand=True)
         header=ttk.Frame(host,padding=(16,10,16,0));header.pack(fill='x')
-        ttk.Button(header,text=tr('\u2190 \u623b\u308b'),command=self.close_page).pack(side='left')
+        ttk.Button(header,text=tr('\u2190 \u623b\u308b'),command=self.page_back).pack(side='left')
         ttk.Label(header,text=title,font=(ui_font_family(self.root),13,'bold')).pack(side='left',padx=12)
         body=ttk.Frame(host);body.pack(fill='both',expand=True)
         body._page_close=self.close_page
@@ -338,6 +344,42 @@ class StudioApp:
         self.root.after_idle(lambda b=body:theme_widgets(b) if b.winfo_exists() else None)
         return body
     def close_page(self):
+        # While _close_page is destroying the host, the dying page's own
+        # destroy() calls back here through _page_close; that inner call
+        # must not wipe the history the outer navigation just recorded.
+        if getattr(self,'_closing_page',False):return
+        self.page_back_stack.clear();self.page_forward_stack.clear()
+        self._close_page()
+    def page_back(self):
+        if self.page_host is None and not self.page_back_stack:return False
+        target=self.page_back_stack.pop() if self.page_back_stack else None
+        self.page_forward_stack.append(self.page_name)
+        self._page_navigating=True
+        try:
+            if target is None:self._close_page()
+            else:self._open_page_by_name(target)
+        finally:self._page_navigating=False
+        return True
+    def page_forward(self):
+        if not self.page_forward_stack:return False
+        target=self.page_forward_stack.pop()
+        self.page_back_stack.append(self.page_name)
+        self._page_navigating=True
+        try:
+            if target is None:self._close_page()
+            else:self._open_page_by_name(target)
+        finally:self._page_navigating=False
+        return True
+    def _open_page_by_name(self,name):
+        openers={'settings':self.open_settings,'kick_settings':self.open_kick_settings,
+            'twitcasting_settings':self.open_twitcasting_settings,'library':self.open_library,
+            'discovery':self.open_discovery,'schedule':self.open_schedule_picker,
+            'reservations':self.open_reservations,'history':self.open_history,
+            'kick_discovery':self.open_kick_discovery,'kick_rewards':self.open_kick_rewards,
+            'twitcasting_discovery':lambda:self.twitcasting_panel.open_discovery() if self.twitcasting_panel else None}
+        opener=openers.get(name)
+        if opener:opener()
+    def _close_page(self):
         if self.page_host is None:return
         name=self.page_name
         host=self.page_host;self.page_host=None;self.page_body=None;self.page_name=None
@@ -346,7 +388,9 @@ class StudioApp:
         if name=='kick_discovery':self.kick_discovery=None
         if name=='kick_rewards':self.kick_rewards_window=None
         if name=='twitcasting_discovery' and self.twitcasting_panel is not None:self.twitcasting_panel.discovery_window=None
-        host.destroy()
+        self._closing_page=True
+        try:host.destroy()
+        finally:self._closing_page=False
         if self.body_content is not None:self.body_content.pack(fill='both',expand=True)
 
     def ensure_account(self):
