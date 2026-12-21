@@ -19,7 +19,7 @@ import webbrowser
 from .catalog import thumbnail_bytes
 from .discovery_ui import thumbnail_png
 from .i18n import tr
-from .layout import ScrollableTree, enable_tree_sorting, reapply_tree_sort, zoom_factor
+from .layout import ScrollableTree, enable_tree_sorting, reapply_tree_sort, zoom_factor, PageFrame
 from .twitcasting import (COMMENT_POST_MAX_CHARS, OAUTH_CALLBACK_URL,
                           OAuthCallbackReceiver, TwitCastingApiClient,
                           TwitCastingCredentialStore, TwitCastingError,
@@ -145,8 +145,9 @@ class TwitCastingPanel(ttk.Frame):
         if self.discovery_window is not None and self.discovery_window.alive:
             self.discovery_window.show()
             return self.discovery_window
+        body = self.app.show_page(tr('ツイキャス — 番組を探す'), 'twitcasting_discovery')
         self.discovery_window = TwitCastingDiscoveryWindow(
-            self.winfo_toplevel(), self)
+            body, self)
         return self.discovery_window
 
     # --- login and comment posting (stage 4) ---------------------------
@@ -657,7 +658,7 @@ class TwitCastingDiscoveryWindow(ttk.Frame):
     """
 
     def __init__(self, root, panel):
-        self.window = tk.Toplevel(root)
+        self.window = PageFrame(root)
         self.window.title(tr('ツイキャス — 番組を探す'))
         self.window.geometry('1000x680')
         self.window.minsize(740, 480)

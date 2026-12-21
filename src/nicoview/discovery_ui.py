@@ -12,7 +12,7 @@ from tkinter import ttk, messagebox
 from datetime import datetime
 from .catalog import Catalog, CatalogError, thumbnail_bytes
 from .thumbnail_cache import THUMBNAIL_LIMIT
-from .layout import enable_tree_sorting, fit_window, zoom_container, zoom_factor, ScrollableTree
+from .layout import enable_tree_sorting, fit_window, zoom_container, zoom_factor, ScrollableTree, PageFrame
 import webbrowser
 from .url import web_url_for_item
 
@@ -43,7 +43,7 @@ class _Selector:
         self.cookies=[dict(c) for c in cookies]
         self.schedule=schedule
         self.schedule_mode=(schedule_mode or 'play') if schedule else schedule_mode
-        self.window=tk.Toplevel(root)
+        self.window=PageFrame(root)
         self.window.title(tr('予約') if schedule else tr('番組を探す'))
         self.window.geometry('1000x680')
         self.window.minsize(740,440)

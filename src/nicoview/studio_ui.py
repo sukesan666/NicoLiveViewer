@@ -107,6 +107,7 @@ class StudioApp:
         self.closed=False;self.closing=False;self.jobs={};self.events=queue.Queue();self.stop_event=threading.Event()
         self.background=background;self.tray=None;self.account=None;self.account_window=None
         self.sleep=SleepInhibitor();self.sound=NotificationSound();self.windows_notification=WindowsNotification();self.reservation_window=None
+        self.page_host=None;self.page_body=None;self.page_name=None;self.body_content=None
         self.reservation_sort=(None,False);self.execution_sort=(None,False);self._hidden_toplevels=[]
         self.webpush=None
         self.push_generation='';self.push_ready=False;self.last_push_check=0
@@ -238,6 +239,7 @@ class StudioApp:
         # a scrolling page moves the 全部/ニコ生/Kick tab headers out of view
         # on a tab switch or focus change. The lists scroll inside instead.
         content=ttk.Frame(self.root);content.pack(fill='both',expand=True)
+        self.body_content=content
         self.platform_book=ttk.Notebook(content);self.platform_book.pack(fill='both',expand=True)
         all_page=ttk.Frame(self.platform_book,padding=16)
         self.platform_book.add(all_page,text=tr('全部'))
@@ -315,6 +317,32 @@ class StudioApp:
         self.platform_book.add(self.twitcasting_panel,text=tr('ツイキャス'))
         self.platform_book.select(body)
         self.refresh_all_list()
+
+    def show_page(self,title,name):
+        """Switch the main window body to a sub-page; returns the frame the
+        page builds into. Opening a page (or going back) closes the current
+        one, so screens that used to be separate windows now live here."""
+        self.close_page()
+        host=ttk.Frame(self.root);host.pack(fill='both',expand=True)
+        header=ttk.Frame(host,padding=(16,10,16,0));header.pack(fill='x')
+        ttk.Button(header,text=tr('\u2190 \u623b\u308b'),command=self.close_page).pack(side='left')
+        ttk.Label(header,text=title,font=(ui_font_family(self.root),13,'bold')).pack(side='left',padx=12)
+        body=ttk.Frame(host);body.pack(fill='both',expand=True)
+        body._page_close=self.close_page
+        if self.body_content is not None:self.body_content.pack_forget()
+        self.page_host=host;self.page_body=body;self.page_name=name
+        return body
+    def close_page(self):
+        if self.page_host is None:return
+        name=self.page_name
+        host=self.page_host;self.page_host=None;self.page_body=None;self.page_name=None
+        self.settings_dialog=None;self.kick_settings_dialog=None;self.twitcasting_settings_dialog=None
+        self.reservation_window=None
+        if name=='kick_discovery':self.kick_discovery=None
+        if name=='kick_rewards':self.kick_rewards_window=None
+        if name=='twitcasting_discovery' and self.twitcasting_panel is not None:self.twitcasting_panel.discovery_window=None
+        host.destroy()
+        if self.body_content is not None:self.body_content.pack(fill='both',expand=True)
 
     def ensure_account(self):
         if self.account:return
@@ -2050,13 +2078,15 @@ class StudioApp:
     def open_kick_discovery(self):
         if self.kick_discovery and self.kick_discovery.alive:
             self.kick_discovery.show();return
-        self.kick_discovery=KickDiscoveryWindow(self.root,self)
+        body=self.show_page(tr('Kick — 番組を探す'),'kick_discovery')
+        self.kick_discovery=KickDiscoveryWindow(body,self)
 
     def open_kick_rewards(self):
         if self.kick_rewards_window and self.kick_rewards_window.alive:
             self.kick_rewards_window.show()
         else:
-            self.kick_rewards_window=KickRewardsWindow(self.root,self)
+            body=self.show_page(tr('Kick — スタンプ報酬・レベル'),'kick_rewards')
+            self.kick_rewards_window=KickRewardsWindow(body,self)
         self.kick_refresh_gamification(manual=True)
 
     def kick_set_auto_claim(self,enabled):
@@ -2321,10 +2351,14 @@ class StudioApp:
 
     def open_discovery(self):
         from .discovery_ui import DiscoveryWindow
-        DiscoveryWindow(self.root,self.cookies(),self.launch,ffmpeg_path=self.settings['ffmpeg_path'])
+        if self.page_name=='discovery':return
+        body=self.show_page(tr('\u756a\u7d44\u3092\u63a2\u3059'),'discovery')
+        DiscoveryWindow(body,self.cookies(),self.launch,ffmpeg_path=self.settings['ffmpeg_path'])
     def open_schedule_picker(self,mode='play'):
         from .discovery_ui import SchedulePicker
-        SchedulePicker(self.root,self.cookies(),self.add_reservation,ffmpeg_path=self.settings['ffmpeg_path'],mode=mode,on_reservations=self.open_reservations,
+        if self.page_name=='schedule':return
+        body=self.show_page(tr('\u4e88\u7d04'),'schedule')
+        SchedulePicker(body,self.cookies(),self.add_reservation,ffmpeg_path=self.settings['ffmpeg_path'],mode=mode,on_reservations=self.open_reservations,
                        reserved_keys=self.scheduler.keys,on_uncheck=self.remove_reservation,
                        list_rules=self.reservation_rules,remove_rule=self.remove_rule,search_rules=self.search_rules_now)
     def reservation_rules(self,kind):
@@ -2453,8 +2487,8 @@ class StudioApp:
         self.save_state();self.refresh_reservations();self.status.set(tr('予約を解除しました。'))
 
     def open_reservations(self):
-        if self.reservation_window and self.reservation_window.winfo_exists():self.reservation_window.lift();self.refresh_reservations();return
-        top=tk.Toplevel(self.root);self.reservation_window=top;top.title(tr('予約と実行履歴'));top.geometry('940x500')
+        if self.page_name=='reservations':self.refresh_reservations();return
+        top=self.show_page(tr('予約と実行履歴'),'reservations');self.reservation_window=top
         row=ttk.Frame(top);row.pack(side='top',fill='x',padx=16,pady=(10,0))
         reservation_actions=ttk.Frame(row);reservation_actions.pack(side='left')
         history_actions=ttk.Frame(row)
@@ -2521,7 +2555,6 @@ class StudioApp:
         executed.pack(fill='both',expand=True)
         self.build_timeshift_tab(tabs[2])
         self.refresh_reservations()
-        fit_window(top,940,500,flex=book)
     def build_timeshift_tab(self,frame):
         """Timeshift auto-reservation switch, budget and candidates (design 3.4)."""
         bar=ttk.Frame(frame);bar.pack(side='top',fill='x',pady=(8,4))
@@ -2754,9 +2787,12 @@ class StudioApp:
     def play_local(self,path,start_time=0):self.launch({'title':Path(path).name},local_path=path,start_time=start_time)
     def open_library(self):
         from .library_ui import LibraryWindow
-        LibraryWindow(self.root,self.settings['recording_dir'] or str(Path.home()/'Videos'/'NicoLive Studio'),self.history,self.play_local,self.mark_watched,ffmpeg_path=self.settings['ffmpeg_path'])
+        if self.page_name=='library':return
+        body=self.show_page(tr('\u9332\u753b\u4e00\u89a7'),'library')
+        LibraryWindow(body,self.settings['recording_dir'] or str(Path.home()/'Videos'/'NicoLive Studio'),self.history,self.play_local,self.mark_watched,ffmpeg_path=self.settings['ffmpeg_path'])
     def open_history(self):
-        top=tk.Toplevel(self.root);top.title(tr('視聴履歴'));top.geometry('860x460')
+        if self.page_name=='history':return
+        top=self.show_page(tr('視聴履歴'),'history')
         content=zoom_container(top,always=True)
         listing=ScrollableTree(content,columns=('title','position','date'),show='headings',selectmode='browse')
         tree=listing.tree
@@ -2774,7 +2810,6 @@ class StudioApp:
         buttons=ttk.Frame(content,padding=12);buttons.pack(side='bottom',fill='x',before=listing)
         ttk.Button(buttons,text=tr('続きから再生'),command=lambda:play(True)).pack(side='right',padx=8)
         ttk.Button(buttons,text=tr('最初から／生放送を再生'),command=lambda:play(False)).pack(side='right')
-        fit_window(top,860,460,flex=listing)
     def mark_watched(self,path,watched=True):
         item=next((h for h in self.history if h.get('local_path')==path),None)
         if item:item['watched']=watched
@@ -2782,25 +2817,25 @@ class StudioApp:
         self.save_state()
 
     def open_settings(self):
-        if self.settings_dialog and self.settings_dialog.winfo_exists():
-            self.settings_dialog.deiconify();self.settings_dialog.lift();return
-        self.settings_dialog=SettingsDialog(self.root,self.settings,self.apply_settings)
+        if self.page_name=='settings':return
+        body=self.show_page(tr('\u8a2d\u5b9a'),'settings')
+        self.settings_dialog=SettingsDialog(body,self.settings,self.apply_settings)
     def open_kick_settings(self):
-        if self.kick_settings_dialog and self.kick_settings_dialog.winfo_exists():
-            self.kick_settings_dialog.deiconify();self.kick_settings_dialog.lift();return
+        if self.page_name=='kick_settings':return
+        body=self.show_page(tr('Kick\u5c02\u7528\u8a2d\u5b9a'),'kick_settings')
         self.kick_settings_dialog=KickSettingsDialog(
-            self.root,self.settings,self.apply_settings,
+            body,self.settings,self.apply_settings,
             on_login=self.kick_login,on_logout=self.kick_logout,
             logged_in=lambda:bool(self.kick_session_store.load()))
     def open_twitcasting_settings(self):
-        if self.twitcasting_settings_dialog and self.twitcasting_settings_dialog.winfo_exists():
-            self.twitcasting_settings_dialog.deiconify();self.twitcasting_settings_dialog.lift();return
+        if self.page_name=='twitcasting_settings':return
+        body=self.show_page(tr('\u30c4\u30a4\u30ad\u30e3\u30b9\u5c02\u7528\u8a2d\u5b9a'),'twitcasting_settings')
         from .twitcasting import TwitCastingCredentialStore
         def api_configured():
             cid,csec=TwitCastingCredentialStore(self.store.directory/'twitcasting-api.dat').load()
             return bool(cid and csec)
         self.twitcasting_settings_dialog=TwitCastingSettingsDialog(
-            self.root,self.settings,self.apply_settings,
+            body,self.settings,self.apply_settings,
             api_configured=api_configured,
             logged_in=lambda:bool(self._twitcasting_login()),
             on_open_login=lambda:self.twitcasting_panel.open_login() if self.twitcasting_panel else None,

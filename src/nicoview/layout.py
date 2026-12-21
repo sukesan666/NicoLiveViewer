@@ -51,6 +51,7 @@ def work_area(window,rectangle=None):
 
 def fit_window(window,width=0,height=0,flex=None):
     if getattr(window,'_geometry_tracking',False):return
+    if getattr(window,'_is_page',False):return
     window.update_idletasks()
     left,top,right,bottom=work_area(window)
     scale=max(1,getattr(window._root(),'_native_scaling',float(window.tk.call('tk','scaling')))/(96/72))
@@ -223,6 +224,33 @@ class ScrollPage(ttk.Frame):
         total_width=max(1,self.inner.winfo_width())
         if x<left:self.canvas.xview_moveto(x/total_width)
         elif x+w>left+width:self.canvas.xview_moveto((x+w-width)/total_width)
+
+
+class PageFrame(ttk.Frame):
+    """A screen built for a Toplevel, hosted inside another widget instead
+    (a page of the main window). Window-only calls become no-ops, the page
+    title is kept for the host's header, and destroy() tells the host (via
+    the _page_close hook on the parent) that the page closed itself."""
+    _is_page=True
+    def __init__(self,master=None,**options):
+        super().__init__(master,**options)
+        self._page_title=''
+        self.pack(fill='both',expand=True)
+    def title(self,text=None):
+        if text is not None:self._page_title=str(text)
+        return self._page_title
+    def geometry(self,*args):return ''
+    def minsize(self,*args,**kwargs):return (0,0)
+    def transient(self,*args):pass
+    def protocol(self,*args,**kwargs):pass
+    def deiconify(self):pass
+    def withdraw(self):pass
+    def destroy(self):
+        master=self.master
+        try:super().destroy()
+        except tk.TclError:pass
+        callback=getattr(master,'_page_close',None) if master is not None else None
+        if callback:callback()
 
 
 class WindowMemory:

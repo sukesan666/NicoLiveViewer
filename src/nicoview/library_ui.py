@@ -8,7 +8,7 @@ import threading
 import tkinter as tk
 from tkinter import ttk,messagebox
 from .library import scan_library,make_thumbnail
-from .layout import enable_tree_sorting, fit_window, zoom_container, ScrollableTree
+from .layout import enable_tree_sorting, fit_window, zoom_container, ScrollableTree, PageFrame
 from pathlib import Path
 
 def open_folder(path):
@@ -17,7 +17,7 @@ def open_folder(path):
     if os.name=='nt': os.startfile(folder)
     else: subprocess.Popen(['open' if sys.platform=='darwin' else 'xdg-open',folder])
 
-class LibraryWindow(tk.Toplevel):
+class LibraryWindow(PageFrame):
     def __init__(self,root,recording_dir,history,on_play,on_watched=None,ffmpeg_path=''):
         super().__init__(root); self.title(tr('録画ライブラリ')); self.geometry('930x620'); self.transient(root)
         self.on_play=on_play; self.on_watched=on_watched; self.ffmpeg_path=ffmpeg_path
@@ -45,6 +45,7 @@ class LibraryWindow(tk.Toplevel):
             except Exception: self.results.put(('error',tr('録画フォルダーを読み込めませんでした')))
         threading.Thread(target=scan,daemon=True).start(); self.after(100,self.poll)
         self.protocol('WM_DELETE_WINDOW',self.destroy)
+        self.bind('<Destroy>',lambda e:setattr(self,'_closed',True) if e.widget is self else None,add='+')
         fit_window(self,930,620,flex=listing)
     def destroy(self):
         self._closed=True; super().destroy()

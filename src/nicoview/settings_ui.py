@@ -6,9 +6,9 @@ import tkinter as tk
 from tkinter import ttk,filedialog,messagebox
 from tkinter import font as tkfont
 from .settings import LOGIN_BROWSERS, clean_settings
-from .layout import fit_window, ScrollPage
+from .layout import fit_window, ScrollPage, PageFrame
 
-class _SettingsBase(tk.Toplevel):
+class _SettingsBase(PageFrame):
     def _init_form(self,root,settings,on_save):
         self.transient(root); self.settings=clean_settings(settings); self.on_save=on_save
         self.variables={}; self.texts={}; self.choice_maps={}

@@ -18,7 +18,7 @@ from .catalog import thumbnail_bytes
 from .i18n import tr
 from .kick import (LANGUAGES, KickClient, KickError, KickLoginRequired, expand_emote_names,
                    filter_streams, parse_slug)
-from .layout import ScrollPage, ScrollableTree, enable_tree_sorting, fit_window, zoom_factor
+from .layout import ScrollPage, ScrollableTree, enable_tree_sorting, fit_window, zoom_factor, PageFrame
 
 # The streamer column is the tree column (#0) so it can carry the user icon.
 POPULAR_COLUMNS = (('badge', '種別', 70), ('title', 'タイトル', 420),
@@ -1004,7 +1004,7 @@ class KickDiscoveryWindow:
 
     def __init__(self, root, app):
         self.app = app
-        self.window = tk.Toplevel(root)
+        self.window = PageFrame(root)
         title = tr(WINDOW_TITLE)
         self.window.title(title)
         self.window.geometry('{0}x{1}'.format(*WINDOW_SIZE))
@@ -1040,9 +1040,16 @@ class KickDiscoveryWindow:
         self.book.add(follow_page, text=tr('フォロー中の配信者'))
         self.book.add(popular_page, text=tr('Kickの人気配信'))
         fit_window(self.window, *WINDOW_SIZE, flex=self.book)
+        self.window.bind('<Destroy>',lambda e:self._page_destroyed() if e.widget is self.window else None,add='+')
         # fit_window sizes the minimum from the content; keep the lists wide.
         width = min(WINDOW_MIN_WIDTH, self.window.winfo_screenwidth() - 100)
         self.window.minsize(max(width, self.window.minsize()[0]), self.window.minsize()[1])
+
+    def _page_destroyed(self):
+        try:self.popular_view.close()
+        except Exception:pass
+        try:self.followed_view.icons.close()
+        except Exception:pass
 
     def refresh(self):
         if self.book.index('current') == 0:
@@ -1107,11 +1114,12 @@ class KickRewardsWindow:
         self._results = queue.Queue()
         self._cancel = threading.Event()
         self._timers = set()
-        self.window = tk.Toplevel(root)
+        self.window = PageFrame(root)
         self.window.title(tr('Kick — スタンプ報酬・レベル'))
         self.window.geometry('{0}x{1}'.format(*self.SIZE))
         self.window.minsize(640, 440)
         self.window.protocol('WM_DELETE_WINDOW', self.close)
+        self.window.bind('<Destroy>',lambda e:self._page_destroyed() if e.widget is self.window else None,add='+')
 
         content = ttk.Frame(self.window, padding=12)
         content.pack(fill='both', expand=True)
@@ -1346,6 +1354,15 @@ class KickRewardsWindow:
         self.window.deiconify()
         self.window.lift()
         self.window.focus_force()
+
+    def _page_destroyed(self):
+        if self.closed:return
+        self.closed=True
+        self._cancel.set()
+        for timer in list(self._timers):
+            try:self.window.after_cancel(timer)
+            except tk.TclError:pass
+        self._timers.clear()
 
     def close(self):
         if self.closed:

@@ -48,6 +48,11 @@ class DiscoveryLoadingTests(unittest.TestCase):
             self.pump_until(lambda:catalog.return_value.following_live_users.call_count==2)
 
     def test_scrollbar_only_appears_for_rows_outside_the_visible_area(self):
+        # The page frame sizes from its host window, so the host must be
+        # mapped for geometry changes to reach it (a withdrawn host does
+        # not resize its children).
+        self.root.deiconify()
+        self.root.geometry('1000x680')
         with patch('nicoview.discovery_ui.Catalog') as catalog:
             catalog.return_value.following_live_users.return_value=[row(1),row(2)]
             self.window=DiscoveryWindow(self.root,[],Mock())
@@ -58,10 +63,10 @@ class DiscoveryLoadingTests(unittest.TestCase):
             self.assertFalse(scrollbar.winfo_ismapped())
             for number in range(3,7):
                 tree.insert('','end',iid=f'lv{number}',text=f'test {number}')
-            self.window.window.geometry('1000x440')
+            self.root.geometry('1000x440')
             self.root.update()
             self.assertTrue(scrollbar.winfo_ismapped())
-            self.window.window.geometry('1000x900')
+            self.root.geometry('1000x900')
             self.root.update()
             self.assertFalse(scrollbar.winfo_ismapped())
             for number in range(7,101):
