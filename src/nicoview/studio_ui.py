@@ -331,6 +331,10 @@ class StudioApp:
         body._page_close=self.close_page
         if self.body_content is not None:self.body_content.pack_forget()
         self.page_host=host;self.page_body=body;self.page_name=name
+        # A page is a frame, so the Toplevel <Map> theming never reaches it:
+        # theme the page once the caller has built its widgets (that happens
+        # synchronously before the loop goes idle).
+        self.root.after_idle(lambda b=body:theme_widgets(b) if b.winfo_exists() else None)
         return body
     def close_page(self):
         if self.page_host is None:return
