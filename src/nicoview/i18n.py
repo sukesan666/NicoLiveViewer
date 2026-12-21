@@ -48,6 +48,8 @@ def tr(text, *, context=None):
 
 
 ENGLISH = {
+    '← 戻る': '← Back',
+    'ログイン中': 'Logged in',
     'ツイキャス': 'TwitCasting',
     'ログアウト': 'Log out',
     'ログインとコメント投稿': 'Login and comment posting',
