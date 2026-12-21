@@ -405,20 +405,23 @@ class StudioApp:
     def cookies(self):return copy.deepcopy((self.credentials() or {}).get('session',[]))
 
     def refresh_login_buttons(self):
-        """Turn each platform's login button red while logged in."""
-        def mark(button,logged_in):
+        """Turn each platform's login button red and label it ログイン中
+        while logged in."""
+        def mark(button,logged_in,base_text):
             if button is None:return
-            try:button.configure(style='LoggedIn.TButton' if logged_in else 'TButton')
+            try:button.configure(style='LoggedIn.TButton' if logged_in else 'TButton',
+                                 text=tr('ログイン中') if logged_in else base_text)
             except tk.TclError:pass
         account=self.account
         nico=bool(account and (getattr(account,'authenticated',False)
             or any(c.get('name')=='user_session' for c in getattr(account,'browser_session',[]) or [])))
-        mark(getattr(self,'nico_login_button',None),nico)
+        mark(getattr(self,'nico_login_button',None),nico,tr('ログイン'))
         if self.kick_panel is not None:
             mark(getattr(self.kick_panel,'login_button',None),
-                 bool(self.kick_session_store and self.kick_session_store.load()))
+                 bool(self.kick_session_store and self.kick_session_store.load()),
+                 tr('Kickにログイン'))
         if self.twitcasting_panel is not None:
-            mark(getattr(self.twitcasting_panel,'login_button',None),bool(self._twitcasting_login()))
+            mark(getattr(self.twitcasting_panel,'login_button',None),bool(self._twitcasting_login()),tr('ログイン'))
 
     def url_context(self,event):
         entry=self.url_entry;entry.focus_set();menu=tk.Menu(self.root,tearoff=False)
