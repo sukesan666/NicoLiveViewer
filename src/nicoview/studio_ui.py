@@ -266,7 +266,8 @@ class StudioApp:
         nav=ttk.Frame(body);nav.pack(fill='x',pady=(12,20))
         for label,command in [(tr('番組を探す'),self.open_discovery),(tr('予約'),self.open_schedule_picker),(tr('予約と履歴'),self.open_reservations),(tr('録画一覧'),self.open_library)]:
             ttk.Button(nav,text=label,command=command).pack(side='left',padx=(0,8))
-        ttk.Button(nav,text=tr('ログイン'),command=self.show_account).pack(side='right')
+        self.nico_login_button=ttk.Button(nav,text=tr('ログイン'),command=self.show_account)
+        self.nico_login_button.pack(side='right')
         ttk.Label(body,text=tr('再生・録画中'),font=(ui_font_family(self.root),13,'bold')).pack(anchor='w',pady=(0,8))
         footer=ttk.Frame(body);footer.pack(side='bottom',fill='x')
         frame=ScrollableTree(body,columns=('badge','mode','title','state'),show='headings',selectmode='browse',height=4)
@@ -402,6 +403,22 @@ class StudioApp:
         return {'email':email,'password':password} if email and password else None
 
     def cookies(self):return copy.deepcopy((self.credentials() or {}).get('session',[]))
+
+    def refresh_login_buttons(self):
+        """Turn each platform's login button red while logged in."""
+        def mark(button,logged_in):
+            if button is None:return
+            try:button.configure(style='LoggedIn.TButton' if logged_in else 'TButton')
+            except tk.TclError:pass
+        account=self.account
+        nico=bool(account and (getattr(account,'authenticated',False)
+            or any(c.get('name')=='user_session' for c in getattr(account,'browser_session',[]) or [])))
+        mark(getattr(self,'nico_login_button',None),nico)
+        if self.kick_panel is not None:
+            mark(getattr(self.kick_panel,'login_button',None),
+                 bool(self.kick_session_store and self.kick_session_store.load()))
+        if self.twitcasting_panel is not None:
+            mark(getattr(self.twitcasting_panel,'login_button',None),bool(self._twitcasting_login()))
 
     def url_context(self,event):
         entry=self.url_entry;entry.focus_set();menu=tk.Menu(self.root,tearoff=False)
@@ -1133,6 +1150,7 @@ class StudioApp:
             rewards_open=bool(self.kick_rewards_window and self.kick_rewards_window.alive)
             if (playing_kick or rewards_open) and now-self._kick_last_gamification_at>=self.KICK_GAMIFICATION_SECONDS:
                 self.kick_refresh_gamification()
+        self.refresh_login_buttons()
         self.root.after(1000,self.schedule_tick)
 
     def run_timeshift(self,now):
@@ -2914,6 +2932,8 @@ class StudioApp:
         style.map('Treeview',background=[('selected','#2b4a7a' if dark else '#285da8')],foreground=[('selected','white')])
         style.configure('Accent.TButton',background='#4f83e3' if dark else '#2f6bd8',foreground='white')
         style.map('Accent.TButton',background=[('active','#3a6bd0' if dark else '#2656ad')])
+        style.configure('LoggedIn.TButton',background='#c0392b' if dark else '#d43a2f',foreground='white')
+        style.map('LoggedIn.TButton',background=[('active','#a93226' if dark else '#b92e24')])
         style.configure('Muted.TLabel',foreground='#9aa3b2' if dark else '#64728a')
         self.paint_ttk(style,dark,bg,fg,field)
         if self.account_window:
