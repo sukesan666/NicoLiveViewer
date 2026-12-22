@@ -133,7 +133,8 @@ class KickDiscoveryWindowTests(KickUiTestCase):
 
     def test_refresh_and_tabs_stay_visible_on_the_popular_tab(self):
         window = self.open_window()
-        window.window.geometry('1100x500')
+        self.root.geometry('1100x500');self.root.deiconify()
+        self.addCleanup(self.root.withdraw)
         window.book.select(1)
         window.popular_view.load_popular()
         window.popular_view.focus_set()
@@ -159,16 +160,13 @@ class KickDiscoveryWindowTests(KickUiTestCase):
         self.assertFalse(window.alive)
         self.assertEqual(kick_ui.follow_views(self.app), set())
 
-    def test_window_opens_wider_and_drops_narrow_saved_placement(self):
+    def test_page_drops_narrow_saved_window_placement(self):
         self.root._window_memory = SimpleNamespace(
             records={'Kick — 番組を探す': {'width': 1000, 'height': 680, 'x': 0, 'y': 0}},
             track=lambda window: None)
         self.addCleanup(delattr, self.root, '_window_memory')
-        window = self.open_window().window
+        self.open_window()
         self.assertNotIn('Kick — 番組を探す', self.root._window_memory.records)
-        self.assertGreaterEqual(window.minsize()[0], kick_ui.WINDOW_MIN_WIDTH)
-        expected = min(kick_ui.WINDOW_SIZE[0], window.winfo_screenwidth() - 100)
-        self.assertGreaterEqual(window.winfo_width(), expected)
 
     def test_results_are_delivered_to_the_requesting_view(self):
         view = self.open_window().popular_view

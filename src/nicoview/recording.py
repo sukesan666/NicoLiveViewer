@@ -121,6 +121,20 @@ class Recording:
             self._metadata()
 
 
+def whole_recording(root,lv,seconds,ffmpeg_path,tolerance=60):
+    """Path of a finished video of program lv in the recording folder that
+    really lasts the given seconds (a live recording misses the first few), or ''."""
+    if seconds<=0 or not ffmpeg_path or not Path(ffmpeg_path).is_file():return ''
+    # Unfinished ones are video.partial.metadata.json.
+    for path in Path(root or str(Path.home()/'Videos'/'NicoLive Studio')).glob('*/*/video.metadata.json'):
+        try:data=json.loads(path.read_text(encoding='utf-8'))
+        except (OSError,ValueError):continue
+        if not isinstance(data,dict) or data.get('id')!=lv or data.get('state')!='complete':continue
+        video=path.with_name('video.ts')
+        if video.is_file() and probe_ts_info(ffmpeg_path,video).get('duration',0)>=seconds-tolerance:return str(video)
+    return ''
+
+
 def _epoch(value):
     try:value=float(value)
     except (TypeError,ValueError):return 0
@@ -130,7 +144,7 @@ def _epoch(value):
 
 def parse_ts_info(stderr_text):
     """Extract stream geometry, audio params, and end timestamp from ffmpeg -i output."""
-    info={'width':1280,'height':720,'fps':30.0,'has_audio':True,'sample_rate':48000,'channels':'stereo','ts_offset':0.0}
+    info={'width':1280,'height':720,'fps':30.0,'has_audio':True,'sample_rate':48000,'channels':'stereo','ts_offset':0.0,'duration':0.0}
     if not isinstance(stderr_text,str):return info
     vm=re.search(r'Stream\s+#\d+:\d+.*?Video:.*?,\s*(\d{2,5})x(\d{2,5})\b',stderr_text)
     if vm:
@@ -154,6 +168,7 @@ def parse_ts_info(stderr_text):
         dur=int(dm.group(1))*3600+int(dm.group(2))*60+float(dm.group(3))
         start=float(dm.group(4))
         info['ts_offset']=max(0.0,start+dur)
+        info['duration']=dur
     return info
 
 

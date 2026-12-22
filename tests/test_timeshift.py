@@ -3,7 +3,8 @@ from unittest.mock import MagicMock, patch
 
 from nicoview.scheduler import Scheduler
 from nicoview.settings import clean_settings
-from nicoview.timeshift import (TimeshiftClient, TimeshiftError, TimeshiftPlan, is_retrospective, plan)
+from nicoview.timeshift import (TimeshiftClient, TimeshiftError, TimeshiftPlan, is_retrospective, plan,
+                                reconcile, ticket_expired)
 
 NOW = 1_800_000_000
 
@@ -68,7 +69,7 @@ class PlannerTests(unittest.TestCase):
         self.assertIn(('inspect', 'lv1'), actions)
         self.assertIn(('fetch', 'lv2'), actions)
         self.assertIn(('delete', 'lv3'), actions)
-        self.assertIn(('delete', 'lv4'), actions)
+        self.assertNotIn(('delete', 'lv4'), actions)  # still watchable: kept for another try
         self.assertFalse([a for a in actions if a[1] == 'lv5'])
 
     def test_finished_reservation_already_gone_is_forgotten_not_deleted(self):
@@ -82,11 +83,139 @@ class PlannerTests(unittest.TestCase):
         waiting = entry('lv1', NOW - 7200, 'ready', reserved_by_app=True, next_at=NOW + 60)
         self.assertEqual(plan([waiting], {'lv1': {}}, 8, NOW), [])
         expiring = entry('lv2', NOW - 7200, 'reserved', reserved_by_app=True, publication_end=NOW + 3600, next_at=NOW + 60)
-        self.assertIn(('delete', 'lv2'), plan([expiring], {'lv2': {}}, 8, NOW))
+        # Its last day is still time enough to fetch it.
+        self.assertEqual(plan([expiring], {'lv2': {}}, 8, NOW), [])
+        expiring.update(state='ready', next_at=0)
+        self.assertEqual(plan([expiring], {'lv2': {}}, 8, NOW), [('fetch', 'lv2')])
+        self.assertEqual(plan([expiring], {'lv2': {}}, 8, NOW + 3600), [('expire', 'lv2'), ('delete', 'lv2')])
+
+    def test_failed_fetch_can_be_retried(self):
+        tp = TimeshiftPlan([{'id': 'lv1', 'start': NOW - 7200, 'state': 'failed', 'attempts': 3, 'reserved_by_app': True},
+                            {'id': 'lv2', 'start': NOW - 7200, 'state': 'done'}])
+        self.assertTrue(tp.retry('lv1'))
+        self.assertFalse(tp.retry('lv2'))
+        self.assertEqual(tp.get('lv1')['attempts'], 0)
+        self.assertEqual(plan(tp.snapshot(), {'lv1': {}}, 8, NOW), [('fetch', 'lv1')])
 
     def test_reservation_removed_by_user_is_forgotten(self):
         actions = plan([entry('lv1', NOW + 600, 'reserved', reserved_by_app=True)], {}, 8, NOW)
         self.assertEqual(actions, [('forget', 'lv1')])
+
+
+    def test_until_reserves_ahead_and_fetches_are_limited(self):
+        ahead = entry('lv1', NOW + 15 * 3600, deadline=NOW + 14 * 3600)
+        self.assertEqual(plan([ahead], {}, 8, NOW), [])
+        self.assertEqual(plan([ahead], {}, 8, NOW, until=NOW + 24 * 3600), [('reserve', 'lv1')])
+        ready = [entry(f'lv{i}', NOW - 7200, 'ready') for i in range(1, 6)]
+        self.assertEqual(len(plan(ready, {}, 8, NOW)), 3)
+        ready[0]['state'] = 'fetching'
+        self.assertEqual(plan(ready, {}, 8, NOW), [('fetch', 'lv2'), ('fetch', 'lv3')])
+
+    def test_program_without_a_reservation_deadline_is_not_inspected_forever(self):
+        self.assertEqual(plan([entry('lv1', NOW - 60)], {}, 8, NOW), [('skip', 'lv1')])
+
+
+class NightlyTests(unittest.TestCase):
+    @staticmethod
+    def rows(lv, *statuses, source='公式タグ：アニメ', at=NOW - 3600):
+        return [{'time': at + i, 'url': f'https://live.nicovideo.jp/watch/{lv}', 'mode': 'record',
+                 'title': lv, 'source': source, 'status': s} for i, s in enumerate(statuses)]
+
+    def test_reconcile_finds_only_unrecorded_programs(self):
+        rows = (self.rows('lv1', '開始', '完了') + self.rows('lv2', '予約期限切れ')
+                + self.rows('lv3', '開始', 'エラー', '中断') + self.rows('lv4', '開始')  # the PC went down
+                + self.rows('lv5', '開始', '中断')                       # stopped by the user
+                + self.rows('lv6', '開始', 'エラー', '中断', source='手動')
+                + self.rows('lv7', '開始') + self.rows('lv8', '予約期限切れ')
+                + self.rows('lv9', '予約期限切れ', at=NOW - 8 * 86400)
+                + self.rows('lv10', '開始', 'エラー', '中断', '開始', '完了'))
+        recorded, missing = reconcile([], rows, {'lv7'}, {'lv8'}, NOW)
+        self.assertEqual(recorded, 2)
+        self.assertEqual([m['id'] for m in missing], ['lv2', 'lv3', 'lv4'])
+
+    def test_reconcile_respects_the_plan(self):
+        entries = [entry('lv1', NOW - 9000, 'failed', record_scope='full'),
+                   entry('lv2', NOW - 9000, 'failed', record_scope='full', rescues=2),
+                   entry('lv3', NOW - 9000, 'skipped', record_scope='full', cancelled=True),
+                   entry('lv4', NOW - 9000, 'skipped', record_scope='full'),
+                   entry('lv5', NOW - 9000, 'ready', record_scope='full'),
+                   entry('lv6', NOW - 9000, 'done', record_scope='full'),
+                   entry('lv7', NOW + 9000, 'skipped', record_scope='full')]
+        missing = reconcile(entries, self.rows('lv4', '予約期限切れ'), set(), set(), NOW)[1]
+        self.assertEqual(sorted(m['id'] for m in missing), ['lv1', 'lv4'])
+
+    def test_rescue_plans_a_fetch(self):
+        tp = TimeshiftPlan()
+        tp.rescue({'id': 'lv1', 'title': 'a', 'start': NOW - 9000, 'source': '公式タグ：アニメ'}, no_ticket=True)
+        e = TimeshiftPlan(tp.snapshot()).get('lv1')
+        self.assertEqual((e['state'], e['record_scope'], e['no_ticket'], e['rescues'], e['reserved_by_app']),
+                         ('ready', 'full', True, 1, False))
+        # Its own reservation is gone, but it can be watched without one.
+        tp = TimeshiftPlan([{'id': 'lv2', 'start': NOW - 9000, 'state': 'failed', 'reserved_by_app': True}])
+        tp.rescue({'id': 'lv2'}, no_ticket=True)
+        self.assertEqual(plan(tp.snapshot(), {}, 8, NOW), [('fetch', 'lv2')])
+
+    def test_ticket_expired(self):
+        info = {'status': 'ENDED', 'publication_end': NOW + 60}
+        self.assertFalse(ticket_expired({'expire': 0}, info, NOW))
+        self.assertFalse(ticket_expired({'expire': NOW + 60}, info, NOW))
+        self.assertTrue(ticket_expired({'expire': NOW - 1}, info, NOW))
+        self.assertTrue(ticket_expired({'expire': 0}, dict(info, publication_end=NOW - 1), NOW))
+        self.assertFalse(ticket_expired({'expire': NOW - 1}, dict(info, status='RESERVED'), NOW))
+        self.assertFalse(ticket_expired({'expire': 0}, dict(info, publication_end=0), NOW))  # no end date
+
+    def test_check_rescues_and_deletes_only_what_is_safe(self):
+        from types import SimpleNamespace
+        from nicoview.studio_ui import StudioApp
+        info = lambda **v: dict({'status': 'ENDED', 'begin': NOW - 5000, 'open': NOW - 5600, 'end': NOW - 3000,
+                                 'publication_end': NOW + 86400, 'free': False}, **v)
+        pages = {'lv1': info(), 'lv2': info(), 'lv3': info(publication_end=NOW - 1), 'lv4': info(status='RESERVED'),
+                 'lv5': info(free=True), 'lv6': info(), 'lv7': info()}
+        client = MagicMock()
+        client.reservations.return_value = {lv: {'status': '', 'expire': 0} for lv in ('lv1', 'lv2', 'lv3', 'lv4', 'lv7')}
+        client.program.side_effect = lambda lv: pages[lv]
+        s = Scheduler()
+        s.add({'url': 'https://live.nicovideo.jp/watch/lv8', 'start': NOW + 9000, 'source': '公式タグ：アニメ'}, 'record')
+        s.add({'url': 'https://live.nicovideo.jp/watch/lv9', 'start': NOW + 9000}, 'record')  # by hand
+        app = SimpleNamespace(scheduler=s, timeshift_plan=TimeshiftPlan(), jobs={}, events=MagicMock(), nightly_busy=False,
+                              executions=self.rows('lv5', '予約期限切れ') + self.rows('lv6', '予約期限切れ') + self.rows('lv7', '予約期限切れ'),
+                              settings={'recording_dir': 'x', 'ffmpeg_path': 'y'}, nightly_state=lambda: {},
+                              cookies=lambda: [{'name': 'user_session'}])
+        thread = lambda target, **k: SimpleNamespace(start=target)
+        with patch('nicoview.timeshift.TimeshiftClient', return_value=client), \
+             patch('nicoview.recording.whole_recording', side_effect=lambda root, lv, seconds, ffmpeg: 'f' if lv == 'lv1' and seconds == 2600 else ''), \
+             patch('nicoview.studio_ui.threading.Thread', side_effect=thread):
+            StudioApp.run_nightly_check(app, NOW)
+        # lv1 is on disk, lv3 has expired; lv2 is unrecorded and lv4 to come.
+        self.assertEqual([c.args[0] for c in client.delete.call_args_list], ['lv1', 'lv3'])
+        kind, (_, _, rescued, lost, _, cleaned, error) = app.events.put.call_args.args[0]
+        self.assertEqual((kind, error, cleaned), ('nightly_done', False, ['lv1', 'lv3']))
+        self.assertEqual([p['id'] for p in rescued], ['lv5', 'lv7'])
+        self.assertEqual([p['id'] for p in lost], ['lv6'])
+        self.assertTrue(app.timeshift_plan.get('lv5')['no_ticket'])
+        self.assertFalse(app.timeshift_plan.get('lv7')['no_ticket'])
+        self.assertEqual(app.timeshift_plan.get('lv8')['state'], 'candidate')
+        self.assertIsNone(app.timeshift_plan.get('lv9'))
+
+    def test_check_is_due_once_a_day_after_the_search(self):
+        from types import SimpleNamespace
+        from nicoview.scheduler import next_official_search
+        from nicoview.studio_ui import StudioApp
+        three = next_official_search(NOW)
+        at = [three - 86400]
+        app = SimpleNamespace(settings={'timeshift_nightly': True}, nightly_busy=False, timeshift_busy=False, nightly_retry_at=0,
+                              nightly_checked_at=lambda: at[0], scheduling=False, scheduler=MagicMock())
+        app.scheduler.search_due.return_value = False
+        self.assertFalse(StudioApp.nightly_due(app, three - 1))
+        self.assertTrue(StudioApp.nightly_due(app, three + 1))
+        app.scheduler.search_due.return_value = True
+        self.assertFalse(StudioApp.nightly_due(app, three + 1))
+        app.scheduler.search_due.return_value = False
+        at[0] = three + 1
+        self.assertFalse(StudioApp.nightly_due(app, three + 2))
+        self.assertEqual(StudioApp.nightly_reserve_until(app), three + 86400 + 3 * 3600)
+        app.settings['timeshift_nightly'] = False
+        self.assertFalse(StudioApp.nightly_due(app, three + 86400 + 1))
 
 
 class PlanStoreTests(unittest.TestCase):
@@ -284,6 +413,27 @@ class IntegrationTests(unittest.TestCase):
         tp.update('lv12', state='reserved', reserved_by_app=True)
         self.assertTrue(StudioApp.drop_duplicate_comments(app))
         self.assertEqual([r for r in s.records if r['url'] == ts_url], [])  # timeshift recording covers it
+        self.assertFalse(StudioApp.drop_duplicate_comments(app))
+
+    def test_reserved_timeshift_replaces_the_rules_live_recording(self):
+        from types import SimpleNamespace
+        from nicoview.studio_ui import StudioApp
+        s = Scheduler()
+        urls = [f'https://live.nicovideo.jp/watch/lv{i}' for i in (31, 32, 33)]
+        s.add({'url': urls[0], 'start': NOW + 9000, 'source': '公式タグ：アニメ'}, 'record')
+        s.add({'url': urls[1], 'start': NOW + 9000, 'source': '公式タグ：アニメ'}, 'both')
+        s.add({'url': urls[2], 'start': NOW + 9000}, 'record')  # reserved by hand
+        tp = TimeshiftPlan([])
+        for url in urls:
+            tp.add({'url': url, 'title': 'a', 'start': NOW + 9000, 'record_scope': 'full', 'explicit': True})
+        app = SimpleNamespace(scheduler=s, timeshift_plan=tp, timeshift_last_run=NOW)
+        # Not reserved yet: the live recordings stay as the fallback.
+        self.assertFalse(StudioApp.drop_duplicate_comments(app))
+        self.assertEqual(len(s.records), 3)
+        for lv in ('lv31', 'lv32', 'lv33'):
+            tp.update(lv, state='reserved', reserved_by_app=True)
+        self.assertTrue(StudioApp.drop_duplicate_comments(app))
+        self.assertEqual([(r['url'], r['mode']) for r in s.records], [(urls[1], 'play'), (urls[2], 'record')])
         self.assertFalse(StudioApp.drop_duplicate_comments(app))
 
     def test_explicit_request_revives_cancelled_plan(self):

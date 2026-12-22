@@ -324,6 +324,45 @@ class Worker:
             if plugin is not None:self._close_plugin(plugin)
             return None
 
+    # Whole recordings match the expected length within a second or so.
+    TIMESHIFT_TOLERANCE=15
+
+    def _timeshift_length(self):
+        """Seconds a whole recording of this timeshift lasts: 0 when unknown,
+        None when a playlist never loaded (nothing can be complete then)."""
+        source=self.source
+        readers=getattr(source,'streams',None)
+        readers=readers if isinstance(readers,(list,tuple)) else [source]
+        lengths=[]
+        for reader in readers:
+            worker=getattr(reader,'worker',None)
+            segments=getattr(worker,'playlist_segments',None)
+            if not isinstance(segments,list):continue
+            if not segments:return None
+            if getattr(worker,'playlist_end',None) is None:continue
+            # streamlink leaves out Niconico's blank segments.
+            lengths.append(sum(s.duration for s in segments if '/blank/' not in s.uri))
+        if lengths:return max(lengths)
+        # The archive runs from the opening (openTime), not from beginTime.
+        program=getattr(self.plugin,'program',None)
+        program=program if isinstance(program,dict) else {}
+        start=program.get('openTime') or program.get('beginTime');end=program.get('endTime')
+        if all(isinstance(v,(int,float)) and not isinstance(v,bool) for v in (start,end)) and end>start>0:
+            return end-start
+        return 0
+
+    def _timeshift_complete(self,ffmpeg):
+        """A dropped connection ends the stream like its real end does, so
+        compare what was written with the timeshift's length."""
+        if self.recording.bytes<=0:return False
+        expected=self._timeshift_length()
+        if expected is None:return False
+        if not expected or not ffmpeg or not Path(ffmpeg).is_file():return True
+        self.recording.flush()
+        recorded=probe_ts_info(ffmpeg,self.recording.path).get('duration',0)
+        self.recording.metadata.update(duration=round(recorded,3),expected_duration=round(expected,3))
+        return recorded>=expected-self.TIMESHIFT_TOLERANCE
+
     def _comments_ready(self):
         with self.ready_lock:
             if self.ready_sent:return
@@ -591,7 +630,7 @@ class Worker:
                         self.source=None
                         disconnected_at=time.monotonic()
                     if self.source is not None:
-                        session_started=time.monotonic()
+                        session_started=time.monotonic();read_failed=False
                         while not self.stop.is_set():
                             try:
                                 chunk=self.source.read(65536)
@@ -599,9 +638,12 @@ class Worker:
                                 # A network drop raises here instead of
                                 # returning b''; treat it exactly like a clean
                                 # EOF so reconnect + gap fill can run.
-                                chunk=b''
+                                chunk=b'';read_failed=True
                             if not chunk:
-                                ended=self.seekable or (self.recording.bytes>0 and self.is_program_ended(refresh=True))
+                                # Stopping closes the source: not the end of a timeshift.
+                                if self.seekable and self.stop.is_set():break
+                                if self.seekable:ended=not read_failed and self._timeshift_complete(ffmpeg)
+                                else:ended=self.recording.bytes>0 and self.is_program_ended(refresh=True)
                                 if ended:
                                     completed=True
                                     self.event('status','番組の放送が終了しました。')
@@ -617,7 +659,11 @@ class Worker:
                                 # a flapping stream keeps counting towards the cap.
                                 reconnect_attempts=0
                     if completed or self.stop.is_set():break
-                    can_reconnect=(not self.seekable and self.recording.bytes>0 and self.settings.get('reconnect',True) and reconnect_attempts<3)
+                    if self.seekable:
+                        # Cannot be resumed; the app records it again from the start.
+                        self.event('error','タイムシフトの録画が途中で切れました。',incomplete=True)
+                        break
+                    can_reconnect=(self.recording.bytes>0 and self.settings.get('reconnect',True) and reconnect_attempts<3)
                     if not can_reconnect:
                         self.event('error','録画接続が終了しました。再接続を確認しています。')
                         break

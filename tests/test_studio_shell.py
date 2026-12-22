@@ -125,7 +125,7 @@ class ShellTests(unittest.TestCase):
                      and w.cget('text')=='実行履歴をクリア'),None)
         self.assertIsNotNone(button)
         book=next(w for w in widgets if isinstance(w,ttk.Notebook))
-        book.select(1);self.root.update()
+        self.root.deiconify();book.select(1);self.root.update()
         self.assertTrue(button.winfo_ismapped())
         self.assertLess(button.winfo_rootx()-self.app.reservation_window.winfo_rootx(),40)
         self.assertLessEqual(button.winfo_rooty()+button.winfo_height(),book.winfo_rooty())
@@ -245,12 +245,18 @@ class ShellTests(unittest.TestCase):
 
     def test_discovery_and_schedule_dialogs_accept_shell_options(self):
         with patch('nicoview.discovery_ui.Catalog'):
+            # Pages of the main window: opening one closes the other.
             self.app.open_discovery()
-            self.app.open_schedule_picker()
+            self.assertEqual(self.app.page_name,'discovery')
+            first=self.app.page_host
             self.app.open_schedule_picker('record')
-            titles=[w.title() for w in self.root.winfo_children() if isinstance(w,tk.Toplevel)]
-            self.assertIn('番組を探す',titles)
-            self.assertEqual(titles.count('予約'),2)
+            self.assertEqual(self.app.page_name,'schedule')
+            self.assertFalse(first.winfo_exists())
+
+    def test_exit_with_a_page_open(self):
+        self.app.open_reservations()
+        self.app.shutdown()  # raised TclError: the main content was gone already
+        self.assertTrue(self.app.closed)
 
     def test_reservations_and_execution_history_columns_are_sortable(self):
         self.app.scheduler.add({'title':'B番組','url':'https://live.nicovideo.jp/watch/lv2','start':2000,'source':'公式タグ：ゲーム'},'record')
@@ -297,11 +303,10 @@ class ShellTests(unittest.TestCase):
             self.app.close_requested()
             tray.start.assert_called_once()
             self.assertEqual(self.root.state(),'withdrawn')
-            self.assertEqual(self.app.reservation_window.state(),'withdrawn')
             self.app.show()
             tray.stop.assert_called_once()
             self.assertEqual(self.root.state(),'normal')
-            self.assertNotEqual(self.app.reservation_window.state(),'withdrawn')
+            self.assertEqual(self.app.page_name,'reservations')  # the open page is still there
 
     def test_hide_anytime_checkbox_filters_reservations(self):
         self.app.scheduler.add({'title':'特定番組','url':'https://live.nicovideo.jp/watch/lv2','start':2000},'record')

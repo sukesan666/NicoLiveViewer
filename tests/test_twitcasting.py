@@ -412,7 +412,7 @@ class TwitCastingPanelTests(unittest.TestCase):
         self.root.withdraw()
         self.addCleanup(self.root.destroy)
         played, stopped, toggled = [], [], []
-        app = SimpleNamespace(status=tk.StringVar(self.root), playing=[],
+        app = SimpleNamespace(status=tk.StringVar(self.root), playing=[], show_page=self.show_page,
                               played=played, stopped=stopped, toggled=toggled)
         app.twitcasting_play_user = played.append
         app.twitcasting_running = lambda: list(app.playing)
@@ -570,6 +570,12 @@ class TwitCastingPanelTests(unittest.TestCase):
         self.assertFalse(self.panel._post_busy)
         self.assertEqual(self.panel.comment.get(), 'こんにちは')
 
+    def show_page(self, title, name):
+        import tkinter as tk
+        page = tk.Frame(self.root)
+        page.pack(fill='both', expand=True)
+        return page
+
     def test_discovery_is_a_button_opened_window(self):
         # Like Niconico/Kick: the tab only has the button; discovery is
         # a separate window, not a section squeezed into the tab.
@@ -660,6 +666,7 @@ class FollowedUsersTabTests(unittest.TestCase):
     """The discovery window's first tab lists every followed user."""
 
     setUp = TwitCastingPanelTests.setUp
+    show_page = TwitCastingPanelTests.show_page
 
     def test_followed_tab_lists_all_users_live_first(self):
         import nicoview.twitcasting_ui as ui
@@ -704,7 +711,9 @@ class FollowedUsersTabTests(unittest.TestCase):
             toggled.append(user)
             self.app.settings = {'twitcasting_follow_auto_start': [user.casefold()]}
         self.app.twitcasting_toggle_auto_start = toggle
-        window.discovery_tree.update_idletasks()
+        self.root.geometry('1000x700')
+        self.root.deiconify()
+        self.root.update()
         x, y, w, h = window.discovery_tree.bbox('1', 'auto_start')
         event = type('E', (), {'x': x + w // 2, 'y': y + h // 2})()
         self.assertEqual(window._auto_start_click(event), 'break')

@@ -88,6 +88,55 @@ class MediaRegressions(unittest.TestCase):
             self.assertTrue(next(e['ok'] for e in events if e['type']=='completed'))
         worker.close()
 
+    def record_timeshift(self,recorded,playlist=None,program=None,read=None):
+        """Record an offline timeshift; returns (metadata state, events)."""
+        import io
+        import tempfile
+        events=[];worker=Worker(events.append)
+        class Reader(io.BytesIO):pass
+        def open_source():
+            reader=Reader(b'video')
+            if playlist is not None:
+                reader.worker=SimpleNamespace(playlist_end=len(playlist),playlist_segments=[SimpleNamespace(duration=d,uri=u) for d,u in playlist])
+            if read:reader.read=lambda size,real=reader.read:read(worker,real(size))
+            return reader
+        plugin=SimpleNamespace(title='offline',author='test',id='lv1',program=program or {},posting_allowed=False,is_timeshift=True,
+                               streams=lambda:{'best':SimpleNamespace(open=open_source)})
+        with tempfile.TemporaryDirectory() as folder,patch('nicoview.worker.stream_plugin',return_value=plugin), \
+             patch('nicoview.worker.probe_ts_info',return_value={'duration':recorded}):
+            worker.settings['recording_dir']=folder
+            worker.run({'mode':'record','url':'https://live.nicovideo.jp/watch/lv1','player_path':'','ffmpeg_path':__file__,'credentials':None})
+            state=worker.recording.metadata['state']
+        worker.close()
+        return state,events
+
+    def test_timeshift_cut_short_is_not_complete(self):
+        program={'openTime':1000,'beginTime':1600,'endTime':3500}
+        self.assertEqual(self.record_timeshift(2499.5,program=program)[0],'complete')
+        state,events=self.record_timeshift(1200,program=program)
+        self.assertEqual(state,'interrupted')
+        self.assertTrue(any(e['type']=='error' and e.get('incomplete') is True for e in events),events)
+        self.assertFalse(next(e['ok'] for e in events if e['type']=='completed'))
+
+    def test_timeshift_playlist_length_wins_over_program_times(self):
+        program={'openTime':1000,'endTime':20000}
+        playlist=[(600,'a.cmfv'),(600,'b.cmfv'),(6000,'https://x/blank/c.cmfv')]
+        self.assertEqual(self.record_timeshift(1200,playlist,program)[0],'complete')
+        self.assertEqual(self.record_timeshift(600,playlist,program)[0],'interrupted')
+        self.assertEqual(self.record_timeshift(1200,[],program)[0],'interrupted')  # never loaded
+
+    def test_timeshift_read_error_or_stop_is_not_complete(self):
+        def drop(worker,data):
+            if not data:raise OSError('connection lost')
+            return data
+        state,events=self.record_timeshift(2500,read=drop)
+        self.assertEqual(state,'interrupted');self.assertTrue(any(e.get('incomplete') for e in events))
+        def stop(worker,data):
+            if not data:worker.stop.set()
+            return data
+        state,events=self.record_timeshift(2500,read=stop)
+        self.assertEqual(state,'interrupted');self.assertFalse(any(e['type']=='error' for e in events))
+
     def test_manual_stop_does_not_invent_player_failure(self):
         events=[];worker=Worker(events.append);worker.stop.set();worker.player=MagicMock()
         worker._watch_player();self.assertEqual(events,[])

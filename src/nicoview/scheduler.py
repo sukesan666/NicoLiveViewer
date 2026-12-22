@@ -270,6 +270,20 @@ class Scheduler:
             before=len(self.records)
             self.records=[r for r in self.records if not (r.get('url')==url and _comments_only(r) and r['state']=='waiting')]
             return before-len(self.records)
+    def drop_live_recording(self,url):
+        """Remove a rule's pending live recording of this program (its playback
+        stays); returns how many. One the user reserved by hand is kept."""
+        with self.lock:
+            kept=[];dropped=0
+            for r in self.records:
+                if (r.get('url')==url and r.get('source') and r['mode'] in ('record','both')
+                        and r.get('record_scope','full')=='full' and r['state']=='waiting'):
+                    dropped+=1
+                    if r['mode']=='record':continue
+                    r['mode']='play'
+                kept.append(r)
+            self.records=kept
+            return dropped
     def remove(self,ident):
         with self.lock:self.records=[r for r in self.records if r['id']!=ident]
     def expire_recordings(self,now=None,protected_ids=()):
