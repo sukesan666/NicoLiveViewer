@@ -165,10 +165,11 @@ class Scheduler:
         if not channel and user.startswith('ch') and re.fullmatch(r'ch[0-9]+', user):
             channel = user
             user = ''
-        if not channel and url:
+        if url:
             m_ch = re.search(r'/(?:channels?/)?(ch[0-9]+)', url)
             if m_ch:
-                channel = m_ch.group(1)
+                if not channel:
+                    channel = m_ch.group(1)
                 url = ''
         if 'keyword' in program and (not keyword or len(keyword)>100 or url or user or official_tag or channel):
             raise ValueError('キーワードは1～100文字で入力してください。')

@@ -48,7 +48,7 @@ class _Selector:
         self.window.geometry('1000x680')
         self.window.minsize(740,440)
         self.events=queue.Queue();self.generation=0;self.closed=False
-        self.cancel=threading.Event();self.rows={};self.images={};self.checked=set();self._session_toggled={}
+        self.cancel=threading.Event();self.rows={};self.images={};self.checked=set();self.checked_play=set();self.checked_record=set();self._session_toggled={}
         self._load_pending=None;self._force_pending=False;self._poll_after=None
         self._loading_key=None;self._loaded_key=None;self._active_key=None
         self.visible_keys=()
@@ -73,13 +73,14 @@ class _Selector:
         self._status_label=ttk.Label(content,textvariable=self.status,wraplength=940)
         self._status_label.pack(fill='x',padx=10,pady=4)
         ttk.Style(self.window).configure('Discovery.Treeview',rowheight=int(62*zoom_factor(self.window)))
-        body=ScrollableTree(content,columns=('author','start','status'),style='Discovery.Treeview',selectmode='extended')
+        body=ScrollableTree(content,columns=('play','record','author','start','status'),style='Discovery.Treeview',selectmode='extended')
         body.pack(fill='both',expand=True,padx=10)
         self.tree=body.tree
-        self.tree.heading('#0',text=tr('番組 / ユーザー'),anchor='w');self.tree.column('#0',width=490,minwidth=250,anchor='w')
-        for name,label,width in [('author',tr('放送者'),130),('start',tr('開始予定'),130),('status',tr('状態'),90)]:
-            self.tree.heading(name,text=label,anchor='w');self.tree.column(name,width=width,minwidth=70,anchor='w')
+        self.tree.heading('#0',text=tr('番組 / ユーザー'),anchor='w');self.tree.column('#0',width=420,minwidth=220,anchor='w')
+        for name,label,width,anchor,minwidth in [('play',tr('再生'),56,'center',48),('record',tr('録画'),56,'center',48),('author',tr('放送者'),130,'w',70),('start',tr('開始予定'),130,'w',70),('status',tr('状態'),90,'w',70)]:
+            self.tree.heading(name,text=label,anchor=anchor);self.tree.column(name,width=width,minwidth=minwidth,anchor=anchor,stretch=name not in ('play','record'))
         enable_tree_sorting(self.tree)
+        self._sync_columns(rules=False)
         def scrolled(first,last):
             body.scrollbar.set(first,last)
             children=self.tree.get_children()
@@ -135,6 +136,40 @@ class _Selector:
     def persistent(self):return bool(self.schedule and self.schedule_mode and self.reserved_keys and self.on_uncheck)
 
     @property
+    def _mode_columns(self):return bool(self.schedule and self.kind in ('followed_users','followed_channels'))
+
+    def _sync_columns(self,rules=False):
+        if not rules and self._mode_columns:
+            self.tree.configure(displaycolumns=('play','record','author','start','status'))
+        else:
+            self.tree.configure(displaycolumns=('author','start','status'))
+
+    def _column_name(self,event):
+        ident=self.tree.identify_column(event.x)
+        if not ident or ident=='#0':return '#0'
+        try:index=int(ident[1:])-1
+        except ValueError:return ''
+        cols=self.tree.cget('displaycolumns')
+        if not cols or cols==('#all',) or cols=='#all':cols=self.tree['columns']
+        if isinstance(cols,str):cols=self.tree.tk.splitlist(cols)
+        return cols[index] if 0<=index<len(cols) else ''
+
+    def _row_text(self,key):
+        title=self.rows[key].get('title','')
+        if self.schedule and not self._mode_columns:
+            return ('☑ ' if key in self.checked else '☐ ')+title
+        return title
+
+    def _update_row_display(self,key):
+        if not self.tree.exists(key) or key not in self.rows:return
+        if self._mode_columns:
+            self.tree.item(key,text=self.rows[key].get('title',''))
+            self.tree.set(key,'play','☑' if key in self.checked_play else '☐')
+            self.tree.set(key,'record','☑' if key in self.checked_record else '☐')
+        else:
+            self.tree.item(key,text=self._row_text(key))
+
+    @property
     def loading(self):return self._loading_key is not None
 
     def _cancel_callbacks(self):
@@ -170,7 +205,7 @@ class _Selector:
         self.cancel.set();self.cancel=threading.Event();cancel=self.cancel
         self.generation+=1;generation=self.generation
         self._loading_key=key;self._active_key=key;self._loaded_key=None
-        self.rows.clear();self.images.clear();self.checked.clear();self._session_toggled.clear();self.visible_keys=();self.rule_rows.clear()
+        self.rows.clear();self.images.clear();self.checked.clear();self.checked_play.clear();self.checked_record.clear();self._session_toggled.clear();self.visible_keys=();self.rule_rows.clear()
         self.tree.delete(*self.tree.get_children())
         self._set_headings(rules=False)
         if kind in ('keyword','official_tag') and not query:
@@ -279,16 +314,23 @@ class _Selector:
             elif kind=='done':self._loading_key=None
             elif kind=='rows':
                 self._loading_key=None;self._loaded_key=self._active_key
-                reserved=(self.reserved_keys('play')|self.reserved_keys('record')) if self.persistent else set()
+                reserved_play=self.reserved_keys('play') if self.persistent else set()
+                reserved_record=self.reserved_keys('record') if self.persistent else set()
+                reserved=reserved_play|reserved_record
+                mode_cols=self._mode_columns
                 for p in value:
                     key=self._key(p)
                     if key in self.rows:continue
                     self.rows[key]=p
+                    if key in reserved_play:self.checked_play.add(key)
+                    if key in reserved_record:self.checked_record.add(key)
                     if key in reserved:self.checked.add(key)
                     start=datetime.fromtimestamp(p['start']).strftime('%y/%m/%d %H:%M') if p.get('start') else ''
                     state={'ON_AIR':tr('放送中'),'RESERVED':tr('放送予定'),'ENDED':tr('終了',context='state'),'USER_RULE':tr('自動予約'),'channel':tr('チャンネル')}.get(p.get('status'),p.get('status',''))
-                    title=(('☑ ' if key in self.checked else '☐ ') if self.schedule else '')+p.get('title','')
-                    self.tree.insert('', 'end',iid=key,text=title,values=(p.get('author',''),start,state))
+                    title=self._row_text(key)
+                    play_mark=('☑' if key in self.checked_play else '☐') if mode_cols else ''
+                    record_mark=('☑' if key in self.checked_record else '☐') if mode_cols else ''
+                    self.tree.insert('', 'end',iid=key,text=title,values=(play_mark,record_mark,p.get('author',''),start,state))
                 note=tr('  サムネイル表示には設定でFFmpegを指定してください。') if not self.ffmpeg_path else ''
                 self.status.set((tr('{0}件。クリックで対象をチェックできます。').format(len(self.rows)) if self.schedule else tr('{0}件。').format(len(self.rows)))+note)
             elif kind=='image':
@@ -313,13 +355,50 @@ class _Selector:
     def _refresh_checks(self):
         if not self.schedule:return
         if self.persistent:
-            self.checked=set(self.reserved_keys('play')|self.reserved_keys('record')) & set(self.rows)
-        for key,p in self.rows.items():
-            if self.tree.exists(key):
-                self.tree.item(key,text=('☑ ' if key in self.checked else '☐ ')+p.get('title',''))
+            self.checked_play=set(self.reserved_keys('play')) & set(self.rows)
+            self.checked_record=set(self.reserved_keys('record')) & set(self.rows)
+            self.checked=self.checked_play | self.checked_record
+        for key in self.rows:
+            self._update_row_display(key)
+
+    def _toggle_mode(self,key,mode):
+        if key not in self.rows or mode not in ('play','record'):return
+        target=self.checked_play if mode=='play' else self.checked_record
+        mode_label=tr('再生') if mode=='play' else tr('録画')
+        if self.persistent:
+            program=dict(self.rows[key]);name=program.get('title','')
+            if key in target:
+                self.on_uncheck(program,mode)
+                target.discard(key)
+                self.checked=self.checked_play | self.checked_record
+                if key in self.checked_play:self._session_toggled[key]='play'
+                elif key in self.checked_record:self._session_toggled[key]='record'
+                else:self._session_toggled.pop(key,None)
+                self.status.set(tr('{0}の予約を解除しました：').format(mode_label)+name)
+            else:
+                error=self.on_select(program,mode,show=False)
+                if error:self.status.set(tr(error));return
+                target.add(key)
+                self.checked.add(key)
+                self._session_toggled[key]=mode
+                self.status.set(tr('{0}を予約しました：').format(mode_label)+name+tr('（ソフト起動中に自動実行します）'))
+        elif key in target:
+            target.discard(key)
+            self.checked=self.checked_play | self.checked_record
+        else:
+            target.add(key)
+            self.checked.add(key)
+        self._update_row_display(key)
 
     def _toggle(self,event):
         if not self.schedule:return
+        if self._mode_columns:
+            if getattr(event,'keysym','')=='space':return
+            key=self.tree.identify_row(event.y)
+            if key not in self.rows:return
+            col=self._column_name(event)
+            if col in ('play','record'):self._toggle_mode(key,col)
+            return
         key=self.tree.identify_row(event.y) if getattr(event,'keysym','')!='space' else self.tree.focus()
         if key not in self.rows:return
         if self.persistent:
@@ -335,11 +414,12 @@ class _Selector:
                 self.status.set(tr('予約しました：')+name+tr('（ソフト起動中に自動実行します）'))
         elif key in self.checked:self.checked.remove(key)
         else:self.checked.add(key)
-        self.tree.item(key,text=('☑ ' if key in self.checked else '☐ ')+self.rows[key]['title'])
+        self._update_row_display(key)
 
     MODE_LABELS={'play':'再生','record':'録画','both':'再生＋録画'}
 
     def _set_headings(self,rules):
+        self._sync_columns(rules=rules)
         names=((tr('登録'),tr('動作'),tr('次の公式検索'),tr('状態')) if rules else
                (tr('番組 / ユーザー'),tr('放送者'),tr('開始予定'),tr('状態')))
         for column,text in zip(('#0','author','start','status'),names):self.tree.heading(column,text=text)
@@ -483,7 +563,7 @@ class _Selector:
                     # Comments-only saving is a record job without video.
                     error=self.on_select(program,'record',record_scope='comments')
                 elif mode=='timeshift':
-                    if not program.get('url'):
+                    if not re.search(r'/watch/lv\d+',str(program.get('url') or '')):
                         self.status.set(tr('タイムシフトで録画できるのは番組だけです（ユーザー・チャンネルは不可）。'));continue
                     error=self.on_select(dict(program,via_timeshift=True),'record',show=False)
                     if not error:self.status.set(tr('タイムシフトで録画する予定に追加しました：')+str(program.get('title','')))
@@ -491,9 +571,10 @@ class _Selector:
                 else:error=self.on_select(program,mode)
                 if not error and self.schedule:
                     self._session_toggled[key]=mode
+                    if mode in ('play','both'):self.checked_play.add(key)
+                    if mode in ('record','both'):self.checked_record.add(key)
                     self.checked.add(key)
-                    if self.tree.exists(key):
-                        self.tree.item(key,text='☑ '+self.rows[key]['title'])
+                    self._update_row_display(key)
 
 
 class DiscoveryWindow(_Selector):

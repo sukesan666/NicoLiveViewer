@@ -194,8 +194,16 @@ class ScrollPage(ttk.Frame):
         self.item=self.canvas.create_window(0,0,window=self.inner,anchor='nw')
         self.inner.bind('<Configure>',self.refresh)
         self.canvas.bind('<Configure>',self.refresh)
-        self.winfo_toplevel().bind('<MouseWheel>',self.wheel,add='+')
-        self.winfo_toplevel().bind('<FocusIn>',self.reveal,add='+')
+        toplevel=self.winfo_toplevel()
+        wheel_id=toplevel.bind('<MouseWheel>',self.wheel,add='+')
+        reveal_id=toplevel.bind('<FocusIn>',self.reveal,add='+')
+        def _cleanup(event):
+            if event.widget is not self:return
+            try:toplevel.unbind('<MouseWheel>',wheel_id)
+            except tk.TclError:pass
+            try:toplevel.unbind('<FocusIn>',reveal_id)
+            except tk.TclError:pass
+        self.bind('<Destroy>',_cleanup,add='+')
 
     def refresh(self,event=None):
         width=self.inner.winfo_reqwidth();height=self.inner.winfo_reqheight()
@@ -207,10 +215,12 @@ class ScrollPage(ttk.Frame):
         return str(widget).startswith(str(self.inner)+'.')
 
     def wheel(self,event):
+        if not self.winfo_exists():return
         if self.winfo_ismapped() and self.owns(event.widget) and not isinstance(event.widget,(tk.Text,ttk.Combobox)):
             self.canvas.yview_scroll(-int(event.delta/120),'units');return 'break'
 
     def reveal(self,event):
+        if not self.winfo_exists():return
         if not self.winfo_ismapped() or not self.owns(event.widget):return
         self.update_idletasks()
         y=event.widget.winfo_rooty()-self.inner.winfo_rooty()

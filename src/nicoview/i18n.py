@@ -491,6 +491,8 @@ ENGLISH = {
     '{0}件。': '{0} results.',
     '予約を解除しました：': 'Schedule removed: ',
     '予約しました：': 'Scheduled: ',
+    '{0}の予約を解除しました：': '{0} schedule removed: ',
+    '{0}を予約しました：': '{0} scheduled: ',
     '（ソフト起動中に自動実行します）': ' (runs automatically while the app is open)',
     'キーワード': 'Keyword',
     'タグ': 'Tag',
