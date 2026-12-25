@@ -101,13 +101,14 @@ def check_resources(settings,mode,active_count=0,player_count=0,local_path='',re
 class StudioApp:
     KICK_GAMIFICATION_SECONDS=3600
     KICK_CATCHUP_SECONDS=300  # at most one followed re-read per 5 minutes after reconnects
+    NICO_FOLLOWED_LIVE_SECONDS=120  # followed Niconico users on air: re-read interval
     TWITCASTING_CATCHUP_SECONDS=300  # same cap for the Realtime catch-up read
     def __init__(self,root,store=None,controller_factory=Controller,background=True):
         self.root=root;self.store=store or PreferenceStore();self.controller_factory=controller_factory
         self.closed=False;self.closing=False;self.jobs={};self.events=queue.Queue();self.stop_event=threading.Event()
         self.background=background;self.tray=None;self.account=None;self.account_window=None
         self.sleep=SleepInhibitor();self.sound=NotificationSound();self.windows_notification=WindowsNotification();self.reservation_window=None
-        self.page_host=None;self.page_body=None;self.page_name=None;self.body_content=None
+        self.page_host=None;self.page_body=None;self.page_name=None;self.body_content=None;self.platform_stage=None;self._platform_pages=[];self._active_platform_page=None
         self.page_back_stack=[];self.page_forward_stack=[];self._page_navigating=False
         self.reservation_sort=(None,False);self.execution_sort=(None,False);self._hidden_toplevels=[]
         self.webpush=None
@@ -127,6 +128,7 @@ class StudioApp:
         self._kick_claiming_ids=set();self._kick_auto_claim_tried=set();self._kick_notified_claimable=set()
         self._kick_catchup_due=0.0;self._kick_last_catchup_at=0.0;self._kick_catchup_busy=False
         self._kick_pushed_live={}  # slug -> time a push showed it live (newer than a list read)
+        self.nico_followed_live=[];self._nico_followed_live_busy=False;self._nico_followed_live_last=0.0
         self._kick_last_gamification_at=0.0;self._kick_gamification_busy=False;self._kick_gamification_again=False
         self.settings_dialog=None;self.kick_settings_dialog=None;self.twitcasting_settings_dialog=None
         self.kick_session_store=None  # set after store is known below
@@ -196,6 +198,7 @@ class StudioApp:
             pending=getattr(root,'_kick_play_slug','')
             if pending:root.after(800,lambda:self.kick_play_slug(pending))
             root.after(2500,self.twitcasting_refresh_notifications)
+            root.after(1800,self.nico_refresh_followed_live)
             pending_user=getattr(root,'_twitcasting_play_user','')
             if pending_user:root.after(800,lambda:self.twitcasting_play_user(pending_user))
             pending_lv=getattr(root,'_nico_play_program','')
@@ -244,9 +247,16 @@ class StudioApp:
         # on a tab switch or focus change. The lists scroll inside instead.
         content=ttk.Frame(self.root);content.pack(fill='both',expand=True)
         self.body_content=content
-        self.platform_book=ttk.Notebook(content);self.platform_book.pack(fill='both',expand=True)
-        all_page=ttk.Frame(self.platform_book,padding=16)
-        self.platform_book.add(all_page,text=tr('全部'))
+        # Always-visible tab bar (全部 / ニコ生 / Kick / ツイキャス) shared
+        # by both the main platform views and sub-pages.
+        self.platform_book=ttk.Notebook(content,height=0);self.platform_book.pack(side='top',fill='x')
+        self.platform_stage=ttk.Frame(content);self.platform_stage.pack(fill='both',expand=True)
+        self._platform_pages=[];self._active_platform_page=None
+        def _add_platform_tab(widget,label):
+            self.platform_book.add(ttk.Frame(self.platform_book,height=0),text=label)
+            self._platform_pages.append(widget)
+        all_page=ttk.Frame(self.platform_stage,padding=16)
+        _add_platform_tab(all_page,tr('全部'))
         ttk.Label(all_page,text=tr('再生・録画中と、フォロー中の配信（プラットフォーム混在）'),
                   font=(ui_font_family(self.root),13,'bold')).pack(anchor='w',pady=(0,8))
         all_frame=ScrollableTree(all_page,columns=('badge','author','title','state'),
@@ -260,8 +270,8 @@ class StudioApp:
         enable_tree_sorting(self.all_tree)
         self.all_tree.bind('<Double-1>',self._all_double_click)
         self.all_tree.bind('<Button-3>',self._all_context)
-        body=ttk.Frame(self.platform_book,padding=24)
-        self.platform_book.add(body,text=tr('ニコ生'))
+        body=ttk.Frame(self.platform_stage,padding=24)
+        _add_platform_tab(body,tr('ニコ生'))
         row=ttk.Frame(body);row.pack(fill='x')
         self.url_entry=ttk.Entry(row,textvariable=self.url,font=(ui_font_family(self.root),12))
         self.url_entry.pack(side='left',fill='x',expand=True,padx=(0,10));self.url_entry.bind('<Return>',lambda e:self.launch_url())
@@ -316,12 +326,48 @@ class StudioApp:
         ttk.Label(pushbar,textvariable=self.push_status,style='Muted.TLabel',wraplength=760).pack(side='left',fill='x',expand=True)
         ttk.Button(pushbar,text=tr('通知登録を再試行'),command=self.retry_push_setup).pack(side='right')
         ttk.Label(footer,textvariable=self.push_follow_status,style='Muted.TLabel',wraplength=950).pack(anchor='w')
-        self.kick_panel=KickPanel(self.platform_book,self)
-        self.platform_book.add(self.kick_panel,text='Kick')
-        self.twitcasting_panel=TwitCastingPanel(self.platform_book,self)
-        self.platform_book.add(self.twitcasting_panel,text=tr('ツイキャス'))
-        self.platform_book.select(body)
+        self.kick_panel=KickPanel(self.platform_stage,self)
+        _add_platform_tab(self.kick_panel,'Kick')
+        self.twitcasting_panel=TwitCastingPanel(self.platform_stage,self)
+        _add_platform_tab(self.twitcasting_panel,tr('ツイキャス'))
+        self.platform_book.select(1)
+        self._platform_tab_index=1
+        self._show_platform_tab()
+        self.platform_book.bind('<<NotebookTabChanged>>',self._on_platform_tab_changed)
+        self.platform_book.bind('<Button-1>',self._on_platform_tab_click,add='+')
         self.refresh_all_list()
+
+    def _show_platform_tab(self):
+        if not self._platform_pages:return
+        try:index=self.platform_book.index('current')
+        except tk.TclError:index=0
+        if not (0<=index<len(self._platform_pages)):return
+        self._platform_tab_index=index
+        target=self._platform_pages[index]
+        if self._active_platform_page is target and target.winfo_manager():return
+        if self._active_platform_page is not None:
+            self._active_platform_page.pack_forget()
+        self._active_platform_page=target
+        target.pack(fill='both',expand=True)
+
+    def _on_platform_tab_changed(self,_event=None):
+        try:index=self.platform_book.index('current')
+        except tk.TclError:return
+        if index==self._platform_tab_index:return
+        self._platform_tab_index=index
+        if self.page_host is not None:
+            self.close_page()
+            return
+        self._show_platform_tab()
+
+    def _on_platform_tab_click(self,event):
+        if self.page_host is None:return
+        try:index=self.platform_book.index(f'@{event.x},{event.y}')
+        except tk.TclError:return
+        try:current=self.platform_book.index('current')
+        except tk.TclError:current=-1
+        if index==current:
+            self.close_page()
 
     def show_page(self,title,name):
         """Switch the main window body to a sub-page; returns the frame the
@@ -331,13 +377,14 @@ class StudioApp:
             self.page_back_stack.append(self.page_name)
             self.page_forward_stack.clear()
         self._close_page()
-        host=ttk.Frame(self.root);host.pack(fill='both',expand=True)
+        parent=self.body_content if self.body_content is not None else self.root
+        if self.platform_stage is not None:self.platform_stage.pack_forget()
+        host=ttk.Frame(parent);host.pack(fill='both',expand=True)
         header=ttk.Frame(host,padding=(16,10,16,0));header.pack(fill='x')
         ttk.Button(header,text=tr('\u2190 \u623b\u308b'),command=self.page_back).pack(side='left')
         ttk.Label(header,text=title,font=(ui_font_family(self.root),13,'bold')).pack(side='left',padx=12)
         body=ttk.Frame(host);body.pack(fill='both',expand=True)
         body._page_close=self.close_page
-        if self.body_content is not None:self.body_content.pack_forget()
         self.page_host=host;self.page_body=body;self.page_name=name
         # A page is a frame, so the Toplevel <Map> theming never reaches it:
         # theme the page once the caller has built its widgets (that happens
@@ -393,7 +440,9 @@ class StudioApp:
         try:host.destroy()
         finally:self._closing_page=False
         # On exit the main content may already be destroyed.
-        if self.body_content is not None and not self.closed:self.body_content.pack(fill='both',expand=True)
+        if self.platform_stage is not None and not self.closed:
+            self.platform_stage.pack(fill='both',expand=True)
+            self._show_platform_tab()
 
     def ensure_account(self):
         if self.account:return
@@ -991,7 +1040,10 @@ class StudioApp:
         instance_event=getattr(self.root,'_instance_event',None)
         if instance_event and os.name=='nt':
             import ctypes
-            if ctypes.windll.kernel32.WaitForSingleObject(instance_event,0)==0:
+            kernel=ctypes.windll.kernel32
+            kernel.WaitForSingleObject.argtypes=[ctypes.c_void_p,ctypes.c_uint32]
+            kernel.WaitForSingleObject.restype=ctypes.c_uint32
+            if kernel.WaitForSingleObject(ctypes.c_void_p(instance_event),0)==0:
                 self.show()
                 request=self.store.directory/'kick-play-request.txt'
                 try:
@@ -1069,9 +1121,13 @@ class StudioApp:
                 if (not self.closed and not self.closing
                         and self.settings.get('windows_notifications',True)
                         and self.settings.get('kick_notify',True)):
+                    author=str(data.get('author') or data.get('slug') or '').strip()
+                    stream_title=str(data.get('title') or '').strip()
+                    toast_title=tr('{0}が配信開始').format(author) if author else tr('Kickで配信が始まりました')
+                    body=f'{stream_title}\nKick' if stream_title else 'Kick'
                     self.notify_windows(
-                        tr('Kickで配信が始まりました'),
-                        f"{data.get('title','')}\n{data.get('author','')}",
+                        toast_title,
+                        body,
                         image_url=self._notify_images(data.get('thumbnail'),data.get('icon')),
                         launch='nicoview://kick/'+data['slug'])
                 # Only this streamer changed: update its row instead of
@@ -1133,6 +1189,11 @@ class StudioApp:
                 self.twitcasting_catch_up(data)
             elif kind=='twitcasting_catchup':
                 self._handle_twitcasting_catchup(*data)
+            elif kind=='nico_followed_live':
+                items,error=data
+                self._nico_followed_live_busy=False
+                if items is not None and not self.closed and not self.closing:
+                    self.nico_followed_live=list(items);self.refresh_all_list()
             elif kind=='push':
                 generation,payload=data
                 if generation==self.push_generation and generation==session_fingerprint(self.cookies()):self.handle_push(payload)
@@ -1208,6 +1269,12 @@ class StudioApp:
             if (playing_kick or rewards_open) and now-self._kick_last_gamification_at>=self.KICK_GAMIFICATION_SECONDS:
                 self.kick_refresh_gamification()
         self.refresh_login_buttons()
+        if self.cookies():
+            if (not self._nico_followed_live_busy
+                    and now-self._nico_followed_live_last>=self.NICO_FOLLOWED_LIVE_SECONDS):
+                self.nico_refresh_followed_live()
+        elif self.nico_followed_live:
+            self.nico_followed_live=[];self.refresh_all_list()
         self.root.after(1000,self.schedule_tick)
 
     # --- nightly check (03:00): what was recorded, what was not ------------
@@ -1470,10 +1537,14 @@ class StudioApp:
         category=category_for_program(program)
         title=str(program.get('title') or program.get('id') or '')
         author=str(program.get('author') or '').strip()
-        # Live-start toasts (all services): line 1 title, line 2 broadcaster.
-        body=f'{title}\n{author}' if author and author not in title else title
+        if category=='users':
+            toast_title=tr('{0}が配信開始').format(author) if author else titles['users']
+            body=f"{title}\n{tr('ニコ生')}" if title else tr('ニコ生')
+        else:
+            toast_title=titles.get(category,tr('配信が始まりました'))
+            body=f'{title}\n{author}' if author and author not in title else title
         lv=nico_program_id(program.get('id')) or nico_program_id(program.get('url'))
-        self.notify_windows(titles.get(category,tr('配信が始まりました')),body,
+        self.notify_windows(toast_title,body,
                             image_url=self._notify_images(program.get('thumbnail'),program.get('icon')),
                             launch=('nicoview://nico/'+lv) if lv else None)
 
@@ -1482,7 +1553,7 @@ class StudioApp:
         lv=nico_program_id(lv)
         if not lv or self.closed or self.closing:return
         url='https://live.nicovideo.jp/watch/'+lv
-        if any(j.get('url')==url and j['controller'].busy and j.get('mode')=='play' for j in self.jobs.values()):
+        if any(j.get('url')==url and j['controller'].busy and j.get('mode') in ('play','both') for j in self.jobs.values()):
             self.status.set(tr('この番組は再生中です。'));return
         self.launch({'url':url},'play')
 
@@ -1635,7 +1706,37 @@ class StudioApp:
                 return
         self._deliver_push(generation,program)
 
+    def nico_refresh_followed_live(self):
+        """Read the followed Niconico users on air (off-thread) for the 全部 tab."""
+        if self.closed or self.closing or self._nico_followed_live_busy:return
+        cookies=self.cookies()
+        if not cookies:
+            if self.nico_followed_live:
+                self.nico_followed_live=[];self.refresh_all_list()
+            return
+        self._nico_followed_live_busy=True;self._nico_followed_live_last=time.time()
+        def work():
+            catalog=None
+            try:
+                from .catalog import Catalog
+                catalog=Catalog(cookies)
+                self.events.put(('nico_followed_live',(catalog.following_live_users(),'')))
+            except Exception as exc:
+                self.events.put(('nico_followed_live',(None,str(exc))))
+            finally:
+                if catalog:catalog.close()
+        threading.Thread(target=work,daemon=True,name='nico-followed-live').start()
+
+    def _nico_live_item(self,ident):
+        for p in self.nico_followed_live:
+            if ident in (str(p.get('id') or ''),str(p.get('url') or '')):return dict(p)
+        if ident.startswith('lv'):return {'url':f'https://live.nicovideo.jp/watch/{ident}'}
+        return {'url':ident}
+
     def _deliver_push(self,generation,program):
+        if isinstance(program,dict) and program.get('provider')=='user' and program.get('id'):
+            self.nico_followed_live=[p for p in self.nico_followed_live if p.get('id')!=program['id']]
+            self.nico_followed_live.insert(0,dict(program));self.refresh_all_list()
         self.scheduler.notify_live(program,
             lambda ident,p,mode:self.events.put(('launch_push',(generation,ident,p,mode))),
             preflight=lambda p,mode:self.preflight(p,mode))
@@ -1652,6 +1753,16 @@ class StudioApp:
                 tree.insert('','end',iid='nico:'+ident,values=(
                     tr('ニコ生'),(job.get('program') or {}).get('author',''),
                     job['title'],tr(job['state'])))
+            active_nico={str(job.get('url') or '') for job in self.jobs.values()}
+            active_nico|={str((job.get('program') or {}).get('url') or '') for job in self.jobs.values()}
+            active_nico|={str((job.get('program') or {}).get('id') or '') for job in self.jobs.values()}
+            active_nico.discard('')
+            for p in self.nico_followed_live:
+                lv=str(p.get('id') or '')
+                url=str(p.get('url') or (f'https://live.nicovideo.jp/watch/{lv}' if lv else ''))
+                if not (lv or url) or lv in active_nico or url in active_nico:continue
+                tree.insert('','end',iid='nico-live:'+(lv or url),values=(
+                    tr('ニコ生'),p.get('author',''),p.get('title',''),tr('配信中')))
             active_kick=set()
             for slug,player in list(self.kick_players.items()):
                 if player.running:
@@ -1703,6 +1814,8 @@ class StudioApp:
             self.platform_book.select(3)
             if self.twitcasting_panel and self.twitcasting_panel.tree.exists(user):
                 self.twitcasting_panel.tree.selection_set(user)
+        elif iid.startswith('nico-live:'):
+            self.launch(self._nico_live_item(iid[len('nico-live:'):]),'play')
         elif iid.startswith('nico:'):
             ident=iid[5:]
             self.platform_book.select(1)
@@ -1735,6 +1848,15 @@ class StudioApp:
             menu.add_command(label=tr('既定のブラウザで表示する'),command=lambda u=user:webbrowser.open('https://twitcasting.tv/'+u))
             menu.add_separator()
             menu.add_command(label=tr('停止'),command=lambda u=user:self.twitcasting_stop(u))
+        elif row.startswith('nico-live:'):
+            item=self._nico_live_item(row[len('nico-live:'):])
+            menu.add_command(label=tr('▶ 再生'),command=lambda i=item:self.launch(dict(i),'play'))
+            menu.add_command(label=tr('録画'),command=lambda i=item:self.launch(dict(i),'record'))
+            menu.add_command(label=tr('再生＋録画'),command=lambda i=item:self.launch(dict(i),'both'))
+            url=web_url_for_item(item)
+            if url:
+                menu.add_separator()
+                menu.add_command(label=tr('既定のブラウザで表示する'),command=lambda u=url:webbrowser.open(u))
         elif row.startswith('nico:'):
             ident=row[5:];job=self.jobs.get(ident)
             url=web_url_for_item(job.get('program',{})) if job else ''
@@ -2004,9 +2126,13 @@ class StudioApp:
             # streams are ignored by twitcasting_play_user).
             self.twitcasting_play_user(user)
         if not notify or not self.settings.get('windows_notifications',True):return
+        author=str(row.get('author') or user or '').strip()
+        stream_title=str(row.get('title') or '').strip()
+        toast_title=tr('{0}が配信開始').format(author) if author else tr('ツイキャスで配信が始まりました')
+        body=f"{stream_title}\n{tr('ツイキャス')}" if stream_title else tr('ツイキャス')
         self.notify_windows(
-            tr('ツイキャスで配信が始まりました'),
-            f"{row.get('title','')}\n{row.get('author','') or user}",
+            toast_title,
+            body,
             image_url=self._notify_images(row.get('thumbnail'),row.get('icon'),matched_icon),
             launch='nicoview://twitcasting/'+user)
 
@@ -2055,7 +2181,7 @@ class StudioApp:
         # comments need, and the playback URL is resolved to the best variant.
         if stream:self.kick_play_slug(stream.get('slug',''))
 
-    def kick_play_slug(self,slug):
+    def kick_play_slug(self,slug,auto_start=False):
         slug=parse_slug(slug)
         if not slug:
             self.status.set(tr('Kickの配信者名またはURLを確認してください。'));return
@@ -2079,9 +2205,20 @@ class StudioApp:
         def work():
             client=KickClient(self.kick_session_store.load())
             try:
-                stream=client.channel(slug)
-                if not stream['is_live'] or not stream['playback_url']:
-                    raise KickError('このKick配信はオフラインか、ログイン必須のため再生できません。')
+                # Right after a live-start push the channel API can still say
+                # offline for a few seconds: an auto start waits and retries.
+                delays=(3,5,8,10,15) if auto_start else ()
+                attempt=0
+                while True:
+                    try:
+                        stream=client.channel(slug)
+                        if not stream['is_live'] or not stream['playback_url']:
+                            raise KickError('このKick配信はオフラインか、ログイン必須のため再生できません。')
+                        break
+                    except Exception:
+                        if attempt>=len(delays) or self.stop_event.is_set():raise
+                        if self.stop_event.wait(delays[attempt]):raise
+                        attempt+=1
                 if stream.get('subscriber_only'):
                     raise KickError('サブ限定配信は対象外です。')
                 stream=dict(stream,playback_url=best_variant_url(stream['playback_url'],client.http))
@@ -2494,7 +2631,7 @@ class StudioApp:
         if auto_start:
             # Push received: start playback right away. kick_play_slug
             # re-reads the channel and ignores already-playing streams.
-            self.kick_play_slug(stream['slug'])
+            self.kick_play_slug(stream['slug'],auto_start=True)
         if not notify:return
         # Refresh thumbnail/title once off-thread, then hand back to poll()
         # so Tkinter variables and follow refresh run only on the main thread.
@@ -3261,6 +3398,7 @@ def main():
         kernel.CreateEventW.argtypes=[ctypes.c_void_p,ctypes.c_int,ctypes.c_int,ctypes.c_wchar_p]
         kernel.CreateEventW.restype=ctypes.c_void_p
         kernel.SetEvent.argtypes=[ctypes.c_void_p]
+        kernel.CloseHandle.argtypes=[ctypes.c_void_p]
         instance_event=kernel.CreateEventW(None,0,0,'Local\\NicoLiveStudio_SingleInstance')
         if instance_event and ctypes.get_last_error()==183:
             slug=kick_slug_from_argv(sys.argv)

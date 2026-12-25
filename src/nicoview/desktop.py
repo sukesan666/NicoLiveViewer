@@ -307,7 +307,7 @@ def _show_winrt_toast(title,body,image_path=None,hero=False,launch=None):
         objects.append(document)
         query=_com_method(document,0,ctypes.c_long,[ctypes.POINTER(_GUID),ctypes.POINTER(ctypes.c_void_p)])
         document_io=ctypes.c_void_p()
-        if query(document,ctypes.byref(_GUID('{6F0E874E-535C-43D6-BBFB-B8C8B43BBA65}')),ctypes.byref(document_io))<0:
+        if query(document,ctypes.byref(_GUID('{6CD0E74E-EE65-4489-9EBF-CA43E87BA637}')),ctypes.byref(document_io))<0:
             return False
         objects.append(document_io)
         load_xml=_com_method(document_io,6,ctypes.c_long,[ctypes.c_void_p])
@@ -321,7 +321,7 @@ def _show_winrt_toast(title,body,image_path=None,hero=False,launch=None):
         objects.append(toast)
         # ToastNotificationManager.CreateToastNotifierWithId(AUMID), then Show
         manager=factory('Windows.UI.Notifications.ToastNotificationManager',
-                        '{50AC103F-D235-4598-BB1F-98FE4D1A3AD4}')
+                        '{50AC103F-D235-4598-BBEF-98FE4D1A3AD4}')
         create_notifier=_com_method(manager,7,ctypes.c_long,[ctypes.c_void_p,ctypes.POINTER(ctypes.c_void_p)])
         notifier=ctypes.c_void_p()
         if create_notifier(manager,hstring(TOAST_APP_ID),ctypes.byref(notifier))<0 or not notifier:return False

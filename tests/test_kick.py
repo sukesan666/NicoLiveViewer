@@ -886,6 +886,76 @@ class KickPlayerGuardTests(unittest.TestCase):
         player.stop()
         self.assertFalse(player.running)
 
+    def test_frozen_mpc_be_is_reopened_even_while_the_playlist_advances(self):
+        player = self.make(playlist=[(200, str(n)) for n in range(6)], channel=[self.LIVE])
+        with patch.object(kick, 'mpc_be_status', return_value=('playing', '0:01')):
+            player._guard_loop()
+        self.assertEqual(self.launched, ['https://cdn/new.m3u8#best'])
+        self.assertEqual(self.events, ['reconnecting', 'recovered'])
+
+    def test_stopped_mpc_be_is_reopened_while_the_channel_is_live(self):
+        player = self.make(playlist=[(200, '1')], channel=[self.LIVE])
+        with patch.object(kick, 'mpc_be_status', return_value=('stopped', '')):
+            player._guard_loop()
+        self.assertEqual(self.launched, ['https://cdn/new.m3u8#best'])
+        self.assertEqual(self.events[:2], ['reconnecting', 'recovered'])
+
+    def test_progressing_mpc_be_is_left_alone(self):
+        player = self.make(playlist=[(200, str(n)) for n in range(6)])
+        stamps = iter(['0:0%d' % n for n in range(1, 7)])
+        with patch.object(kick, 'mpc_be_status', side_effect=lambda pid: ('playing', next(stamps))):
+            player._guard_loop()
+        self.assertEqual((self.launched, self.events), ([], []))
+
+    def test_paused_mpc_be_is_never_reopened(self):
+        player = self.make(playlist=[(404, None)] * 3, channel=[self.LIVE] * 3)
+        calls = []
+
+        def paused(pid):
+            calls.append(1)
+            if len(calls) >= 5:
+                player._stopping.set()
+            return 'paused', '0:05'
+        with patch.object(kick, 'mpc_be_status', side_effect=paused):
+            player._guard_loop()
+        self.assertEqual((self.launched, self.events), ([], []))
+
+    def test_parse_mpc_be_status(self):
+        self.assertEqual(kick.parse_mpc_be_status(['Playing', '00:12 / 01:00']), ('playing', '00:12'))
+        self.assertEqual(kick.parse_mpc_be_status(['Paused', '0:12']), ('paused', '0:12'))
+        self.assertEqual(kick.parse_mpc_be_status(['一時停止']), ('paused', ''))
+        self.assertEqual(kick.parse_mpc_be_status(['Stopped']), ('stopped', ''))
+        self.assertEqual(kick.parse_mpc_be_status(['1:23']), ('playing', '1:23'))
+        self.assertEqual(kick.parse_mpc_be_status([]), ('unknown', ''))
+        self.assertEqual(kick.mpc_be_status(0), ('unknown', ''))
+
+    def test_watch_targets_ignore_slug_case(self):
+        streams = [{'slug': 'MixedCase', 'channel_id': 1}, {'slug': 'other', 'channel_id': 2}]
+        self.assertEqual([s['slug'] for s in kick.kick_watch_targets(streams, False, [], ['mixedcase'])],
+                         ['MixedCase'])
+
+    def test_live_watcher_reconnects_when_a_ping_goes_unanswered(self):
+        watcher = kick.KickLiveWatcher(
+            [{'slug': 'alice', 'channel_id': 42, 'is_live': False, 'title': 'alice'}], lambda _s: None)
+        sent = []
+
+        class DeadSocket:
+            def settimeout(self, _t):
+                pass
+
+            def send(self, msg):
+                sent.append(json.loads(msg)['event'])
+
+            def recv(self):
+                raise kick.websocket.WebSocketTimeoutException()
+
+            def close(self):
+                pass
+        with patch.object(kick, 'pusher_connection', return_value={'key': 'abcdef01', 'cluster': 'us2'}), \
+             patch('nicoview.kick.websocket.create_connection', return_value=DeadSocket()):
+            self.assertTrue(watcher._session())
+        self.assertEqual(sent.count('pusher:ping'), 1)
+
     def test_playlist_status_reads_media_sequence(self):
         class Http:
             def __init__(self, status, text):

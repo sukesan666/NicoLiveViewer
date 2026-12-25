@@ -1525,6 +1525,80 @@ def mpc_be_args(player, playback_url, subtitle_path=None, title='',
 
 PLAYER_STATES = ('playing', 'reconnecting', 'ended')
 
+_MPC_PAUSED = ('paused', '一時停止')
+_MPC_STOPPED = ('stopped', '停止', 'failed to render', 'cannot render',
+                'レンダリングに失敗', '再生できません')
+_MPC_PLAYING = ('playing', '再生中', 'buffering', 'バッファ', 'opening', '開いています',
+                'connecting', '接続')
+_MPC_TIME = re.compile(r'\b(\d{1,2}:\d{2}:\d{2}|\d{1,2}:\d{2})\b')
+
+
+def parse_mpc_be_status(texts):
+    """(state, time_text) from MPC-BE's window texts.
+
+    state is 'paused', 'stopped', 'playing' or 'unknown'; time_text is the
+    first position/duration stamp found ('' when none)."""
+    state, time_text = 'unknown', ''
+    for text in texts or ():
+        low = str(text or '').casefold()
+        if not low:
+            continue
+        if not time_text:
+            match = _MPC_TIME.search(low)
+            if match:
+                time_text = match.group(1)
+        if any(word in low for word in _MPC_PAUSED):
+            state = 'paused'
+        elif state != 'paused' and any(word in low for word in _MPC_STOPPED):
+            state = 'stopped'
+        elif state == 'unknown' and any(word in low for word in _MPC_PLAYING):
+            state = 'playing'
+    if state == 'unknown' and time_text:
+        state = 'playing'
+    return state, time_text
+
+
+def mpc_be_status(pid):
+    """Read the state of the MPC-BE window of pid; ('unknown', '') if unreadable."""
+    if os.name != 'nt' or not pid:
+        return 'unknown', ''
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetWindowTextW.restype = ctypes.c_int
+        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        user32.EnumChildWindows.argtypes = [wintypes.HWND, enum_proc, wintypes.LPARAM]
+        user32.EnumChildWindows.restype = wintypes.BOOL
+        user32.EnumWindows.argtypes = [enum_proc, wintypes.LPARAM]
+        user32.EnumWindows.restype = wintypes.BOOL
+        texts = []
+
+        def collect(hwnd, _):
+            buf = ctypes.create_unicode_buffer(512)
+            user32.GetWindowTextW(hwnd, buf, 512)
+            if buf.value:
+                texts.append(buf.value)
+            return True
+
+        child_cb = enum_proc(collect)
+
+        def top(hwnd, _):
+            owner = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+            if owner.value == int(pid):
+                user32.EnumChildWindows(hwnd, child_cb, 0)
+            return True
+
+        top_cb = enum_proc(top)
+        user32.EnumWindows(top_cb, 0)
+        return parse_mpc_be_status(texts)
+    except Exception:
+        return 'unknown', ''
+
 
 def playlist_status(url, session=None):
     """(HTTP status, #EXT-X-MEDIA-SEQUENCE) of a live media playlist.
@@ -1559,7 +1633,7 @@ class KickPlayer:
     Events go to on_event(kind): 'reconnecting', 'recovered', 'failed',
     'ended', plus 'live' (True/False) from the chat socket."""
 
-    CHECK_SECONDS = 30
+    CHECK_SECONDS = 10
     STALL_CHECKS = 3
     OFFLINE_GRACE = 20
     MAX_RESTARTS = 5
@@ -1814,6 +1888,7 @@ class KickPlayer:
 
     def _guard_loop(self):
         stalled, last_seq = 0, None
+        player_stalled, last_pos = 0, ''
         try:
             while not self._stopping.is_set():
                 self._wake.wait(self.CHECK_SECONDS)
@@ -1827,6 +1902,7 @@ class KickPlayer:
                     if code == 0 or not self.auto_recover or not self._recover():
                         return
                     stalled, last_seq = 0, None
+                    player_stalled, last_pos = 0, ''
                     continue
                 if self._offline_hint.is_set():
                     self._offline_hint.clear()
@@ -1837,17 +1913,36 @@ class KickPlayer:
                     if info is not None and not info.get('is_live'):
                         self._end()
                         return
+                # MPC-BE itself can freeze while the playlist keeps advancing.
+                p_state, p_time = mpc_be_status(getattr(proc, 'pid', 0))
+                if p_state == 'paused':
+                    player_stalled, last_pos, stalled = 0, p_time, 0
+                    continue  # the user paused: never reopen
+                if p_state == 'stopped':
+                    player_stalled = self.STALL_CHECKS
+                elif p_state == 'playing' and p_time:
+                    if p_time != last_pos:
+                        player_stalled, last_pos = 0, p_time
+                    else:
+                        player_stalled += 1
+                else:
+                    player_stalled = 0
                 status, seq = playlist_status(self.stream.get('playback_url', ''),
                                               self._session())
+                player_frozen = player_stalled >= self.STALL_CHECKS
                 if status == 200 and seq is not None and seq != last_seq:
                     stalled, last_seq = 0, seq
-                    continue
-                if status == 0:
-                    continue  # our own network trouble: try again later
-                stalled += 1 if status == 200 else self.STALL_CHECKS
-                if stalled < self.STALL_CHECKS:
-                    continue
+                    if not player_frozen:
+                        continue
+                elif status == 0:
+                    if not player_frozen:
+                        continue  # our own network trouble: try again later
+                else:
+                    stalled += 1 if status == 200 else self.STALL_CHECKS
+                    if stalled < self.STALL_CHECKS and not player_frozen:
+                        continue
                 stalled, last_seq = 0, None
+                player_stalled, last_pos = 0, ''
                 info = self._channel()
                 if info is None:
                     continue
@@ -2605,9 +2700,12 @@ def kick_watch_targets(streams, notify_enabled, notify_disabled, auto_start):
     """
     disabled = {str(s).lower() for s in (notify_disabled or [])}
     auto = {str(s).lower() for s in (auto_start or [])}
-    return [s for s in (streams or [])
-            if s.get('slug') and (s['slug'] in auto
-                                  or (notify_enabled and s['slug'] not in disabled))]
+    result = []
+    for s in streams or []:
+        slug = str(s.get('slug') or '').lower()
+        if slug and (slug in auto or (notify_enabled and slug not in disabled)):
+            result.append(s)
+    return result
 
 
 def kick_live_actions(slug, notify_enabled, notify_disabled, auto_start):
@@ -2696,24 +2794,32 @@ class KickLiveWatcher(threading.Thread):
             self._connections += 1
             if self._connections > 1 and self.on_reconnect and not self.stop_event.is_set():
                 self.on_reconnect()
+            awaiting_pong = False
             while not self.stop_event.is_set():
                 try:
                     raw_msg = socket.recv()
                     if not raw_msg:
                         break
+                    awaiting_pong = False
                     packet = json.loads(raw_msg)
                     if not isinstance(packet, dict):
                         continue
                 except websocket.WebSocketTimeoutException:
+                    if awaiting_pong:
+                        # Nothing came back to our ping: the socket is dead.
+                        # Leave so run() reconnects and catches up.
+                        break
+                    awaiting_pong = True
                     socket.send(json.dumps({'event': 'pusher:ping', 'data': {}}))
                     continue
                 event = str(packet.get('event', '') or '')
+                event_l = event.lower()
                 stream = by_channel.get(packet.get('channel', ''))
                 if not stream:
                     if event == 'pusher:ping':
                         socket.send(json.dumps({'event': 'pusher:pong', 'data': {}}))
                     continue
-                if event.endswith(('StreamerIsLive', 'LivestreamCreated')):
+                if event_l.endswith(('streamerislive', 'livestreamcreated')):
                     if stream['slug'] not in self._live:
                         self._live.add(stream['slug'])
                         payload = packet.get('data')
@@ -2732,7 +2838,7 @@ class KickLiveWatcher(threading.Thread):
                         if title:
                             info['title'] = title
                         self.on_live(info)
-                elif event.endswith('LivestreamUpdated'):
+                elif event_l.endswith('livestreamupdated'):
                     payload = packet.get('data')
                     if isinstance(payload, str):
                         try:
@@ -2742,7 +2848,7 @@ class KickLiveWatcher(threading.Thread):
                     info = parse_livestream_update(payload)
                     if info and self.on_update:
                         self.on_update(stream['slug'], info)
-                elif event.endswith(('StreamerIsOffline', 'LivestreamDeleted', 'StopStreamBroadcast')):
+                elif event_l.endswith(('streamerisoffline', 'livestreamdeleted', 'stopstreambroadcast')):
                     was_live = stream['slug'] in self._live
                     self._live.discard(stream['slug'])
                     if was_live and self.on_offline:

@@ -207,6 +207,7 @@ ENGLISH = {
     '配信が始まりました': 'Stream started',
     'チャンネルの配信が始まりました': 'Channel stream started',
     'ユーザーが配信を始めました': 'A user started streaming',
+    '{0}が配信開始': '{0} started streaming',
     '通知を試す': 'Test notification',
     'Windows標準の通知テストです。': 'This is a Windows notification test.',
     'Windows標準の通知を表示できませんでした。Windowsの通知設定を確認してください。': 'Unable to show a Windows notification. Check your Windows notification settings.',

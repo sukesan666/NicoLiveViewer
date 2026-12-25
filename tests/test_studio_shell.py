@@ -362,6 +362,45 @@ class PlatformTabTests(unittest.TestCase):
             self.assertLess(book.winfo_rooty(), root.winfo_rooty() + 60,
                             book.tab(index, 'text'))
 
+    def test_platform_tabs_stay_visible_on_subpages_and_switch_back(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = tk.Tk()
+        app = StudioApp(root, PreferenceStore(temp.name), FakeController, background=False)
+        self.addCleanup(app.shutdown)
+        root.deiconify()
+        root.geometry('1000x600')
+        root.update()
+        book = app.platform_book
+        self.assertTrue(book.winfo_ismapped())
+        # Open a sub-page; the platform tab bar must remain visible.
+        app.open_reservations()
+        root.update()
+        self.assertEqual(app.page_name, 'reservations')
+        self.assertTrue(book.winfo_ismapped())
+        self.assertFalse(app.platform_stage.winfo_ismapped())
+        self.assertTrue(app.page_host.winfo_ismapped())
+        # Switching to another platform tab closes the sub-page and shows that tab.
+        book.select(2)
+        root.update()
+        self.assertIsNone(app.page_name)
+        self.assertTrue(app.platform_stage.winfo_ismapped())
+        self.assertTrue(app.kick_panel.winfo_ismapped())
+        # Clicking the already-selected tab while on a sub-page also closes the sub-page.
+        app.show_page('テスト', 'test_page')
+        root.update()
+        self.assertEqual(app.page_name, 'test_page')
+        app._on_platform_tab_click(type('E', (), {'x': 1, 'y': 1})())
+        root.update()
+        # With mock coordinates hitting tab 0 (different from current=2), page stays open until tab change;
+        # verify exact same-tab click closes it.
+        from unittest import mock
+        with mock.patch.object(book, 'index', side_effect=lambda arg: 2 if arg in ('current', '@1,1') else 4):
+            app._on_platform_tab_click(type('E', (), {'x': 1, 'y': 1})())
+        root.update()
+        self.assertIsNone(app.page_name)
+        self.assertTrue(app.kick_panel.winfo_ismapped())
+
 
 class KickPlayerEventTests(unittest.TestCase):
     def setUp(self):
@@ -427,6 +466,70 @@ class KickPlayerEventTests(unittest.TestCase):
         self.app.kick_players['someone'] = newer
         self.app.kick_player_event('someone', player, 'failed')
         self.assertEqual(self.app.status.get(), '')
+
+
+class KickAutoStartAndAllTabTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = tk.Tk()
+        self.root.withdraw()
+        self.app = StudioApp(self.root, PreferenceStore(self.temp.name), FakeController, background=False)
+
+    def tearDown(self):
+        self.app.shutdown()
+        self.temp.cleanup()
+
+    def test_auto_start_retries_until_the_channel_api_reports_live(self):
+        reads = []
+
+        class Client:
+            def __init__(self, cookies=None):
+                self.http = None
+
+            def channel(self, slug):
+                reads.append(slug)
+                if len(reads) < 3:
+                    return {'slug': slug, 'is_live': False, 'playback_url': ''}
+                return {'slug': slug, 'is_live': True, 'playback_url': 'https://cdn/x.m3u8', 'author': 'A'}
+
+            def close(self):
+                pass
+        self.app.kick_mpc_path = lambda: __file__
+        self.app.settings['kick_svp_auto_start'] = False
+        with patch('nicoview.studio_ui.KickClient', Client), \
+                patch('nicoview.studio_ui.best_variant_url', lambda url, http: url), \
+                patch.object(self.app.stop_event, 'wait', return_value=False):
+            self.app.kick_play_slug('someone', auto_start=True)
+            for _ in range(200):
+                if not self.app.events.empty():
+                    break
+                self.root.after(10)
+                self.root.update()
+        kind, data = self.app.events.get_nowait()
+        self.assertEqual(kind, 'kick_play_ready')
+        self.assertEqual(data[2], '')
+        self.assertEqual(len(reads), 3)
+
+    def test_all_tab_lists_live_followed_nico_users_and_plays_on_double_click(self):
+        self.app.nico_followed_live = [
+            {'id': 'lv100', 'url': 'https://live.nicovideo.jp/watch/lv100', 'title': 'テスト番組',
+             'author': '投稿者', 'status': 'ON_AIR', 'provider': 'user'}]
+        self.app.refresh_all_list()
+        tree = self.app.all_tree
+        self.assertIn('nico-live:lv100', tree.get_children())
+        self.assertEqual(tuple(tree.item('nico-live:lv100', 'values')[1:3]), ('投稿者', 'テスト番組'))
+        launched = []
+        self.app.launch = lambda program, mode='play', **kw: launched.append((program.get('url'), mode)) or True
+        tree.selection_set('nico-live:lv100')
+        self.app._all_double_click(None)
+        self.assertEqual(launched, [('https://live.nicovideo.jp/watch/lv100', 'play')])
+        # An already playing/recording program is listed once, as a job.
+        self.app.jobs['job1'] = {'title': 'テスト番組', 'state': '再生中', 'url': 'https://live.nicovideo.jp/watch/lv100',
+                                 'program': {'author': '投稿者', 'url': 'https://live.nicovideo.jp/watch/lv100'}}
+        self.app.refresh_all_list()
+        self.assertNotIn('nico-live:lv100', tree.get_children())
+        self.assertIn('nico:job1', tree.get_children())
+        self.app.jobs.clear()
 
 
 class KickGamificationRefreshTests(unittest.TestCase):

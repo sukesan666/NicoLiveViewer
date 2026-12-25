@@ -255,3 +255,90 @@ class ToastAppIconTests(unittest.TestCase):
         icon = desktop._toast_icon_path()
         self.assertEqual(icon.name, 'studio-toast.png')
         self.assertTrue(icon.read_bytes().startswith(b'\x89PNG'))
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows WinRT COM only')
+    def test_winrt_toast_reaches_show_with_valid_com_iids(self):
+        import ctypes
+        from nicoview import desktop
+        real_com_method = desktop._com_method
+        shown = []
+
+        def fake_com_method(ptr, index, restype, argtypes):
+            # IToastNotifier::Show is vtable slot 6 with a single pToast arg.
+            if index == 6 and restype is ctypes.c_long and argtypes == [ctypes.c_void_p]:
+                def maybe_show(self_ptr, arg_ptr):
+                    if shown:
+                        return real_com_method(self_ptr, index, restype, argtypes)(self_ptr, arg_ptr)
+                    # First matching slot 6 is IXmlDocumentIO::LoadXml; let it run.
+                    shown.append(('call', self_ptr))
+                    return real_com_method(self_ptr, index, restype, argtypes)(self_ptr, arg_ptr)
+                if len(shown) >= 1:
+                    return lambda _self, _toast: (shown.append('show'), 0)[1]
+                return maybe_show
+            return real_com_method(ptr, index, restype, argtypes)
+
+        with patch('nicoview.desktop._ensure_toast_shortcut', return_value=True), \
+                patch('nicoview.desktop._com_method', side_effect=fake_com_method):
+            ok = desktop._show_winrt_toast('テスト', '本文', desktop._toast_icon_path(),
+                                           launch='nicoview://nico/lv123')
+        self.assertTrue(ok)
+        self.assertIn('show', shown)
+
+    def test_nico_play_program_skips_when_already_playing_in_both_mode(self):
+        from nicoview.studio_ui import StudioApp
+        app = StudioApp.__new__(StudioApp)
+        app.closed = False
+        app.closing = False
+        app.jobs = {'j1': {
+            'url': 'https://live.nicovideo.jp/watch/lv123',
+            'mode': 'both',
+            'controller': type('C', (), {'busy': True})(),
+        }}
+        messages = []
+        launched = []
+        app.status = type('S', (), {'set': messages.append})()
+        app.launch = lambda program, mode='play': launched.append((program, mode))
+        app.nico_play_program('lv123')
+        self.assertEqual(launched, [])
+        self.assertTrue(messages)
+
+    def test_live_start_toast_format_for_all_three_platforms(self):
+        from nicoview.studio_ui import StudioApp
+        from nicoview.live_watch import LiveStartTracker
+        import queue
+        import time
+        sent = []
+        app = StudioApp.__new__(StudioApp)
+        app.closed = False
+        app.closing = False
+        app.settings = {'windows_notifications': True, 'kick_notify': True, 'twitcasting_notify': True,
+                        'kick_follow_disabled': [], 'kick_follow_auto_start': [],
+                        'twitcasting_follow_disabled': [], 'twitcasting_follow_auto_start': []}
+        app.notify_windows = lambda title, body='', image_url=None, launch=None: sent.append((title, body, launch))
+        app._notify_images = lambda *args: None
+
+        # Niconico user
+        app.toast_live_started({'id': 'lv10', 'provider': 'user', 'title': '雑談枠', 'author': '太郎'})
+        # Kick
+        app.events = queue.Queue()
+        app.kick_followed = [{'slug': 'bob', 'author': 'Bob', 'title': 'old', 'is_live': False, 'viewers': 0}]
+        app._kick_pushed_live = {}
+        app.kick_panel = None
+        app.all_tree = None
+        app.events.put(('kick_live_toast', {'slug': 'bob', 'author': 'Bob', 'title': 'Game Night'}))
+        app.background = False
+        app.jobs = {}
+        app.last_saved = time.monotonic()
+        app.root = type('R', (), {'_instance_event': None, 'after': staticmethod(lambda *a, **k: None)})()
+        app.poll()
+        # TwitCasting
+        app.twitcasting_supporting = []
+        app.twitcasting_tracker = LiveStartTracker()
+        app.twitcasting_panel = None
+        app.twitcasting_handle_live_started({'user': 'carol', 'author': 'キャロル', 'title': '歌枠', 'movie_id': '99'})
+
+        self.assertEqual(sent, [
+            ('太郎が配信開始', '雑談枠\nニコ生', 'nicoview://nico/lv10'),
+            ('Bobが配信開始', 'Game Night\nKick', 'nicoview://kick/bob'),
+            ('キャロルが配信開始', '歌枠\nツイキャス', 'nicoview://twitcasting/carol'),
+        ])
